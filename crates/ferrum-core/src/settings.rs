@@ -29,6 +29,8 @@ pub struct Settings {
     /// `key.<action>=<chords>` overrides, in file order (see `keymap`).
     pub keys: Vec<(String, String)>,
     pub extension_colors: Vec<ExtensionColor>,
+    /// Command line for F4; empty means Notepad. See [`editor_command`].
+    pub editor: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -58,6 +60,7 @@ impl Default for Settings {
             panels: Default::default(),
             theme: ThemeChoice::System,
             function_keys: true,
+            editor: String::new(),
             keys: Vec::new(),
             extension_colors: Vec::new(),
         }
@@ -145,6 +148,7 @@ impl Settings {
                 "1" => self.function_keys = true,
                 _ => {}
             },
+            "editor" => value.clone_into(&mut self.editor),
             "color" => self.extension_colors.extend(parse_extension_color(value)),
             _ if key.starts_with("key.") => {
                 self.keys
@@ -195,6 +199,7 @@ impl Settings {
             ThemeChoice::Navigator => "theme=navigator\n",
         });
         text.push_str(&format!("function_keys={}\n", u8::from(self.function_keys)));
+        text.push_str(&format!("editor={}\n", self.editor));
         for color in &self.extension_colors {
             text.push_str(&format!(
                 "color=#{:06x} {}\n",
@@ -226,6 +231,31 @@ impl Settings {
         text.push('\n');
         text
     }
+}
+
+/// The program and parameters that open `file` in the editor. `template` is
+/// a command line: a program, quoted if its path has spaces, then optional
+/// arguments in which `%1` stands for the file. Without `%1` the file is
+/// added at the end. An empty template means Notepad.
+pub fn editor_command(template: &str, file: &Path) -> (String, String) {
+    let template = template.trim();
+    let quoted = format!("\"{}\"", file.display());
+    if template.is_empty() {
+        return ("notepad.exe".into(), quoted);
+    }
+    let (program, rest) = match template.strip_prefix('"') {
+        Some(inner) => inner.split_once('"').unwrap_or((inner, "")),
+        None => template.split_once(' ').unwrap_or((template, "")),
+    };
+    let rest = rest.trim();
+    let params = if rest.contains("%1") {
+        rest.replace("\"%1\"", "%1").replace("%1", &quoted)
+    } else if rest.is_empty() {
+        quoted
+    } else {
+        format!("{rest} {quoted}")
+    };
+    (program.to_string(), params)
 }
 
 fn side_name(side: Side) -> &'static str {
@@ -439,6 +469,7 @@ mod tests {
         };
         settings.theme = ThemeChoice::Navigator;
         settings.function_keys = false;
+        settings.editor = r#""C:\Program Files\Notepad++\notepad++.exe" -n1 "%1""#.into();
         settings.keys = vec![
             ("edit_path".into(), "Alt+D, Ctrl+L".into()),
             ("filter".into(), String::new()),
@@ -540,5 +571,39 @@ mod tests {
         assert_eq!(loaded.settings, Settings::default());
         assert!(loaded.damaged.is_some());
         let _ = fs::remove_dir_all(file.path().parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+
+    #[test]
+    fn editor_command_quotes_the_file_and_places_it() {
+        let file = Path::new(r"C:\My Files\a.txt");
+        let run = |t: &str| editor_command(t, file);
+        assert_eq!(
+            run(""),
+            ("notepad.exe".into(), r#""C:\My Files\a.txt""#.into())
+        );
+        assert_eq!(
+            run("code"),
+            ("code".into(), r#""C:\My Files\a.txt""#.into())
+        );
+        assert_eq!(
+            run(r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst"#),
+            (
+                r"C:\Program Files\Notepad++\notepad++.exe".into(),
+                r#"-multiInst "C:\My Files\a.txt""#.into()
+            )
+        );
+        assert_eq!(
+            run(r#"vim -- "%1""#),
+            ("vim".into(), r#"-- "C:\My Files\a.txt""#.into())
+        );
+        assert_eq!(
+            run("ed %1 -x"),
+            ("ed".into(), r#""C:\My Files\a.txt" -x"#.into())
+        );
     }
 }

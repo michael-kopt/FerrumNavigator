@@ -94,12 +94,7 @@ impl Action {
     pub fn available(self) -> bool {
         !matches!(
             self,
-            Action::View
-                | Action::Edit
-                | Action::Copy
-                | Action::Move
-                | Action::NewFolder
-                | Action::Delete
+            Action::Copy | Action::Move | Action::NewFolder | Action::Delete
         )
     }
 

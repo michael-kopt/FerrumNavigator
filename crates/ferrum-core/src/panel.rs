@@ -797,6 +797,15 @@ impl Panel {
             .map(|i| self.entries[i].name().to_os_string())
     }
 
+    /// The file under the cursor, if it is a file (not a folder or `..`).
+    pub fn cursor_file(&self) -> Option<PathBuf> {
+        let location = self.location.as_ref()?;
+        match self.row(self.cursor) {
+            Some(Row::Entry { entry, .. }) if !entry.is_dir() => Some(location.join(entry.name())),
+            _ => None,
+        }
+    }
+
     /// What Enter does on the cursor row.
     pub fn open_cursor(&self) -> OpenAction {
         let Some(location) = &self.location else {

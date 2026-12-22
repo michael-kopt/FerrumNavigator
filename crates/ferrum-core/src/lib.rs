@@ -19,6 +19,7 @@ pub mod panel;
 pub mod settings;
 pub mod sort;
 pub mod text;
+pub mod viewer;
 
 pub use entry::{Attributes, Entry, EntryKind};
 pub use icon_kind::IconKind;

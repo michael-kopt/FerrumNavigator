@@ -18,6 +18,7 @@ use std::time::Instant;
 use ferrum_core::keymap::{Action, Chord, Keymap};
 use ferrum_core::settings::{
     ExtensionColor, Loaded, SavedTab, Settings, SettingsFile, ThemeChoice, WindowPlacement,
+    editor_command,
 };
 use ferrum_core::{
     Command, Effects, Navigator, Panel, Side, SortKey, TabState, Waker, location, metrics,
@@ -73,6 +74,7 @@ use crate::fs_enum::FindFileEnumerator;
 use crate::icons::{IconCache, IconMode, WM_APP_ICONS, destroy_list};
 use crate::panel_view::{Palette, PanelView, Theme, column_sort_key};
 use crate::shell;
+use crate::viewer;
 use crate::watch::DirectoryWatcher;
 
 const CLASS_NAME: PCWSTR = w!("FerrumNavigatorMain");
@@ -105,6 +107,7 @@ pub fn run() -> Result<u8> {
     // SAFETY: a null module name returns the running executable's handle.
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
     register_class(instance)?;
+    viewer::register_class()?;
     let result = create_main_window(instance).and_then(|hwnd| {
         let file = settings_file();
         let loaded = file.load();
@@ -224,6 +227,7 @@ struct Prefs {
     function_keys: bool,
     keys: Vec<(String, String)>,
     extension_colors: Vec<ExtensionColor>,
+    editor: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,6 +450,7 @@ impl App {
             function_keys: prefs.function_keys,
             keys: source.keys,
             extension_colors: source.extension_colors,
+            editor: source.editor,
             ..Settings::default()
         };
         drop(prefs);
@@ -617,6 +622,44 @@ impl App {
         self.apply(effects);
     }
 
+    /// The file under the cursor in `side`, or a beep when it is a folder.
+    fn cursor_file(&self, side: Side) -> Option<PathBuf> {
+        let file = self
+            .nav
+            .try_borrow()
+            .ok()
+            .and_then(|nav| nav.panel(side).cursor_file());
+        if file.is_none() {
+            // SAFETY: plays the system warning sound.
+            let _ = unsafe { MessageBeep(MB_ICONWARNING) };
+        }
+        file
+    }
+
+    /// F3: opens the cursor file in a viewer window.
+    fn view_file(&self, side: Side) {
+        let Some(path) = self.cursor_file(side) else {
+            return;
+        };
+        let palette = self.theme.borrow().palette;
+        if let Err(message) = viewer::open(&path, palette, self.hwnd) {
+            post_error(self.hwnd.0 as usize, message);
+        }
+    }
+
+    /// F4: opens the cursor file in the configured editor.
+    fn edit_file(&self, side: Side) {
+        let Some(path) = self.cursor_file(side) else {
+            return;
+        };
+        let (program, params) = editor_command(&self.prefs.borrow().editor, &path);
+        let target = self.hwnd.0 as usize;
+        let directory = path.parent().map(Path::to_path_buf);
+        shell::launch(program, params, directory, move |message| {
+            post_error(target, message)
+        });
+    }
+
     /// Maps a key in a panel list to a command. Returns false when unhandled.
     fn on_key(&self, side: Side, key: VIRTUAL_KEY) -> bool {
         // SAFETY: reads the keyboard state of the current message.
@@ -726,7 +769,15 @@ impl App {
                 return true;
             }
             // Not yet available: the key is taken, nothing happens.
-            A::View | A::Edit | A::Copy | A::Move | A::NewFolder | A::Delete => return true,
+            A::View => {
+                self.view_file(side);
+                return true;
+            }
+            A::Edit => {
+                self.edit_file(side);
+                return true;
+            }
+            A::Copy | A::Move | A::NewFolder | A::Delete => return true,
         };
         self.execute(Command::Activate(side));
         self.execute(command);
@@ -1202,6 +1253,7 @@ impl App {
                     // also menu choices: take them only if the file changed them.
                     prefs.keys = file.keys;
                     prefs.extension_colors = file.extension_colors;
+                    prefs.editor = file.editor;
                     if file.theme != before.theme {
                         prefs.theme = file.theme;
                     }
@@ -1389,6 +1441,7 @@ impl App {
                 None
             }
             WM_DESTROY => {
+                viewer::close_all();
                 self.save_settings();
                 // SAFETY: posts WM_QUIT to this thread's queue.
                 unsafe { PostQuitMessage(0) };
@@ -1557,6 +1610,10 @@ unsafe extern "system" fn list_proc(
             let started = Instant::now();
             let handled = app.on_key(side, key);
             app.skip_char.set(handled);
+            if handled {
+                // Any command ends type-ahead: the next letter starts afresh.
+                app.type_ahead.borrow_mut().at = None;
+            }
             if handled && metrics::enabled() {
                 // SAFETY: plain reads of the message clock.
                 let queued = unsafe { GetTickCount().wrapping_sub(GetMessageTime() as u32) };
@@ -1802,6 +1859,7 @@ impl From<&Settings> for Prefs {
             function_keys: settings.function_keys,
             keys: settings.keys.clone(),
             extension_colors: settings.extension_colors.clone(),
+            editor: settings.editor.clone(),
         }
     }
 }
