@@ -39,6 +39,7 @@ pub enum Action {
     /// The Explorer context menu for the targets.
     ContextMenu,
     FindFiles,
+    DeletePermanently,
     // Planned for later milestones; shown, but not yet available.
     View,
     Edit,
@@ -49,7 +50,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 33] = [
+    pub const ALL: [Action; 34] = [
         Action::Open,
         Action::GoParent,
         Action::SwitchPanel,
@@ -84,6 +85,7 @@ impl Action {
         // Appended so the ids of the actions above stay stable.
         Action::ContextMenu,
         Action::FindFiles,
+        Action::DeletePermanently,
     ];
 
     /// The name used in the settings file (`key.<id>=…`).
@@ -98,10 +100,7 @@ impl Action {
 
     /// False for actions planned for later milestones.
     pub fn available(self) -> bool {
-        !matches!(
-            self,
-            Action::Copy | Action::Move | Action::NewFolder | Action::Delete
-        )
+        !matches!(self, Action::Copy | Action::Move)
     }
 
     pub fn from_id(id: &str) -> Option<Action> {
@@ -137,6 +136,7 @@ impl Action {
             Action::Exit => ("exit", "Exit"),
             Action::ContextMenu => ("context_menu", "Context menu"),
             Action::FindFiles => ("find_files", "Find files"),
+            Action::DeletePermanently => ("delete_permanently", "Delete permanently"),
             Action::View => ("view", "View"),
             Action::Edit => ("edit", "Edit"),
             Action::Copy => ("copy", "Copy"),
@@ -357,6 +357,9 @@ impl Default for Keymap {
             (Chord::new(0x75), A::Move),
             (Chord::new(0x76), A::NewFolder),
             (Chord::new(0x77), A::Delete),
+            (Chord::new(0x2E), A::Delete),
+            (Chord::shift(0x77), A::DeletePermanently),
+            (Chord::shift(0x2E), A::DeletePermanently),
         ];
         Self { bindings }
     }

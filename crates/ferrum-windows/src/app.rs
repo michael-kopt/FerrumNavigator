@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use ferrum_core::fileops::{self, NewFolder};
 use ferrum_core::keymap::{Action, Chord, Keymap};
 use ferrum_core::settings::{
     ExtensionColor, Loaded, SavedTab, Settings, SettingsFile, ThemeChoice, WindowPlacement,
@@ -58,11 +59,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetMenu,
     GetMessageTime, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTCLIENT,
-    IDC_ARROW, IDC_SIZEWE, IsIconic, IsZoomed, LoadCursorW, MB_ICONERROR, MB_ICONWARNING, MB_OK,
-    MF_CHECKED, MF_GRAYED, MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, STN_CLICKED,
-    SW_RESTORE, SW_SHOWDEFAULT, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetMenu,
+    IDC_ARROW, IDC_SIZEWE, IDYES, IsIconic, IsZoomed, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR,
+    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_STRING, MSG,
+    MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_RESTORE, SW_SHOWDEFAULT,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetMenu,
     SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage,
     UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
@@ -83,6 +85,7 @@ use crate::icons::{IconCache, IconMode, WM_APP_ICONS, destroy_list};
 use crate::panel_view::{Palette, PanelView, Theme, column_sort_key};
 use crate::shell;
 use crate::shell_items;
+use crate::shell_ops::{self, DeleteMode, Outcome};
 use crate::viewer;
 use crate::watch::DirectoryWatcher;
 
@@ -224,6 +227,9 @@ struct App {
     icons: RefCell<IconCache>,
     /// The open inline prompt, if any.
     prompt: Cell<Option<(Side, PromptKind)>>,
+    /// Set while a message about the prompt is up, so the prompt survives
+    /// losing focus to it.
+    prompt_held: Cell<bool>,
     /// The last mask used for marking, offered again next time.
     last_mask: RefCell<String>,
     type_ahead: RefCell<TypeAhead>,
@@ -255,6 +261,7 @@ enum PromptKind {
     Filter,
     Mark,
     Unmark,
+    NewFolder,
 }
 
 #[derive(Debug, Default)]
@@ -312,6 +319,7 @@ impl App {
             separator: crate::format::thousands_separator(),
             icons: RefCell::new(IconCache::new(IconMode::from_env(), hwnd)),
             prompt: Cell::new(None),
+            prompt_held: Cell::new(false),
             last_mask: RefCell::new("*.*".to_owned()),
             type_ahead: RefCell::default(),
             skip_char: Cell::new(false),
@@ -780,6 +788,101 @@ impl App {
         }
     }
 
+    /// A modal warning over the main window.
+    fn warn(&self, message: &str) {
+        // SAFETY: owner and strings are valid for the call.
+        unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                &HSTRING::from(message),
+                &HSTRING::from(ferrum_core::APP_NAME),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+
+    /// Asks a yes/no question; `risky` makes No the default.
+    fn confirm(&self, message: &str, risky: bool) -> bool {
+        let style = if risky {
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2
+        } else {
+            MB_YESNO | MB_ICONQUESTION
+        };
+        // SAFETY: owner and strings are valid for the call.
+        let answer = unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                &HSTRING::from(message),
+                &HSTRING::from(ferrum_core::APP_NAME),
+                style,
+            )
+        };
+        answer == IDYES
+    }
+
+    fn check_new_folder(&self, side: Side, typed: &str) -> std::result::Result<NewFolder, String> {
+        let current = self
+            .nav
+            .try_borrow()
+            .ok()
+            .and_then(|nav| nav.panel(side).location().map(Path::to_path_buf))
+            .ok_or_else(|| "This panel shows no folder.".to_owned())?;
+        fileops::new_folder(&current, &expand_environment(typed))
+    }
+
+    /// F7: makes the folder (and any missing parents) and puts the cursor
+    /// on it.
+    fn make_folder(&self, side: Side, made: NewFolder) {
+        if let Err(error) = std::fs::create_dir_all(&made.path) {
+            self.warn(&format!("Cannot create {}:\n{error}", made.path.display()));
+            return;
+        }
+        if let Some(focus) = made.focus {
+            self.edit_model(|nav| nav.reload_with_focus(side, focus));
+        }
+    }
+
+    /// F8 and Shift+F8: deletes the marked files, or the cursor file, after
+    /// asking. Recycling stops for a decision when the bin cannot take an
+    /// item (see `shell_ops`).
+    fn delete_targets(&self, side: Side, mode: DeleteMode) {
+        let (folder, names) = match self.nav.try_borrow() {
+            Ok(nav) => {
+                let panel = nav.panel(side);
+                (
+                    panel.location().map(Path::to_path_buf),
+                    panel.target_names(),
+                )
+            }
+            Err(_) => return,
+        };
+        let Some(folder) = folder.filter(|_| !names.is_empty()) else {
+            // SAFETY: plays the system warning sound.
+            let _ = unsafe { MessageBeep(MB_ICONWARNING) };
+            return;
+        };
+        let what = fileops::describe(&names);
+        let asked = match mode {
+            DeleteMode::Recycle => {
+                self.confirm(&format!("Move to the Recycle Bin?\n\n{what}"), false)
+            }
+            DeleteMode::Permanent => self.confirm(
+                &format!("Delete permanently? This cannot be undone.\n\n{what}"),
+                true,
+            ),
+        };
+        if !asked {
+            return;
+        }
+        let paths = names.iter().map(|name| folder.join(name)).collect();
+        let target = self.hwnd.0 as usize;
+        shell_ops::delete(self.hwnd, paths, mode, move |outcome| {
+            if let Outcome::Failed(message) = outcome {
+                post_error(target, message);
+            }
+        });
+    }
+
     /// Opens `path` in the configured editor.
     fn edit_path(&self, path: &Path) {
         let (program, params) = editor_command(&self.prefs.borrow().editor, path);
@@ -921,7 +1024,19 @@ impl App {
                 find::open(folder.as_deref(), palette, &self.separator, self.hwnd);
                 return true;
             }
-            A::Copy | A::Move | A::NewFolder | A::Delete => return true,
+            A::NewFolder => {
+                self.open_prompt(side, PromptKind::NewFolder);
+                return true;
+            }
+            A::Delete => {
+                self.delete_targets(side, DeleteMode::Recycle);
+                return true;
+            }
+            A::DeletePermanently => {
+                self.delete_targets(side, DeleteMode::Permanent);
+                return true;
+            }
+            A::Copy | A::Move => return true,
         };
         self.execute(Command::Activate(side));
         self.execute(command);
@@ -987,6 +1102,14 @@ impl App {
             ),
             PromptKind::Mark => view.show_prompt("Mark:", &self.last_mask.borrow()),
             PromptKind::Unmark => view.show_prompt("Unmark:", &self.last_mask.borrow()),
+            PromptKind::NewFolder => view.show_prompt(
+                "New folder:",
+                &current(&|panel| {
+                    panel
+                        .cursor_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                }),
+            ),
         }
     }
 
@@ -1010,6 +1133,21 @@ impl App {
                     return;
                 }
                 None => {}
+            }
+        }
+        let mut new_folder = None;
+        if kind == PromptKind::NewFolder && accept {
+            match self.check_new_folder(side, &view.prompt_text()) {
+                Ok(made) => new_folder = Some(made),
+                Err(message) if restore_focus => {
+                    self.prompt_held.set(true);
+                    self.warn(&message);
+                    self.prompt_held.set(false);
+                    // SAFETY: focuses the live prompt edit again.
+                    let _ = unsafe { SetFocus(Some(view.prompt)) };
+                    return;
+                }
+                Err(_) => {}
             }
         }
         self.prompt.set(None);
@@ -1037,6 +1175,11 @@ impl App {
                 self.edit_model(|nav| nav.mark_by_mask(&text, mark));
             }
             (PromptKind::Mark | PromptKind::Unmark, false) => {}
+            (PromptKind::NewFolder, _) => {
+                if let Some(made) = new_folder {
+                    self.make_folder(side, made);
+                }
+            }
         }
     }
 
@@ -1869,7 +2012,9 @@ unsafe extern "system" fn prompt_proc(
         (WM_CHAR, _) if matches!(wparam.0, 0x0d | 0x1b) => LRESULT(0),
         (WM_KILLFOCUS, Some(app)) => {
             let result = default();
-            if let Some((_, kind)) = app.prompt.get() {
+            if let Some((_, kind)) = app.prompt.get()
+                && !app.prompt_held.get()
+            {
                 app.close_prompt(kind == PromptKind::Filter, false);
             }
             result

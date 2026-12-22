@@ -87,6 +87,7 @@ pub fn build_menu(keymap: &Keymap, theme: ThemeChoice, function_keys: bool) -> R
                 Do(A::Move),
                 Do(A::NewFolder),
                 Do(A::Delete),
+                Do(A::DeletePermanently),
                 Separator,
                 Do(A::Exit),
             ],

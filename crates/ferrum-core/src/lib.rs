@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod entry;
+pub mod fileops;
 pub mod icon_kind;
 pub mod keymap;
 pub mod loader;

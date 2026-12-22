@@ -24,6 +24,8 @@ mod shell;
 #[cfg(windows)]
 mod shell_items;
 #[cfg(windows)]
+mod shell_ops;
+#[cfg(windows)]
 mod viewer;
 #[cfg(windows)]
 mod watch;

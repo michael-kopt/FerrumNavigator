@@ -343,6 +343,15 @@ impl Navigator {
         }
     }
 
+    /// Re-lists a panel's location, keeping marks and filter, with the
+    /// cursor on `focus` once it arrives (for example a folder just made).
+    pub fn reload_with_focus(&mut self, side: Side, focus: OsString) -> Effects {
+        match self.panel(side).location().map(Path::to_path_buf) {
+            Some(path) => self.load(side, path, Some(focus), true),
+            None => Effects::default(),
+        }
+    }
+
     /// Quick filter for the active panel; empty text removes it.
     pub fn set_filter(&mut self, text: &str) -> Effects {
         let side = self.active;
