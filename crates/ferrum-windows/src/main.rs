@@ -20,6 +20,8 @@ mod panel_view;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
+mod shell_items;
+#[cfg(windows)]
 mod viewer;
 #[cfg(windows)]
 mod watch;

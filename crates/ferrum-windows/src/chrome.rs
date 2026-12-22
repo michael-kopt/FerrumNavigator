@@ -78,6 +78,7 @@ pub fn build_menu(keymap: &Keymap, theme: ThemeChoice, function_keys: bool) -> R
                 Do(A::GoParent),
                 Do(A::EditPath),
                 Do(A::Refresh),
+                Do(A::ContextMenu),
                 Separator,
                 Do(A::View),
                 Do(A::Edit),

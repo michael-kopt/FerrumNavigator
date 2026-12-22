@@ -23,7 +23,9 @@ use ferrum_core::settings::{
 use ferrum_core::{
     Command, Effects, Navigator, Panel, Side, SortKey, TabState, Waker, location, metrics,
 };
+use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, CreateFontIndirectW, CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HDC,
     InvalidateRect, MONITOR_DEFAULTTONULL, MonitorFromRect, SetBkColor, SetTextColor, UpdateWindow,
@@ -31,6 +33,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
@@ -43,11 +46,13 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     SystemParametersInfoForDpi,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::DragDetect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN,
     VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
     VK_UP,
 };
+use windows::Win32::UI::Shell::IContextMenu;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -60,11 +65,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetMenu, SetWindowLongPtrW, SetWindowPlacement,
     SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
     TrackPopupMenuEx, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDOWN,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN,
-    WM_THEMECHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_INITMENUPOPUP,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_SYSKEYDOWN, WM_THEMECHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -74,6 +80,7 @@ use crate::fs_enum::FindFileEnumerator;
 use crate::icons::{IconCache, IconMode, WM_APP_ICONS, destroy_list};
 use crate::panel_view::{Palette, PanelView, Theme, column_sort_key};
 use crate::shell;
+use crate::shell_items;
 use crate::viewer;
 use crate::watch::DirectoryWatcher;
 
@@ -106,6 +113,10 @@ pub fn run() -> Result<u8> {
 
     // SAFETY: a null module name returns the running executable's handle.
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
+    // The shell context menu and drag-and-drop need OLE on the UI thread.
+    // SAFETY: called once on this thread before any window exists;
+    // balanced by OleUninitialize below.
+    let ole = unsafe { OleInitialize(None) };
     register_class(instance)?;
     viewer::register_class()?;
     let result = create_main_window(instance).and_then(|hwnd| {
@@ -127,6 +138,9 @@ pub fn run() -> Result<u8> {
     // SAFETY: the class's only window is gone once the loop returns.
     unsafe {
         let _ = UnregisterClassW(CLASS_NAME, Some(instance));
+        if ole.is_ok() {
+            OleUninitialize();
+        }
     }
     result
 }
@@ -201,6 +215,8 @@ struct App {
     dpi: Cell<u32>,
     split: Cell<f32>,
     dragging: Cell<bool>,
+    /// The shell context menu while it is open, for owner-drawn submenus.
+    shell_menu: RefCell<Option<IContextMenu>>,
     separator: String,
     icons: RefCell<IconCache>,
     /// The open inline prompt, if any.
@@ -289,6 +305,7 @@ impl App {
             dpi: Cell::new(dpi),
             split: Cell::new(0.5),
             dragging: Cell::new(false),
+            shell_menu: RefCell::new(None),
             separator: crate::format::thousands_separator(),
             icons: RefCell::new(IconCache::new(IconMode::from_env(), hwnd)),
             prompt: Cell::new(None),
@@ -622,6 +639,85 @@ impl App {
         self.apply(effects);
     }
 
+    /// Shows the Explorer context menu for the targets of `side`: at `at`
+    /// (screen coordinates, from a right-click), or at the cursor row. A
+    /// click on empty space, or no targets, gives the folder's own menu.
+    fn show_context_menu(&self, side: Side, at: Option<(POINT, bool)>) {
+        let Some((folder, names, row)) = self.nav.try_borrow().ok().and_then(|nav| {
+            let panel = nav.panel(side);
+            let folder = panel.location()?.to_path_buf();
+            Some((folder, panel.target_names(), panel.cursor()))
+        }) else {
+            return;
+        };
+        let (point, on_item) = at.unwrap_or_else(|| (self.view(side).menu_point(row), true));
+        let names = if on_item { names } else { Vec::new() };
+        let shown = shell_items::context_menu(self.hwnd, &folder, &names).and_then(|menu| {
+            shell_items::track(self.hwnd, &menu, point, &folder, &self.shell_menu)
+        });
+        if let Err(error) = shown {
+            post_error(
+                self.hwnd.0 as usize,
+                format!(
+                    "The Explorer menu failed for {}:\n{}",
+                    folder.display(),
+                    error.message()
+                ),
+            );
+        }
+        // SAFETY: moves focus back to a live list of this thread.
+        let _ = unsafe { SetFocus(Some(self.view(side).list)) };
+    }
+
+    /// Right-click in a list: the cursor moved to the row on button down.
+    fn on_right_click(&self, side: Side, lparam: LPARAM) {
+        let (x, y) = point(lparam);
+        let on_item = self.view(side).hit_row(x, y).is_some();
+        let mut at = POINT { x, y };
+        // SAFETY: converts a point of a live list to screen coordinates.
+        let _ = unsafe { ClientToScreen(self.view(side).list, &mut at) };
+        self.show_context_menu(side, Some((at, on_item)));
+    }
+
+    /// Starts dragging from `row` once the mouse moves far enough with the
+    /// button down. Returns true when a drag ran.
+    fn drag_from(&self, side: Side, lparam: LPARAM) -> bool {
+        let view = self.view(side);
+        let (x, y) = point(lparam);
+        let Some(row) = view.hit_row(x, y) else {
+            return false;
+        };
+        let mut at = POINT { x, y };
+        // SAFETY: a live list; DragDetect runs a short modal mouse loop.
+        let started = unsafe {
+            let _ = ClientToScreen(view.list, &mut at);
+            DragDetect(view.list, at).as_bool()
+        };
+        if !started {
+            return false;
+        }
+        let Some((folder, names)) = self.nav.try_borrow().ok().and_then(|nav| {
+            let panel = nav.panel(side);
+            Some((panel.location()?.to_path_buf(), panel.drag_names(row)))
+        }) else {
+            return false;
+        };
+        if names.is_empty() {
+            return false;
+        }
+        if let Err(error) = shell_items::drag(self.hwnd, &folder, &names) {
+            post_error(
+                self.hwnd.0 as usize,
+                format!(
+                    "Cannot drag from {}:\n{}",
+                    folder.display(),
+                    error.message()
+                ),
+            );
+        }
+        true
+    }
+
     /// The file under the cursor in `side`, or a beep when it is a folder.
     fn cursor_file(&self, side: Side) -> Option<PathBuf> {
         let file = self
@@ -775,6 +871,10 @@ impl App {
             }
             A::Edit => {
                 self.edit_file(side);
+                return true;
+            }
+            A::ContextMenu => {
+                self.show_context_menu(side, None);
                 return true;
             }
             A::Copy | A::Move | A::NewFolder | A::Delete => return true,
@@ -1440,6 +1540,10 @@ impl App {
                 self.refresh_theme();
                 None
             }
+            WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => {
+                let menu = self.shell_menu.try_borrow().ok()?.clone()?;
+                shell_items::forward_menu_message(&menu, msg, wparam, lparam)
+            }
             WM_DESTROY => {
                 viewer::close_all();
                 self.save_settings();
@@ -1643,8 +1747,17 @@ unsafe extern "system" fn list_proc(
         (WM_CHAR, None) => LRESULT(0),
         (WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN, Some(app)) => {
             app.on_mouse_down(side, lparam, false);
+            if msg == WM_LBUTTONDOWN {
+                app.drag_from(side, lparam);
+            }
             LRESULT(0)
         }
+        (WM_RBUTTONUP, Some(app)) => {
+            app.on_right_click(side, lparam);
+            LRESULT(0)
+        }
+        // Keys and right-clicks are handled above; never a second menu.
+        (WM_CONTEXTMENU, _) => LRESULT(0),
         (WM_LBUTTONDBLCLK, Some(app)) => {
             app.on_mouse_down(side, lparam, true);
             LRESULT(0)

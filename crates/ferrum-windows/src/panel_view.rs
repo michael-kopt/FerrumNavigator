@@ -19,6 +19,7 @@ use std::path::Path;
 use ferrum_core::{Entry, Panel, Row, Side, SortKey, ViewChange, text};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
     COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, FrameRect, GetSysColor, HBRUSH, HFONT,
@@ -446,6 +447,32 @@ impl PanelView {
     }
 
     /// Row under a point in list client coordinates.
+    /// Where a keyboard-opened menu for `row` appears, in screen
+    /// coordinates: under the row's name, or the list's corner when the row
+    /// is scrolled out of view.
+    pub fn menu_point(&self, row: usize) -> POINT {
+        // LVIR_LABEL: the name cell.
+        let mut rect = RECT {
+            left: 2,
+            ..Default::default()
+        };
+        send(self.list, LVM_GETITEMRECT, row, (&raw mut rect) as isize);
+        let mut client = RECT::default();
+        // SAFETY: `client` is a valid out-parameter for a live list.
+        let _ = unsafe { GetClientRect(self.list, &mut client) };
+        let mut point = if rect.bottom > client.top && rect.top < client.bottom {
+            POINT {
+                x: rect.left + (rect.bottom - rect.top),
+                y: rect.bottom,
+            }
+        } else {
+            POINT::default()
+        };
+        // SAFETY: converts a point of a live list to screen coordinates.
+        let _ = unsafe { ClientToScreen(self.list, &mut point) };
+        point
+    }
+
     pub fn hit_row(&self, x: i32, y: i32) -> Option<usize> {
         let mut info = LVHITTESTINFO {
             pt: POINT { x, y },

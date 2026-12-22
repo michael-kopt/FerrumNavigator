@@ -797,6 +797,24 @@ impl Panel {
             .map(|i| self.entries[i].name().to_os_string())
     }
 
+    /// Names of the action targets (see [`Panel::targets`]).
+    pub fn target_names(&self) -> Vec<OsString> {
+        self.targets()
+            .into_iter()
+            .map(|e| e.name().to_os_string())
+            .collect()
+    }
+
+    /// What dragging `row` carries: the targets when the row is marked,
+    /// otherwise that row alone. Nothing for the parent row.
+    pub fn drag_names(&self, row: usize) -> Vec<OsString> {
+        match self.row(row) {
+            Some(Row::Entry { marked: true, .. }) => self.target_names(),
+            Some(Row::Entry { entry, .. }) => vec![entry.name().to_os_string()],
+            _ => Vec::new(),
+        }
+    }
+
     /// The file under the cursor, if it is a file (not a folder or `..`).
     pub fn cursor_file(&self) -> Option<PathBuf> {
         let location = self.location.as_ref()?;
@@ -1148,6 +1166,18 @@ mod tests {
         panel.cursor_home();
         panel.toggle_mark_and_advance(); // on "..": moves only
         assert_eq!(panel.totals().marked_files, 1);
+    }
+
+    #[test]
+    fn dragging_a_marked_row_carries_all_marks_otherwise_just_the_row() {
+        let mut panel = loaded("/data", vec![file("a", 1), file("b", 2), file("c", 3)]);
+        assert!(panel.drag_names(0).is_empty()); // ".."
+        panel.cursor_down(1);
+        panel.toggle_mark_and_advance(); // a
+        panel.toggle_mark_and_advance(); // b
+        assert_eq!(panel.drag_names(1), ["a", "b"]);
+        assert_eq!(panel.drag_names(3), ["c"]);
+        assert_eq!(panel.target_names(), ["a", "b"]);
     }
 
     #[test]
