@@ -16,6 +16,7 @@ pub mod mask;
 pub mod metrics;
 pub mod navigator;
 pub mod panel;
+pub mod search;
 pub mod settings;
 pub mod sort;
 pub mod text;

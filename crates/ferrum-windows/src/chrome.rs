@@ -79,6 +79,7 @@ pub fn build_menu(keymap: &Keymap, theme: ThemeChoice, function_keys: bool) -> R
                 Do(A::EditPath),
                 Do(A::Refresh),
                 Do(A::ContextMenu),
+                Do(A::FindFiles),
                 Separator,
                 Do(A::View),
                 Do(A::Edit),

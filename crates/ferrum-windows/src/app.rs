@@ -58,24 +58,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetMenu,
     GetMessageTime, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTCLIENT,
-    IDC_ARROW, IDC_SIZEWE, IsZoomed, LoadCursorW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MF_CHECKED,
-    MF_GRAYED, MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_SHOWDEFAULT,
-    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetMenu, SetWindowLongPtrW, SetWindowPlacement,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    TrackPopupMenuEx, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_INITMENUPOPUP,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
-    WM_SYSKEYDOWN, WM_THEMECHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    IDC_ARROW, IDC_SIZEWE, IsIconic, IsZoomed, LoadCursorW, MB_ICONERROR, MB_ICONWARNING, MB_OK,
+    MF_CHECKED, MF_GRAYED, MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, STN_CLICKED,
+    SW_RESTORE, SW_SHOWDEFAULT, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetMenu,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage,
+    UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MEASUREITEM, WM_MENUCHAR,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::chrome::{self, FunctionStrip, MenuCommand};
 use crate::drives;
+use crate::find;
 use crate::fs_enum::FindFileEnumerator;
 use crate::icons::{IconCache, IconMode, WM_APP_ICONS, destroy_list};
 use crate::panel_view::{Palette, PanelView, Theme, column_sort_key};
@@ -119,6 +121,7 @@ pub fn run() -> Result<u8> {
     let ole = unsafe { OleInitialize(None) };
     register_class(instance)?;
     viewer::register_class()?;
+    find::register_class()?;
     let result = create_main_window(instance).and_then(|hwnd| {
         let file = settings_file();
         let loaded = file.load();
@@ -745,10 +748,41 @@ impl App {
 
     /// F4: opens the cursor file in the configured editor.
     fn edit_file(&self, side: Side) {
-        let Some(path) = self.cursor_file(side) else {
+        if let Some(path) = self.cursor_file(side) {
+            self.edit_path(&path);
+        }
+    }
+
+    /// Shows a find result in the active panel with the cursor on it, and
+    /// brings the main window forward.
+    fn go_to_found(&self, path: &Path) {
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             return;
         };
-        let (program, params) = editor_command(&self.prefs.borrow().editor, &path);
+        let Some((side, filtered)) = self.nav.try_borrow().ok().map(|nav| {
+            let side = nav.active();
+            (side, nav.panel(side).filter().is_some())
+        }) else {
+            return;
+        };
+        // A quick filter could hide the file.
+        if filtered {
+            self.edit_model(|nav| nav.set_filter(""));
+        }
+        self.edit_model(|nav| nav.navigate(side, folder.to_path_buf(), Some(name.to_os_string())));
+        // SAFETY: restores, raises and focuses this thread's main window.
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.view(side).list));
+        }
+    }
+
+    /// Opens `path` in the configured editor.
+    fn edit_path(&self, path: &Path) {
+        let (program, params) = editor_command(&self.prefs.borrow().editor, path);
         let target = self.hwnd.0 as usize;
         let directory = path.parent().map(Path::to_path_buf);
         shell::launch(program, params, directory, move |message| {
@@ -875,6 +909,16 @@ impl App {
             }
             A::ContextMenu => {
                 self.show_context_menu(side, None);
+                return true;
+            }
+            A::FindFiles => {
+                let folder = self
+                    .nav
+                    .try_borrow()
+                    .ok()
+                    .and_then(|nav| nav.panel(side).location().map(Path::to_path_buf));
+                let palette = self.theme.borrow().palette;
+                find::open(folder.as_deref(), palette, &self.separator, self.hwnd);
                 return true;
             }
             A::Copy | A::Move | A::NewFolder | A::Delete => return true,
@@ -1425,6 +1469,19 @@ impl App {
                 self.receive_icons();
                 Some(LRESULT(0))
             }
+            find::WM_APP_GOTO => {
+                // SAFETY: posted only by the find window, which leaks a
+                // Box<PathBuf> into lParam; ownership returns here.
+                let path = unsafe { Box::from_raw(lparam.0 as *mut PathBuf) };
+                self.go_to_found(&path);
+                Some(LRESULT(0))
+            }
+            find::WM_APP_EDIT => {
+                // SAFETY: as for WM_APP_GOTO.
+                let path = unsafe { Box::from_raw(lparam.0 as *mut PathBuf) };
+                self.edit_path(&path);
+                Some(LRESULT(0))
+            }
             WM_APP_ERROR => {
                 // SAFETY: WM_APP_ERROR is only posted by `post_error`, which
                 // leaks a Box<String> into lParam; ownership returns here.
@@ -1545,6 +1602,7 @@ impl App {
                 shell_items::forward_menu_message(&menu, msg, wparam, lparam)
             }
             WM_DESTROY => {
+                find::close();
                 viewer::close_all();
                 self.save_settings();
                 // SAFETY: posts WM_QUIT to this thread's queue.
@@ -1900,6 +1958,9 @@ fn message_loop() -> Result<u8> {
             -1 => return Err(windows::core::Error::from_thread()),
             0 => return Ok(u8::try_from(msg.wParam.0).unwrap_or(u8::MAX)),
             _ => {
+                if find::translate(&msg) {
+                    continue;
+                }
                 // SAFETY: `msg` was filled in by GetMessageW.
                 unsafe {
                     let _ = TranslateMessage(&msg);

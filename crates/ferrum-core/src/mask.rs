@@ -66,6 +66,11 @@ impl Mask {
         self.include.is_empty()
     }
 
+    /// Whether any include pattern names folders (ends in `\`).
+    pub fn has_folder_patterns(&self) -> bool {
+        self.include.iter().any(|p| p.folders)
+    }
+
     /// Whether `name` (of a folder when `is_dir`) is selected by the mask.
     pub fn matches_name(&self, name: &str, is_dir: bool) -> bool {
         let name: Vec<char> = name.to_lowercase().chars().collect();

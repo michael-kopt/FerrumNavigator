@@ -868,7 +868,7 @@ impl Needle {
         self.units.len() as u64 * self.encoding.unit()
     }
 
-    fn matches_at(&self, bytes: &[u8], at: usize) -> bool {
+    pub(crate) fn matches_at(&self, bytes: &[u8], at: usize) -> bool {
         let unit = self.encoding.unit() as usize;
         let fold = |u: u16| {
             if !self.match_case && u < 0x80 {

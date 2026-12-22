@@ -38,6 +38,7 @@ pub enum Action {
     Exit,
     /// The Explorer context menu for the targets.
     ContextMenu,
+    FindFiles,
     // Planned for later milestones; shown, but not yet available.
     View,
     Edit,
@@ -48,7 +49,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 32] = [
+    pub const ALL: [Action; 33] = [
         Action::Open,
         Action::GoParent,
         Action::SwitchPanel,
@@ -82,6 +83,7 @@ impl Action {
         Action::Delete,
         // Appended so the ids of the actions above stay stable.
         Action::ContextMenu,
+        Action::FindFiles,
     ];
 
     /// The name used in the settings file (`key.<id>=…`).
@@ -134,6 +136,7 @@ impl Action {
             Action::PreviousTab => ("previous_tab", "Previous tab"),
             Action::Exit => ("exit", "Exit"),
             Action::ContextMenu => ("context_menu", "Context menu"),
+            Action::FindFiles => ("find_files", "Find files"),
             Action::View => ("view", "View"),
             Action::Edit => ("edit", "Edit"),
             Action::Copy => ("copy", "Copy"),
@@ -348,6 +351,7 @@ impl Default for Keymap {
             (Chord::new(0x72), A::View),
             (Chord::shift(0x79), A::ContextMenu),
             (Chord::new(0x5D), A::ContextMenu),
+            (Chord::alt(0x76), A::FindFiles),
             (Chord::new(0x73), A::Edit),
             (Chord::new(0x74), A::Copy),
             (Chord::new(0x75), A::Move),

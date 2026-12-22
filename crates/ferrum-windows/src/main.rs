@@ -8,6 +8,8 @@ mod app;
 mod chrome;
 mod drives;
 #[cfg(windows)]
+mod find;
+#[cfg(windows)]
 mod format;
 #[cfg(windows)]
 mod fs_enum;
