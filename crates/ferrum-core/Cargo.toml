@@ -1,0 +1,12 @@
+[package]
+name = "ferrum-core"
+description = "Platform-independent panel state, commands and file operations for Ferrum Navigator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

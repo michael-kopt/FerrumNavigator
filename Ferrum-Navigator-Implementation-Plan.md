@@ -1,0 +1,242 @@
+# Ferrum Navigator — Windows-first implementation plan
+
+**First release** · A free, open-source, keyboard-driven Windows file manager built in Rust with native Win32 controls. Ship as `fn.exe`. Build the macOS app with AppKit after the Windows workflow is proven.
+
+The first question to answer is whether moving the cursor, marking files and switching panels feel as immediate as Total Commander while a large directory is loading. Test that before building the rest of the application.
+
+## 1. Release scope
+
+| Stage | What a user can do | Completion gate |
+|---|---|---|
+| M0–M1 · Windows prototype | Browse two real directories, mark files and scroll under load | Pass the responsiveness checks in section 5 |
+| M2–M3 · Daily use | Navigate by keyboard, filter, view, edit and manage local files safely | Pass the interruption and conflict tests |
+| M4–M7 · Feature complete | Combine branch view, multi-rename, archive operations and folder comparison/sync | Pass the end-to-end scenario in section 6 |
+| M8 · Windows 1.0 | Unpack and use the app, and learn when an update is available | Release checks pass on a clean Windows machine |
+| M9 · macOS | Use the same commands and file operations in AppKit | Pass the shared tests and Mac-specific checks |
+
+**Proposed starting defaults.** Develop and test on Windows 11 x64 using the stable Rust MSVC toolchain. Start with ZIP read/write. Use MIT OR Apache-2.0 for original code after reviewing dependencies. These choices can be revised independently. Defer Linux, remote protocols, plug-ins, cloud accounts, archive editing beyond ZIP and full Total Commander feature parity.
+
+### Feature list
+
+| Feature | Milestone | Notes |
+|---|---|---|
+| Two-panel virtual list with marks, sorting and status line | M1 | Owner-data `SysListView32`, model-side sorting |
+| Asynchronous directory loading and request cancellation | M1 | Late batches never replace the current location |
+| Auto-refresh on external changes | M1 | `ReadDirectoryChangesW`, cursor and marks preserved |
+| Shell icons and overlays | M1 | Loaded on a worker thread |
+| Accessible marks and focus (Narrator, high contrast) | M1 | Designed in M1, regression-checked in M8 |
+| Tabs, history, editable paths, drive selection | M2 | Persisted with a recoverable settings file |
+| Quick filter, type-ahead and mask-based marking | M2 | |
+| Configurable shortcuts, menu and function-key strip | M2 | |
+| Themes and extension colors | M2 | System theme plus optional Navigator palette |
+| F3 viewer and F4 external editor | M2 | Streaming text/hex viewer |
+| Explorer context menu | M2 | Acts on marked files |
+| Drag-and-drop between panels and with Explorer | M2 | Routed through the job planner |
+| Find files (Alt+F7) | M2 | Name, content, size and date filters; feed to panel |
+| Copy, move, rename, create folder, recycle | M3 | Planned, cancellable, crash-identifiable jobs |
+| Branch view (Ctrl+B) | M4 | Flat recursive view with relative paths |
+| Multi-rename (Ctrl+M) | M5 | Preview, mask grammar, presets, safe undo |
+| ZIP archives as folders, pack and extract | M6 | 7z, TAR and RAR reading evaluated afterwards |
+| Folder comparison | M7 | By name, size, date and optional content |
+| Folder synchronization | M7 | Previewed plan, one- or two-way, through the job planner |
+| Portable package and update notice | M8 | Opt-in update check |
+| Native macOS frontend | M9 | AppKit, shared core |
+
+## 2. Keep behavior shared and controls native
+
+Start with two Cargo packages. Split modules into more crates only when a clear boundary emerges.
+
+| Package | Owns | Dependency rule |
+|---|---|---|
+| `ferrum-core` | Panel state, commands, selection, directory snapshots, job planning, file operations, search, rename rules, folder comparison and sync planning, and archive access | No window handles, UI callbacks or toolkit types |
+| `ferrum-windows` | Win32 message loop, virtual lists, menus, dialogs, shortcuts, shell integration, clipboard and accessibility | Calls the core and uses Microsoft's `windows` crate |
+| `ferrum-macos` (M9) | AppKit windows, tables, menus, services and shortcuts using `objc2` and `objc2-app-kit` | Calls the same core through a separate native adapter |
+
+Use Rust for the application and both frontends. Let the OS draw the controls. Keep unsafe platform calls in small adapter modules with documented lifetime, thread and ownership contracts. Exclude Qt, GTK, webviews and custom rendering engines.
+
+### How input and results travel
+
+1. A native event maps to a command such as `ToggleMarkAndAdvance`. The presenter updates the active panel immediately and returns the rows and status fields that changed.
+2. A directory change increments that panel's request number. A worker enumerates entries in bounded batches. The UI thread never waits for disk, shell icons, network shares or archive reads.
+3. A worker sends results through a bounded queue and wakes the native event loop. Post at most one wake-up message while results are pending, guarded by an atomic flag that the UI clears when it drains the queue. A thread's message queue holds at most 10,000 posted messages, so never post one per batch. The UI coalesces updates, drops obsolete requests and preserves the current item by identity across reordering.
+4. The control requests visible row data from the in-memory snapshot. Keep focus, cursor and marked entries separate. Derive action targets from the marks, falling back to the cursor only when no files are marked.
+
+Store original names as OS strings and paths. Never use a displayed string or row index as the source of a destructive operation. Record each target's file ID (`FILE_ID_INFO`), size and last-write time when it enters a plan. A source is stale when any of them changed before commit. Distinguish an archive member from a local path. Keep location-specific capabilities explicit so unsupported actions can be disabled with a reason.
+
+## 3. Windows build sequence
+
+### M0 · Establish a repeatable Windows build
+
+- [x] Install Git, Visual Studio Build Tools with the **MSVC v143 x64/x86 build tools** component (`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`, about 1.6 GB) and a Windows SDK, then Rust via rustup with the MSVC host (`rustup set default-host x86_64-pc-windows-msvc`). The full C++ workload with recommended components is not needed.
+- [ ] Create the workspace, commit `Cargo.lock`, configure formatting and linting, and enable the required Win32 bindings. Use `ferrum-windows` as the package name and stage its release binary as `fn.exe` during packaging. This keeps the Rust keyword `fn` out of crate identifiers.
+- [x] Launch a native window with a manifest that enables common controls v6, per-monitor v2 DPI awareness and `longPathAware`. Long paths also require the system `LongPathsEnabled` policy. Shell APIs (recycling, icons, context menus) can still be limited to `MAX_PATH`, so detect long paths before calling them and report the limitation instead of failing silently. Confirm normal exit from the message loop and clean resource disposal.
+- [ ] Run the following checks on Windows CI and locally from PowerShell after creating the workspace.
+
+```powershell
+rustup default stable-x86_64-pc-windows-msvc
+rustup component add rustfmt clippy
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked -p ferrum-windows
+```
+
+**Exit check.** A clean checkout builds without an IDE. The staged executable opens and exits as a standard user.
+
+### M1 · Prove the two-panel interface
+
+- [ ] Implement one reusable panel with a path field, name, extension, size and modified columns, and a status line. Place two instances in a resizable split view.
+- [ ] Use `SysListView32` with `LVS_REPORT | LVS_OWNERDATA`. Set the virtual item count and serve `LVN_GETDISPINFO` from memory. Use `LVN_ODCACHEHINT` for prefetching. Keep sorting in the model.
+- [ ] Enumerate with `FindFirstFileExW` using `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH`. Each entry already carries size, attributes and timestamps, so never make a per-file metadata call during listing.
+- [ ] Decide how marks reach accessibility before building custom draw. Either mirror marks into the control's selection state with `LVM_SETCALLBACKMASK` and `LVIS_SELECTED`, so UI Automation and Narrator see them while the model stays authoritative, or implement a custom UI Automation provider. Verify with Narrator and Accessibility Insights that the focused row and its marked state are announced.
+- [ ] Load shell icons and overlays on a worker thread with its own COM initialization. Show a generic icon until the real one arrives. Never call `SHGetFileInfo` or the system image list from the UI thread for an uncached entry.
+- [ ] Watch each visible directory with `ReadDirectoryChangesW`. Coalesce notifications, treat buffer overflow as a full rescan, apply changes to the snapshot by identity and preserve the cursor and marks. Refresh affected panels when a job finishes. Watching a network share must not block local panels.
+- [ ] Connect real directory workers. Support arrows, Page Up/Down, Home/End, Tab, Enter, Backspace and Insert. Restore the previous cursor when returning to a parent.
+- [ ] Use native custom-draw notifications for file colors and marks. Distinguish the active panel, focused row and marked files with borders or symbols as well as color. Respect high contrast, DPI scaling and system fonts.
+- [ ] Add timings for input processing, enumeration, first visible rows and completed sorting. Run section 5 before expanding scope.
+
+**Exit check.** With 100,000 files in one panel, rapidly change folders in the other. Late batches never replace the current location. Selection survives sorting. A slow share cannot block local browsing. Files created, renamed or deleted by another program appear in the panel without losing the cursor. Narrator announces the focused row and whether it is marked.
+
+### M2 · Finish everyday navigation
+
+- [ ] Add independent tabs, history, editable paths, drive selection, quick filtering, configurable shortcuts and mask-based marking. Persist tabs and column widths with a recoverable settings file.
+- [ ] Add a compact menu and function-key strip. Offer a modern system theme and an optional charcoal, silver, teal and yellow Navigator palette. Avoid retro ornament. Make extension colors configurable.
+- [ ] Implement F3 as a bounded, streaming text/hex viewer. Use F4 to launch the configured external editor for local files. Show failures without losing the selection.
+- [ ] Show the Explorer context menu (`IContextMenu`) for the action targets from Shift+F10, the Menu key and right-click. Support drag-and-drop between panels and with Explorer using `IDropTarget` and `IDataObject`. Route dropped copies and moves through the job planner in section M3, not through the shell.
+- [ ] Add Alt+F7 find files: name masks, text content, size and date filters, streamed results, cancellation, and a "feed to panel" view that reuses branch-view commands once M4 exists.
+
+**Exit check.** A keyboard-only user can find, mark, inspect and return to the same files after switching tabs. The context menu acts on the marked files, not the row under the mouse alone. Opening a multi-gigabyte file does not allocate its full size.
+
+### M3 · Make local operations reliable
+
+- [ ] Implement F5 copy, F6 move/rename, F7 create folder and F8 recycle. Resolve the opposite panel as the default destination. Show paths, item counts and overwrite choices before committing conflicts.
+- [ ] Build an operation plan before writing. Reject self-copy, recursive destinations and stale sources. Treat junctions and symlinks explicitly. Do not follow directory reparse points by default.
+- [ ] Run jobs off the UI thread with progress, cooperative cancellation and per-item outcomes. Stage copies in the destination directory. Perform same-volume moves as an atomic `MoveFileExW` rename without copying. For cross-volume moves, remove the source only after a successful copy, verification and destination commit.
+- [ ] Define copy fidelity. Preserve timestamps, attributes and alternate data streams (`CopyFileExW` copies streams). Make ACLs, sparse and compressed state, and hard links explicit options with documented defaults. Report anything the destination cannot hold, such as streams on FAT32, instead of dropping it silently.
+- [ ] Define verification. By default compare size and timestamps after the copy and before removing a moved source. Offer full hash verification as an option, since it doubles the read I/O.
+- [ ] Use the Windows Recycle Bin when available, through `IFileOperation` with `FOFX_RECYCLEONDELETE` and `FOF_WANTNUKEWARNING`. Without those flags the shell can delete permanently when a file is too large for the bin or lives on a share or removable drive. If recycling is unavailable, stop and require a separate explicit decision before permanent deletion. Never silently fall back.
+- [ ] Preserve enough job state to identify partial work after a crash. Never automatically replay destructive actions on restart.
+
+**Exit check.** Inject access denied, disk full, conflicting destinations, interrupted copies, locked files and disconnected drives. Recycle a file larger than the bin's quota and a file on a network share, and confirm that both stop for an explicit decision. Check that copied files keep their timestamps, attributes and streams. Verify fixture contents independently. No failed move loses its source and no unapproved overwrite occurs.
+
+### M4 · Branch view
+
+- [ ] Make Ctrl+B toggle a recursive, flat view rooted at the active directory. Stream files with a relative-path column, optional depth limit, exclusions and a count of unreadable locations. Allow cancellation and immediate return.
+- [ ] Reuse normal panel commands. Track identical basenames in separate folders independently. When flattening a copy would collide, show the conflicts and offer to preserve relative paths.
+- [ ] Keep incomplete results visibly labeled. A bulk operation snapshots its exact targets before confirmation. Later arrivals cannot join the job.
+
+**Exit check.** Select two identically named files in different directories, sort during scanning, copy both with paths preserved, then leave branch view. The original location and cursor return intact.
+
+### M5 · Multi-rename
+
+- [ ] Ctrl+M opens a native preview table of source path, proposed name and validation result. Start with name, extension, counter, case conversion, search/replace, regular expressions and reusable presets.
+- [ ] Specify the rename mask grammar before building the parser: `[N]` name, `[E]` extension, `[C]` counter with optional start, step and width (`[C:3]` for three digits, `[C10+5:3]` to start at 10 in steps of 5), `[N2-5]` name characters 2 to 5, `[P]` parent folder name, `[Y][M][D]` modified date, and `[[` / `]]` for literal brackets. Report an unknown or malformed placeholder in the preview instead of passing it through.
+- [ ] Freeze the input order for counters. Validate names per destination directory, including reserved Windows names, trailing dots and spaces, case-only changes, duplicate outputs and existing unselected files.
+- [ ] Ask each directory whether it is case-sensitive (`FILE_CASE_SENSITIVE_INFO`, set on folders used by WSL) instead of assuming case-insensitive NTFS. Apply duplicate and case-only rules according to the answer.
+- [ ] Recheck sources and destinations at commit time. Resolve swaps and cycles through unique temporary names. Record each step so interrupted jobs can be inspected and safely reversed where possible.
+- [ ] Offer undo only when the affected entries still match the recorded changes. Report conflicts instead of overwriting intervening edits.
+
+**Exit check.** Test swaps, three-way cycles, case-only renames, duplicate targets, mixed parent directories, a case-sensitive folder, cancellation and restart midway through a job. Preview alone never writes files.
+
+### M6 · Archives as folders
+
+- [ ] Begin with ZIP. Enter opens an archive, Backspace leaves its root, F3 previews a member, F5 extracts or adds files, Alt+F5 packs and Alt+F9 extracts. Keep unsupported edit and move commands disabled.
+- [ ] Index the directory once per archive revision. Read member data on demand. Build replacements beside the original, verify them and check the original has not changed before replacement.
+- [ ] Reject absolute paths, parent traversal, device paths and unsafe links. Verify destination containment, including existing junctions. Bound expanded bytes and entry counts. Prompt before exceeding configured limits.
+- [ ] Evaluate 7z, TAR variants and RAR reading after ZIP passes. Check each dependency's license, supported operations and memory use before adopting it.
+
+**Exit check.** Test large ZIPs, non-ASCII names, corrupt data, duplicates, traversal attempts, insufficient space and cancellation. A failed rewrite leaves the original intact. No extraction escapes the chosen destination.
+
+### M7 · Folder comparison and synchronization
+
+- [ ] Shift+F2 compares the two panels' current directories: mark files that are newer, missing or different on each side, and show a summary. Compare by name, size and modified time by default, with optional byte-by-byte or hash comparison. Allow a configurable timestamp tolerance for FAT and network volumes.
+- [ ] Open a synchronization view for two directory trees. Scan both sides on workers with cancellation and stream results into a native virtual list showing relative path, left and right size and time, and the proposed action (copy left, copy right, delete, skip, conflict).
+- [ ] Support one-way (mirror or update) and two-way modes, include/exclude masks, subdirectory recursion, symlink and junction handling consistent with M3, and case-only differences according to each directory's case sensitivity.
+- [ ] Never act on a scan directly. Build a full operation plan from the reviewed rows, show counts and bytes per action, and require confirmation. Execute it through the M3 job engine with the same staging, verification, recycle and conflict rules. Recheck each item at commit time and report items that changed since the scan instead of overwriting them.
+- [ ] Mark items that exist on both sides but changed on both since the last sync as conflicts. Never resolve a conflict automatically. Deletions in mirror mode go to the Recycle Bin, with the M3 rules when it is unavailable.
+- [ ] Reuse the core comparison and plan logic for archives in read-only comparison, so a ZIP can be compared with a folder.
+
+**Exit check.** Synchronize two fixture trees containing new, deleted, modified, conflicting, case-only and identically timestamped but different files. Edit a file between scan and commit and confirm it is reported, not overwritten. Cancel midway and confirm both trees are consistent and the remaining plan is identifiable. Verify the result against independently computed fixture hashes.
+
+### M8 · Ship Windows 1.0
+
+- [ ] Run all gates on a clean Windows 11 x64 machine as a standard user. Recheck keyboard focus, Narrator, high contrast, mixed-DPI displays, long paths, UNC paths and removable drives. Accessibility is designed in M1; this is the full regression pass, not the first check.
+- [ ] Publish a portable ZIP containing `fn.exe`, license texts, third-party notices, checksums, release notes and a shortcut guide. Document the settings location, backup and recovery process.
+- [ ] Add an opt-in update check that compares the running version with the latest published release and links to its notes and download. Never download or replace the executable automatically in 1.0. Respect offline use and make the check easy to turn off.
+- [ ] Decide on code signing. An unsigned `fn.exe` triggers Microsoft Defender SmartScreen warnings until it builds reputation. Document the warning and checksum verification if 1.0 ships unsigned. Decide separately on signed installers.
+- [ ] Tag the tested commit, retain performance results and list unsupported archive operations. Require explicit review of any unresolved risk of data loss.
+
+**Exit check.** The packaged build passes section 6 on a second Windows installation without development tools. No known data-loss defect remains open.
+
+## 4. Keyboard contract
+
+| Default | Action |
+|---|---|
+| Tab / Enter / Backspace | Switch panel / open item / go up |
+| Alt+F1 / Alt+F2 | Drive selection for the left / right panel |
+| Ctrl+T / Ctrl+W / Ctrl+Tab | New tab / close tab / next tab |
+| Ctrl+S / typing a letter | Quick filter / jump to the first matching name |
+| Alt+Left / Alt+Right / Alt+Down | History back / forward / history list |
+| Alt+F7 | Find files |
+| Shift+F2 / Ctrl+Shift+S | Compare panels / synchronize directories |
+| Shift+F10 / Menu key | Explorer context menu for the targets |
+| Insert / Space | Toggle mark and advance / toggle mark or request folder size |
+| Numpad + / − / * | Select by mask / deselect by mask / invert marks |
+| F3 / F4 | View / edit |
+| F5 / F6 / F7 / F8 | Copy / move or rename / create directory / recycle |
+| Ctrl+B / Ctrl+M | Branch view / multi-rename |
+| Alt+F5 / Alt+F9 | Pack / extract |
+| Esc | Cancel the focused interaction or dismiss its dialog |
+| F10 / Alt+F4 | Activate the menu bar (Windows convention) / quit |
+
+F10 follows the Windows convention and opens the menu bar. Offer "F10 quits" as an option for users coming from Norton-style file managers. Never intercept Alt+F4.
+
+Route shortcuts by focus. Typing in an editor or filename field must not trigger panel operations. Show the effective shortcut next to the command and allow remapping.
+
+## 5. Responsiveness checks
+
+Use a release build on the Windows development machine. Compare with Total Commander on the same display, drive and fixtures, matching sort mode, visible columns, icon settings and cache conditions. Separate process startup from navigation in a running process. Record hardware, refresh rate, Windows build, software versions and commit.
+
+| Test | Method | Proposed acceptance target |
+|---|---|---|
+| Startup | Measure process start to first usable two-panel window over 20 launches. Separate first launch from warm launches. | Warm median under 300 ms |
+| Keyboard | Record 200 arrow, Insert and Tab events during idle and background work. Measure visible feedback with synchronized input/video capture where available. | 95th percentile within one display refresh of Total Commander |
+| Scrolling | Use 1,000, 100,000 and 1,000,000 entries. Scroll for 30 seconds while changing selection. | At 60 Hz, 99th percentile interval between presented frames at most 33 ms |
+| Directory entry | Time Enter to first visible rows and separately to stable sort in a cached 100,000-file folder. | First rows within 100 ms at the median |
+| Concurrent work | Scan a deep tree while copying, changing directories and marking rows. Repeat with a stalled share. | No local UI stall above 100 ms attributable to background work |
+| Resource use | Record private working set, idle CPU, handle count and memory after 100 navigation cycles. | No sustained growth after caches settle |
+
+Treat the numbers as provisional engineering goals. Report the median, 95th percentile and worst outliers when sample size permits. Label event-handler timings separately from visible latency. Use an in-memory million-row fixture for rendering and a real directory for filesystem measurements. Never combine those results. If a target fails, profile the failing step before changing UI technology.
+
+## 6. End-to-end release scenario
+
+Use a disposable test tree with nested folders, repeated filenames, Unicode names and known file hashes.
+
+1. Open the tree on the left and an empty destination on the right. Enter branch view and filter for JPEGs.
+2. Mark images from different folders. Preview a deliberate naming collision and confirm that applying it is blocked.
+3. Correct the mask to `Paris_[C:3]` with the extension mask `[E]`, so names become `Paris_001.jpg` and so on. Apply it, check the resulting names, undo and repeat.
+4. Pack the selection into a ZIP in the opposite panel. Browse the ZIP, preview a member and extract into a fresh directory.
+5. Compare the extracted hashes with the original fixture manifest. Repeat with a cancelled archive rewrite and confirm that the previous ZIP remains readable.
+6. Synchronize the extracted directory one-way into a second copy of the fixture after changing, adding and deleting files there. Review the plan, apply it and confirm both trees match the manifest.
+
+Automate command, planning and filesystem tests with isolated temporary directories. Add Windows UI Automation checks for focus and visible results. Keep hands-on keyboard and visual latency checks in the release checklist.
+
+## 7. M9 · Native macOS frontend
+
+Begin after the Windows release gate. Use a Mac with Xcode tools for native builds, profiling, accessibility tests and release signing. Keep Windows as the primary development environment for the shared Rust code.
+
+- [ ] Add an AppKit application using `NSWindow`, `NSSplitView`, `NSTableView` with reusable cells, native menus, Finder integration and Trash.
+- [ ] Reuse command identifiers, selection rules, job planning, archive logic and rename previews. Map Command-key conventions and provide configurable function keys.
+- [ ] Test case-sensitive and case-insensitive volumes, Unicode filename behavior, permissions, external volumes and keyboard navigation. Keep Windows-specific validation behind the filesystem adapter.
+- [ ] Run the shared scenario, check VoiceOver and repeat the responsiveness tests on Mac hardware. Package, sign and notarize the distribution build.
+
+**Completion gate.** Both frontends pass identical operation and selection tests. Native differences are documented in the shortcut guide. Each platform can build without the other platform's UI dependencies.
+
+## Engineering references
+
+- [Rust installation and Windows prerequisites](https://rust-lang.org/install)
+- [Microsoft Rust bindings for Windows](https://github.com/microsoft/windows-rs)
+- [Win32 virtual list-view controls and cache hints](https://learn.microsoft.com/en-us/windows/win32/controls/list-view-controls-overview)
+- [Apple AppKit table views](https://developer.apple.com/documentation/appkit/nstableview)
+- [Rust bindings for NSTableView](https://docs.rs/objc2-app-kit/latest/objc2_app_kit/struct.NSTableView.html)
+
