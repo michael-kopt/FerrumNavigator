@@ -1,22 +1,29 @@
-//! Background directory enumeration.
+//! Background directory enumeration and change watching.
 //!
-//! Each load runs on its own worker thread so a stalled share cannot delay
-//! another panel. Workers stream entries in bounded batches through a bounded
-//! queue and wake the UI at most once until it drains the queue. Cancelled
-//! workers stop at the next entry; a worker stuck inside an OS call simply
-//! finishes later and its results are dropped by request id.
+//! Each shown location has its own worker thread, so a stalled share cannot
+//! delay another panel. The worker starts watching before it lists (so no
+//! change is missed), streams entries in bounded batches through a bounded
+//! queue, and then stays on to turn change notifications into updates:
+//! notifications are coalesced, changed names are looked up one by one, and
+//! an overflow or a large burst triggers a complete re-listing. Workers wake
+//! the UI at most once until it drains the queue. A cancelled worker stops at
+//! its next check; one stuck inside an OS call finishes later and its results
+//! are dropped by request id.
 
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::entry::{Attributes, Entry, EntryKind};
-use crate::panel::RequestId;
+use crate::metrics;
+use crate::panel::{RequestId, Update};
 
 /// Entries in the first batch: small, so the first rows appear quickly.
 const FIRST_BATCH: usize = 256;
@@ -26,6 +33,15 @@ const BATCH: usize = 4096;
 const FLUSH_AFTER: Duration = Duration::from_millis(50);
 /// Batches the queue holds before workers wait for the UI.
 const QUEUE_DEPTH: usize = 64;
+/// How often an idle watcher checks for cancellation.
+const WATCH_POLL: Duration = Duration::from_millis(200);
+/// Notifications closer together than this are coalesced.
+const QUIET: Duration = Duration::from_millis(50);
+/// Longest a burst is held before it is applied, so a folder that changes
+/// continuously still refreshes a few times a second.
+const MAX_HOLD: Duration = Duration::from_millis(300);
+/// More changed names than this are cheaper to apply as a re-listing.
+const MAX_NAMES: usize = 512;
 
 /// Lists a directory. Implementations call `sink` once per entry, excluding
 /// `.` and `..`, and stop when it returns `Break`.
@@ -35,6 +51,32 @@ pub trait Enumerator: Send + Sync + 'static {
         dir: &Path,
         sink: &mut dyn FnMut(Entry) -> ControlFlow<()>,
     ) -> io::Result<()>;
+
+    /// Looks up one entry. `Ok(None)` means it does not exist.
+    fn stat(&self, dir: &Path, name: &OsStr) -> io::Result<Option<Entry>>;
+}
+
+/// What a watcher reports about a directory.
+#[derive(Debug)]
+pub enum DirChange {
+    /// These entries (direct children, by name) were added, removed, renamed
+    /// or modified.
+    Names(Vec<OsString>),
+    /// Changes were lost (buffer overflow) or the watch failed: re-list.
+    Rescan,
+}
+
+/// Stops watching when dropped.
+pub trait WatchGuard: Send {}
+
+/// Reports changes to a directory's direct children until the guard drops.
+/// `notify` is called from a background thread.
+pub trait Watcher: Send + Sync + 'static {
+    fn watch(
+        &self,
+        dir: &Path,
+        notify: Box<dyn Fn(DirChange) + Send + Sync>,
+    ) -> io::Result<Box<dyn WatchGuard>>;
 }
 
 /// Portable enumerator based on `std::fs::read_dir`.
@@ -52,21 +94,31 @@ impl Enumerator for StdEnumerator {
             let Ok(metadata) = item.metadata() else {
                 continue;
             };
-            let name = item.file_name();
-            let kind = if metadata.is_dir() {
-                EntryKind::Directory
-            } else {
-                EntryKind::File
-            };
-            let attributes = attributes_of(&name, &metadata);
-            let size = if metadata.is_dir() { 0 } else { metadata.len() };
-            let entry = Entry::new(name, kind, size, metadata.modified().ok(), attributes);
-            if sink(entry).is_break() {
+            if sink(entry_from(item.file_name(), &metadata)).is_break() {
                 break;
             }
         }
         Ok(())
     }
+
+    fn stat(&self, dir: &Path, name: &OsStr) -> io::Result<Option<Entry>> {
+        match std::fs::symlink_metadata(dir.join(name)) {
+            Ok(metadata) => Ok(Some(entry_from(name.to_os_string(), &metadata))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn entry_from(name: OsString, metadata: &std::fs::Metadata) -> Entry {
+    let kind = if metadata.is_dir() {
+        EntryKind::Directory
+    } else {
+        EntryKind::File
+    };
+    let attributes = attributes_of(&name, metadata);
+    let size = if metadata.is_dir() { 0 } else { metadata.len() };
+    Entry::new(name, kind, size, metadata.modified().ok(), attributes)
 }
 
 #[cfg(windows)]
@@ -126,6 +178,18 @@ pub enum LoadEvent {
         request: RequestId,
         error: Option<String>,
     },
+    /// Changes after the listing completed.
+    Update {
+        side: Side,
+        request: RequestId,
+        update: Update,
+    },
+    /// The location can no longer be listed (deleted, disconnected).
+    Lost {
+        side: Side,
+        request: RequestId,
+        error: String,
+    },
 }
 
 /// Called from a worker thread when results are waiting. The Windows
@@ -134,6 +198,7 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Loader {
     enumerator: Arc<dyn Enumerator>,
+    watcher: Option<Arc<dyn Watcher>>,
     sender: SyncSender<LoadEvent>,
     receiver: Receiver<LoadEvent>,
     waker: Waker,
@@ -148,10 +213,16 @@ impl std::fmt::Debug for Loader {
 }
 
 impl Loader {
-    pub fn new(enumerator: Arc<dyn Enumerator>, waker: Waker) -> Self {
+    /// Without a watcher, locations are listed once and only reload on request.
+    pub fn new(
+        enumerator: Arc<dyn Enumerator>,
+        watcher: Option<Arc<dyn Watcher>>,
+        waker: Waker,
+    ) -> Self {
         let (sender, receiver) = sync_channel(QUEUE_DEPTH);
         Self {
             enumerator,
+            watcher,
             sender,
             receiver,
             waker,
@@ -160,8 +231,8 @@ impl Loader {
         }
     }
 
-    /// Starts enumerating `path` for `side`, cancelling that side's previous
-    /// load.
+    /// Starts listing and watching `path` for `side`, cancelling that side's
+    /// previous worker.
     pub fn start(&self, side: Side, request: RequestId, path: PathBuf) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Some(previous) = self.cancel[side.index()]
@@ -181,9 +252,10 @@ impl Loader {
             pending: self.pending.clone(),
         };
         let enumerator = self.enumerator.clone();
+        let watcher = self.watcher.clone();
         let spawned = thread::Builder::new()
             .name(format!("load-{side:?}-{request}"))
-            .spawn(move || worker.run(&*enumerator, &path));
+            .spawn(move || worker.run(&*enumerator, watcher.as_deref(), &path));
         if let Err(error) = spawned {
             // Report through the normal path so the panel leaves "loading".
             let _ = self.sender.try_send(LoadEvent::Done {
@@ -230,7 +302,29 @@ impl Worker {
         }
     }
 
-    fn run(&self, enumerator: &dyn Enumerator, path: &Path) {
+    fn run(&self, enumerator: &dyn Enumerator, watcher: Option<&dyn Watcher>, path: &Path) {
+        // Watch first, so changes made while listing are not missed.
+        let (changes_tx, changes) = channel();
+        let guard = watcher.and_then(|watcher| {
+            let notify = Box::new(move |change| {
+                let _ = changes_tx.send(change);
+            });
+            watcher
+                .watch(path, notify)
+                .map_err(|error| {
+                    metrics::log(format_args!("watch {}: {error}", path.display()));
+                })
+                .ok()
+        });
+
+        let listed = self.list(enumerator, path);
+        if listed && let Some(_guard) = guard {
+            self.watch_loop(enumerator, path, &changes);
+        }
+    }
+
+    /// Streams the listing. Returns whether it succeeded.
+    fn list(&self, enumerator: &dyn Enumerator, path: &Path) -> bool {
         let mut batch = Vec::with_capacity(FIRST_BATCH);
         let mut limit = FIRST_BATCH;
         let mut last_flush = Instant::now();
@@ -259,11 +353,95 @@ impl Worker {
                 entries: batch,
             });
         }
+        let succeeded = result.is_ok();
         self.send(LoadEvent::Done {
             side: self.side,
             request: self.request,
             error: result.err().map(|e| e.to_string()),
         });
+        succeeded
+    }
+
+    /// Turns change notifications into updates until cancelled or until the
+    /// watch ends.
+    fn watch_loop(&self, enumerator: &dyn Enumerator, path: &Path, changes: &Receiver<DirChange>) {
+        loop {
+            if self.cancelled() {
+                return;
+            }
+            let first = match changes.recv_timeout(WATCH_POLL) {
+                Ok(change) => change,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+
+            // Coalesce a burst: wait for a quiet gap, but never hold longer
+            // than MAX_HOLD.
+            let held_since = Instant::now();
+            let mut names = HashSet::new();
+            let mut rescan = false;
+            let mut absorb = |change| match change {
+                DirChange::Names(list) => names.extend(list),
+                DirChange::Rescan => rescan = true,
+            };
+            absorb(first);
+            while held_since.elapsed() < MAX_HOLD {
+                match changes.recv_timeout(QUIET) {
+                    Ok(change) => absorb(change),
+                    Err(_) => break,
+                }
+            }
+            if self.cancelled() {
+                return;
+            }
+
+            if rescan || names.len() > MAX_NAMES {
+                let mut upserts = Vec::new();
+                let result = enumerator.enumerate(path, &mut |entry| {
+                    if self.cancelled() {
+                        return ControlFlow::Break(());
+                    }
+                    upserts.push(entry);
+                    ControlFlow::Continue(())
+                });
+                match result {
+                    Ok(()) => self.send(LoadEvent::Update {
+                        side: self.side,
+                        request: self.request,
+                        update: Update {
+                            full: true,
+                            upserts,
+                            removes: Vec::new(),
+                        },
+                    }),
+                    Err(error) => {
+                        self.send(LoadEvent::Lost {
+                            side: self.side,
+                            request: self.request,
+                            error: error.to_string(),
+                        });
+                        return;
+                    }
+                }
+            } else {
+                let mut update = Update::default();
+                for name in names {
+                    match enumerator.stat(path, &name) {
+                        Ok(Some(entry)) => update.upserts.push(entry),
+                        Ok(None) => update.removes.push(name),
+                        // Unreadable right now (locked, in use): keep what we have.
+                        Err(_) => {}
+                    }
+                }
+                if !update.upserts.is_empty() || !update.removes.is_empty() {
+                    self.send(LoadEvent::Update {
+                        side: self.side,
+                        request: self.request,
+                        update,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -331,6 +509,7 @@ mod tests {
         let waker_signal = signal.clone();
         let loader = Loader::new(
             Arc::new(StdEnumerator),
+            None,
             Arc::new(move || waker_signal.wake()),
         );
         loader.start(Side::Left, 1, dir.clone());
@@ -346,6 +525,7 @@ mod tests {
         let waker_signal = signal.clone();
         let loader = Loader::new(
             Arc::new(StdEnumerator),
+            None,
             Arc::new(move || waker_signal.wake()),
         );
         loader.start(Side::Right, 1, temp_dir("missing").join("nope"));
@@ -369,6 +549,10 @@ mod tests {
                 .unwrap();
             Ok(())
         }
+
+        fn stat(&self, _dir: &Path, _name: &OsStr) -> io::Result<Option<Entry>> {
+            Ok(None)
+        }
     }
 
     /// Routes by path: "stall" blocks, anything else uses the real file system.
@@ -386,6 +570,10 @@ mod tests {
                 StdEnumerator.enumerate(dir, sink)
             }
         }
+
+        fn stat(&self, dir: &Path, name: &OsStr) -> io::Result<Option<Entry>> {
+            StdEnumerator.stat(dir, name)
+        }
     }
 
     #[test]
@@ -395,6 +583,7 @@ mod tests {
         let waker_signal = signal.clone();
         let loader = Loader::new(
             Arc::new(Mixed(Stalled(release.clone()))),
+            None,
             Arc::new(move || waker_signal.wake()),
         );
         let dir = temp_dir("local");
@@ -408,5 +597,167 @@ mod tests {
         *release.0.lock().unwrap() = true;
         release.1.notify_all();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    type Notify = Box<dyn Fn(DirChange) + Send + Sync>;
+
+    /// A watcher the test triggers by hand. It keeps the latest callback and
+    /// counts guards that are still alive.
+    #[derive(Default, Clone)]
+    struct FakeWatcher {
+        latest: Arc<Mutex<Option<Notify>>>,
+        live: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct FakeGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl WatchGuard for FakeGuard {}
+
+    impl Drop for FakeGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Watcher for FakeWatcher {
+        fn watch(&self, _dir: &Path, notify: Notify) -> io::Result<Box<dyn WatchGuard>> {
+            *self.latest.lock().unwrap() = Some(notify);
+            self.live.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeGuard(self.live.clone())))
+        }
+    }
+
+    impl FakeWatcher {
+        fn fire(&self, change: DirChange) {
+            (self.latest.lock().unwrap().as_ref().expect("watching"))(change);
+        }
+
+        fn live(&self) -> usize {
+            self.live.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Waits for the next Update or Lost event for `side`.
+    fn next_change(loader: &Loader, signal: &Signal) -> LoadEvent {
+        loop {
+            signal.wait();
+            if let Some(event) = loader
+                .drain()
+                .into_iter()
+                .find(|e| matches!(e, LoadEvent::Update { .. } | LoadEvent::Lost { .. }))
+            {
+                return event;
+            }
+        }
+    }
+
+    fn watched_loader() -> (Loader, Arc<Signal>, FakeWatcher) {
+        let signal = Arc::new(Signal::default());
+        let waker_signal = signal.clone();
+        let watcher = FakeWatcher::default();
+        let loader = Loader::new(
+            Arc::new(StdEnumerator),
+            Some(Arc::new(watcher.clone())),
+            Arc::new(move || waker_signal.wake()),
+        );
+        (loader, signal, watcher)
+    }
+
+    #[test]
+    fn changed_names_become_upserts_and_removes() {
+        let dir = temp_dir("watch-names");
+        std::fs::write(dir.join("old.txt"), b"x").unwrap();
+        let (loader, signal, watcher) = watched_loader();
+        loader.start(Side::Left, 7, dir.clone());
+        collect_until_done(&loader, &signal, Side::Left);
+
+        std::fs::remove_file(dir.join("old.txt")).unwrap();
+        std::fs::write(dir.join("new.txt"), b"12345").unwrap();
+        watcher.fire(DirChange::Names(vec!["old.txt".into()]));
+        watcher.fire(DirChange::Names(vec!["new.txt".into(), "old.txt".into()]));
+
+        let LoadEvent::Update {
+            request, update, ..
+        } = next_change(&loader, &signal)
+        else {
+            panic!("expected an update");
+        };
+        assert_eq!(request, 7);
+        assert!(!update.full);
+        assert_eq!(update.removes, [OsString::from("old.txt")]);
+        assert_eq!(update.upserts.len(), 1, "coalesced into one update");
+        assert_eq!(update.upserts[0].name(), "new.txt");
+        assert_eq!(update.upserts[0].size(), 5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overflow_triggers_a_full_listing() {
+        let dir = temp_dir("watch-rescan");
+        std::fs::write(dir.join("a"), b"").unwrap();
+        let (loader, signal, watcher) = watched_loader();
+        loader.start(Side::Left, 1, dir.clone());
+        collect_until_done(&loader, &signal, Side::Left);
+
+        std::fs::write(dir.join("b"), b"").unwrap();
+        watcher.fire(DirChange::Rescan);
+        let LoadEvent::Update { update, .. } = next_change(&loader, &signal) else {
+            panic!("expected an update");
+        };
+        assert!(update.full);
+        assert_eq!(update.upserts.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_location_is_reported_lost() {
+        let dir = temp_dir("watch-lost");
+        let (loader, signal, watcher) = watched_loader();
+        loader.start(Side::Right, 1, dir.clone());
+        collect_until_done(&loader, &signal, Side::Right);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        watcher.fire(DirChange::Rescan);
+        assert!(matches!(
+            next_change(&loader, &signal),
+            LoadEvent::Lost {
+                side: Side::Right,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn navigating_away_stops_the_previous_watch() {
+        let first = temp_dir("watch-stop-1");
+        let second = temp_dir("watch-stop-2");
+        let (loader, signal, watcher) = watched_loader();
+        loader.start(Side::Left, 1, first.clone());
+        collect_until_done(&loader, &signal, Side::Left);
+        assert_eq!(watcher.live(), 1);
+
+        loader.start(Side::Left, 2, second.clone());
+        collect_until_done(&loader, &signal, Side::Left);
+        // The old worker drops its watch at its next cancellation check.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watcher.live() > 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(watcher.live(), 1, "only the current location is watched");
+        std::fs::remove_dir_all(first).unwrap();
+        std::fs::remove_dir_all(second).unwrap();
+    }
+
+    #[test]
+    fn a_failed_listing_does_not_keep_watching() {
+        let (loader, signal, watcher) = watched_loader();
+        loader.start(Side::Left, 1, temp_dir("watch-fail").join("missing"));
+        let (_, error) = collect_until_done(&loader, &signal, Side::Left);
+        assert!(error.is_some());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watcher.live() > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(watcher.live(), 0);
     }
 }

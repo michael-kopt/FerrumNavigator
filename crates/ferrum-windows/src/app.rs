@@ -57,6 +57,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 use crate::fs_enum::FindFileEnumerator;
 use crate::panel_view::{PanelView, Theme, column_sort_key};
 use crate::shell;
+use crate::watch::DirectoryWatcher;
 
 const CLASS_NAME: PCWSTR = w!("FerrumNavigatorMain");
 
@@ -169,7 +170,11 @@ impl App {
         });
         Ok(Self {
             hwnd,
-            nav: RefCell::new(Navigator::new(Arc::new(FindFileEnumerator), waker)),
+            nav: RefCell::new(Navigator::new(
+                Arc::new(FindFileEnumerator),
+                Some(Arc::new(DirectoryWatcher)),
+                waker,
+            )),
             views,
             theme: RefCell::new(theme),
             dpi: Cell::new(dpi),

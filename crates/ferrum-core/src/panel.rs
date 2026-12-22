@@ -88,6 +88,17 @@ pub struct Totals {
     pub marked_bytes: u64,
 }
 
+/// Changes to a location reported after (or while) it was listed.
+#[derive(Debug, Default)]
+pub struct Update {
+    /// `upserts` is the complete content: anything else is gone.
+    pub full: bool,
+    /// New or changed entries, matched to existing ones by name.
+    pub upserts: Vec<Entry>,
+    /// Names that no longer exist.
+    pub removes: Vec<OsString>,
+}
+
 #[derive(Debug)]
 struct LoadTiming {
     started: Instant,
@@ -110,6 +121,8 @@ pub struct Panel {
     pending_focus: Option<String>,
     /// Sort keys of entries to mark when they arrive (refresh).
     pending_marks: HashSet<String>,
+    /// Updates that arrived while the listing was still streaming.
+    deferred: Vec<Update>,
     sort: Sort,
     request: RequestId,
     state: LoadState,
@@ -134,6 +147,7 @@ impl Panel {
             cursor_at_top: true,
             pending_focus: None,
             pending_marks: HashSet::new(),
+            deferred: Vec::new(),
             sort: Sort::default(),
             request: 0,
             state: LoadState::Idle,
@@ -261,6 +275,7 @@ impl Panel {
         self.cursor = 0;
         self.cursor_at_top = true;
         self.pending_focus = focus.map(|name| name.to_string_lossy().to_lowercase());
+        self.deferred.clear();
         self.state = LoadState::Loading;
         self.totals = Totals::default();
         self.timing = Some(LoadTiming {
@@ -362,10 +377,156 @@ impl Panel {
                 self.entries.len(),
             ));
         }
-        Some(ViewChange {
+        let mut change = ViewChange {
             status: true,
             ..ViewChange::default()
-        })
+        };
+        for update in std::mem::take(&mut self.deferred) {
+            change.merge(self.reconcile(update));
+        }
+        Some(change)
+    }
+
+    /// Applies changes reported for the current location. Updates that
+    /// arrive while the listing is still streaming wait until it completes.
+    pub fn apply_update(&mut self, request: RequestId, update: Update) -> Option<ViewChange> {
+        if request != self.request {
+            return None;
+        }
+        match self.state {
+            LoadState::Loading => {
+                self.deferred.push(update);
+                None
+            }
+            LoadState::Complete | LoadState::Failed(_) => {
+                if update.full {
+                    // A complete re-listing succeeded: the location is readable again.
+                    self.state = LoadState::Complete;
+                }
+                Some(self.reconcile(update))
+            }
+            LoadState::Idle => None,
+        }
+    }
+
+    /// The location disappeared or became unreadable while shown.
+    pub fn mark_lost(&mut self, request: RequestId, error: String) -> Option<ViewChange> {
+        if request != self.request || self.state == LoadState::Loading {
+            return None;
+        }
+        let mut change = self.reconcile(Update {
+            full: true,
+            ..Update::default()
+        });
+        self.state = LoadState::Failed(error);
+        change.status = true;
+        Some(change)
+    }
+
+    /// Merges an update into the snapshot by name. Marks stay with their
+    /// entries; the cursor stays on its entry, or on the same row when its
+    /// entry was removed.
+    fn reconcile(&mut self, update: Update) -> ViewChange {
+        let started = Instant::now();
+        let before = self.cursor;
+        let cursor_key = match self.row(self.cursor) {
+            Some(Row::Entry { entry, .. }) => Some(entry.sort_key().to_owned()),
+            _ => None,
+        };
+
+        let mut index_of: std::collections::HashMap<String, usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.sort_key().to_owned(), i))
+            .collect();
+        let mut keep = vec![!update.full; self.entries.len()];
+        for name in &update.removes {
+            if let Some(&i) = index_of.get(&name.to_string_lossy().to_lowercase()) {
+                keep[i] = false;
+            }
+        }
+        let (mut added, mut changed) = (0usize, 0usize);
+        for entry in update.upserts {
+            match index_of.get(entry.sort_key()) {
+                Some(&i) => {
+                    // Present again (full update) or modified: keep its mark.
+                    keep[i] = true;
+                    self.entries[i] = entry;
+                    changed += 1;
+                }
+                None => {
+                    index_of.insert(entry.sort_key().to_owned(), self.entries.len());
+                    self.entries.push(entry);
+                    self.marked.push(false);
+                    keep.push(true);
+                    added += 1;
+                }
+            }
+        }
+        let removed = keep.iter().filter(|&&k| !k).count();
+
+        let mut entries = Vec::with_capacity(self.entries.len() - removed);
+        let mut marked = Vec::with_capacity(entries.capacity());
+        for ((entry, mark), keep) in std::mem::take(&mut self.entries)
+            .into_iter()
+            .zip(std::mem::take(&mut self.marked))
+            .zip(keep)
+        {
+            if keep {
+                entries.push(entry);
+                marked.push(mark);
+            }
+        }
+        self.entries = entries;
+        self.marked = marked;
+
+        let sort = self.sort;
+        let entries = &self.entries;
+        self.order = (0..entries.len() as u32).collect();
+        self.order
+            .sort_by(|&a, &b| sort.compare(&entries[a as usize], &entries[b as usize]));
+        self.recount();
+
+        let last = self.row_count().saturating_sub(1);
+        self.cursor = cursor_key
+            .and_then(|key| self.entries.iter().position(|e| e.sort_key() == key))
+            .and_then(|index| self.row_of_entry(index))
+            .unwrap_or(before.min(last));
+
+        metrics::log(format_args!(
+            "update {}: +{added} ~{changed} -{removed}{} in {:.1} ms, {} entries",
+            self.location
+                .as_deref()
+                .map(Path::display)
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
+            if update.full { " (full)" } else { "" },
+            ms(started.elapsed()),
+            self.entries.len()
+        ));
+        ViewChange {
+            layout: true,
+            status: true,
+            cursor_from: (before != self.cursor).then_some(before),
+            ..ViewChange::default()
+        }
+    }
+
+    fn recount(&mut self) {
+        let mut totals = Totals::default();
+        for (entry, &marked) in self.entries.iter().zip(&self.marked) {
+            if entry.is_dir() {
+                totals.dirs += 1;
+            } else {
+                totals.files += 1;
+                totals.bytes += entry.size();
+            }
+            if marked {
+                adjust_mark_totals(&mut totals, entry, true);
+            }
+        }
+        self.totals = totals;
     }
 
     /// Sorts `entries[start..end]` and merges them into `order`. Linear in the
@@ -694,6 +855,118 @@ mod tests {
         assert_eq!(cursor_name(&panel), "b");
         assert_eq!(panel.marked_rows().collect::<Vec<_>>(), [0]);
         assert_eq!(panel.totals().marked_bytes, 1);
+    }
+
+    fn update(upserts: Vec<Entry>, removes: &[&str]) -> Update {
+        Update {
+            full: false,
+            upserts,
+            removes: removes.iter().map(OsString::from).collect(),
+        }
+    }
+
+    #[test]
+    fn updates_add_change_and_remove_by_name() {
+        let mut panel = loaded("/data", vec![file("a", 1), file("c", 3), file("d", 4)]);
+        let request = panel.request();
+        panel
+            .apply_update(request, update(vec![file("b", 2), file("C", 30)], &["d"]))
+            .unwrap();
+        assert_eq!(names(&panel), ["..", "a", "b", "C"]);
+        assert_eq!(panel.totals().files, 3);
+        assert_eq!(panel.totals().bytes, 33);
+    }
+
+    #[test]
+    fn updates_keep_cursor_and_marks_on_their_entries() {
+        let mut panel = loaded("/", vec![file("m", 1), file("x", 2)]);
+        panel.toggle_mark_and_advance(); // mark m, cursor on x
+        let request = panel.request();
+        let change = panel
+            .apply_update(request, update(vec![file("a", 1), file("m", 5)], &[]))
+            .unwrap();
+        assert_eq!(names(&panel), ["a", "m", "x"]);
+        assert_eq!(cursor_name(&panel), "x");
+        assert_eq!(change.cursor_from, Some(1));
+        assert_eq!(panel.marked_rows().collect::<Vec<_>>(), [1]);
+        assert_eq!(panel.totals().marked_bytes, 5, "mark follows the new size");
+    }
+
+    #[test]
+    fn removing_the_cursor_entry_keeps_the_row() {
+        let mut panel = loaded("/", vec![file("a", 1), file("b", 1), file("c", 1)]);
+        panel.cursor_down(1); // b
+        let request = panel.request();
+        panel.apply_update(request, update(vec![], &["b"])).unwrap();
+        assert_eq!(cursor_name(&panel), "c");
+        panel.cursor_end();
+        panel.apply_update(request, update(vec![], &["c"])).unwrap();
+        assert_eq!(cursor_name(&panel), "a", "clamped to the last row");
+    }
+
+    #[test]
+    fn full_update_replaces_content_and_keeps_marks_of_survivors() {
+        let mut panel = loaded("/", vec![file("a", 1), file("b", 1), file("c", 1)]);
+        panel.toggle_mark_and_advance(); // a
+        panel.toggle_mark_and_advance(); // b
+        let request = panel.request();
+        let full = Update {
+            full: true,
+            upserts: vec![file("b", 1), file("z", 1)],
+            removes: vec![],
+        };
+        panel.apply_update(request, full).unwrap();
+        assert_eq!(names(&panel), ["b", "z"]);
+        assert_eq!(panel.marked_rows().collect::<Vec<_>>(), [0]);
+        assert_eq!(panel.totals().marked_files, 1);
+    }
+
+    #[test]
+    fn updates_during_loading_wait_for_completion() {
+        let mut panel = Panel::new();
+        let (request, _) = panel.begin_load("/".into(), None, false);
+        panel.apply_batch(request, vec![file("a", 1)]);
+        assert!(
+            panel
+                .apply_update(request, update(vec![file("b", 1)], &["a"]))
+                .is_none()
+        );
+        assert_eq!(names(&panel), ["a"]);
+        let change = panel.finish_load(request, None).unwrap();
+        assert!(change.layout);
+        assert_eq!(names(&panel), ["b"]);
+    }
+
+    #[test]
+    fn stale_updates_are_ignored() {
+        let mut panel = loaded("/", vec![file("a", 1)]);
+        let old = panel.request();
+        let (_, _) = panel.begin_load("/other".into(), None, false);
+        assert!(
+            panel
+                .apply_update(old, update(vec![file("x", 1)], &[]))
+                .is_none()
+        );
+        assert!(panel.mark_lost(old, "gone".into()).is_none());
+    }
+
+    #[test]
+    fn lost_location_empties_the_panel_and_reports_failure() {
+        let mut panel = loaded("/data", vec![file("a", 1)]);
+        let request = panel.request();
+        panel
+            .mark_lost(request, "The folder was deleted".into())
+            .unwrap();
+        assert_eq!(names(&panel), [".."]);
+        assert!(matches!(panel.state(), LoadState::Failed(_)));
+        // It comes back when a full listing succeeds again.
+        let full = Update {
+            full: true,
+            upserts: vec![file("a", 1)],
+            removes: vec![],
+        };
+        panel.apply_update(request, full).unwrap();
+        assert_eq!(*panel.state(), LoadState::Complete);
     }
 
     #[test]

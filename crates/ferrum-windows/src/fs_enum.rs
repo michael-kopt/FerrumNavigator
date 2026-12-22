@@ -7,7 +7,7 @@
 //! Thread contract: runs on loader worker threads only. Owns its find handle
 //! and closes it on every path out.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -16,12 +16,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ferrum_core::{Attributes, Entry, EntryKind, Enumerator};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, FILETIME, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, FindClose,
-    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_FLAGS,
+    FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
 
@@ -45,7 +47,7 @@ impl Enumerator for FindFileEnumerator {
         dir: &Path,
         sink: &mut dyn FnMut(Entry) -> ControlFlow<()>,
     ) -> io::Result<()> {
-        let pattern = search_pattern(dir);
+        let pattern = wide_path(&dir.join("*"));
         let mut data = WIN32_FIND_DATAW::default();
         // SAFETY: `pattern` is NUL-terminated and outlives the call; `data`
         // is a valid WIN32_FIND_DATAW out-parameter for FindExInfoBasic.
@@ -84,13 +86,43 @@ impl Enumerator for FindFileEnumerator {
             }
         }
     }
+
+    fn stat(&self, dir: &Path, name: &OsStr) -> io::Result<Option<Entry>> {
+        let path = wide_path(&dir.join(name));
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: as in `enumerate`; the name holds no wildcards (Windows
+        // file names cannot contain them), so this matches one entry.
+        let handle = unsafe {
+            FindFirstFileExW(
+                PCWSTR(path.as_ptr()),
+                FindExInfoBasic,
+                (&raw mut data).cast(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_FLAGS(0),
+            )
+        };
+        match handle {
+            Ok(handle) if handle != INVALID_HANDLE_VALUE => {
+                drop(FindHandle(handle));
+                Ok(to_entry(&data))
+            }
+            Err(error)
+                if error.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                    || error.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(to_io(&error)),
+            Ok(_) => Err(io::Error::last_os_error()),
+        }
+    }
 }
 
-/// `dir\*` as a NUL-terminated wide string. Paths at or beyond `MAX_PATH`
+/// A path as a NUL-terminated wide string. Paths at or beyond `MAX_PATH`
 /// get the `\\?\` prefix so they work without the system long-path policy.
-fn search_pattern(dir: &Path) -> Vec<u16> {
-    let joined = dir.join("*");
-    let mut wide: Vec<u16> = joined.as_os_str().encode_wide().collect();
+pub fn wide_path(path: &Path) -> Vec<u16> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     let is_drive_path = wide.len() > 2 && wide[1] == u16::from(b':');
     let is_unc = wide.starts_with(&[u16::from(b'\\'), u16::from(b'\\')]);
     let already_prefixed = wide.starts_with(&[92, 92, 63, 92]); // \\?\
@@ -168,7 +200,7 @@ pub fn system_to_filetime(time: SystemTime) -> Option<FILETIME> {
     })
 }
 
-fn to_io(error: &windows::core::Error) -> io::Error {
+pub fn to_io(error: &windows::core::Error) -> io::Error {
     let code = error.code().0 as u32;
     // HRESULT_FROM_WIN32: 0x8007xxxx carries a Win32 error code.
     if code & 0xFFFF_0000 == 0x8007_0000 {
@@ -225,10 +257,10 @@ mod tests {
     #[test]
     fn long_paths_get_the_extended_prefix() {
         let long = format!(r"C:\{}", "a".repeat(300));
-        let pattern = String::from_utf16_lossy(&search_pattern(Path::new(&long)));
+        let pattern = String::from_utf16_lossy(&wide_path(&Path::new(&long).join("*")));
         assert!(pattern.starts_with(r"\\?\C:\"));
         let unc = format!(r"\\server\share\{}", "b".repeat(300));
-        let pattern = String::from_utf16_lossy(&search_pattern(Path::new(&unc)));
+        let pattern = String::from_utf16_lossy(&wide_path(&Path::new(&unc).join("*")));
         assert!(pattern.starts_with(r"\\?\UNC\server\share\"));
     }
 

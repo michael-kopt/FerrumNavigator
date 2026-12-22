@@ -13,6 +13,8 @@ mod fs_enum;
 mod panel_view;
 #[cfg(windows)]
 mod shell;
+#[cfg(windows)]
+mod watch;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::loader::{Enumerator, LoadEvent, Loader, Side, Waker};
+use crate::loader::{Enumerator, LoadEvent, Loader, Side, Waker, Watcher};
 use crate::panel::{OpenAction, Panel, ViewChange};
 use crate::sort::SortKey;
 
@@ -54,11 +54,16 @@ pub struct Navigator {
 }
 
 impl Navigator {
-    pub fn new(enumerator: Arc<dyn Enumerator>, waker: Waker) -> Self {
+    /// With a watcher, shown locations refresh themselves when they change.
+    pub fn new(
+        enumerator: Arc<dyn Enumerator>,
+        watcher: Option<Arc<dyn Watcher>>,
+        waker: Waker,
+    ) -> Self {
         Self {
             panels: [Panel::new(), Panel::new()],
             active: Side::Left,
-            loader: Loader::new(enumerator, waker),
+            loader: Loader::new(enumerator, watcher, waker),
         }
     }
 
@@ -163,6 +168,19 @@ impl Navigator {
                     request,
                     error,
                 } => (side, self.panels[side.index()].finish_load(request, error)),
+                LoadEvent::Update {
+                    side,
+                    request,
+                    update,
+                } => (
+                    side,
+                    self.panels[side.index()].apply_update(request, update),
+                ),
+                LoadEvent::Lost {
+                    side,
+                    request,
+                    error,
+                } => (side, self.panels[side.index()].mark_lost(request, error)),
             };
             if let Some(change) = change {
                 effects.panel(side).merge(change);
@@ -210,6 +228,10 @@ mod tests {
             }
             Ok(())
         }
+
+        fn stat(&self, _dir: &Path, _name: &std::ffi::OsStr) -> io::Result<Option<Entry>> {
+            Ok(None)
+        }
     }
 
     fn navigator() -> (Navigator, Receiver<()>) {
@@ -218,7 +240,7 @@ mod tests {
         let waker: Waker = Arc::new(move || {
             let _ = tx.lock().unwrap().send(());
         });
-        (Navigator::new(Arc::new(Fixture), waker), rx)
+        (Navigator::new(Arc::new(Fixture), None, waker), rx)
     }
 
     /// Drains results until both panels finish loading.
