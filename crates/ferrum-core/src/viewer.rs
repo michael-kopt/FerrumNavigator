@@ -37,6 +37,16 @@ pub trait Source {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
 }
 
+impl<S: Source + ?Sized> Source for Box<S> {
+    fn len(&self) -> u64 {
+        (**self).len()
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        (**self).read_at(offset, buf)
+    }
+}
+
 /// A file opened for reading. Std opens files with full sharing, so the
 /// file can still be changed or deleted by others while it is viewed.
 #[derive(Debug)]

@@ -36,7 +36,7 @@ The first question to answer is whether moving the cursor, marking files and swi
 | Copy, move, rename, create folder, recycle | M3 | Planned, cancellable, crash-identifiable jobs |
 | Branch view (Ctrl+B) | M4 | Flat recursive view with relative paths |
 | Multi-rename (Ctrl+M) | M5 | Preview, mask grammar, presets, safe undo |
-| ZIP archives as folders, pack and extract | M6 | 7z, TAR and RAR reading evaluated afterwards |
+| ZIP archives as folders, pack and extract | M6 | 7z, TAR and RAR reading evaluated: TAR and 7z recommended, RAR not now |
 | Folder comparison | M7 | By name, size, date and optional content |
 | Folder synchronization | M7 | Previewed plan, one- or two-way, through the job planner |
 | Portable package and update notice | M8 | Opt-in update check |
@@ -171,12 +171,33 @@ cargo build --release --locked -p ferrum-windows
 
 ### M6 · Archives as folders
 
-- [ ] Begin with ZIP. Enter opens an archive, Backspace leaves its root, F3 previews a member, F5 extracts or adds files, Alt+F5 packs and Alt+F9 extracts. Keep unsupported edit and move commands disabled.
-- [ ] Index the directory once per archive revision. Read member data on demand. Build replacements beside the original, verify them and check the original has not changed before replacement.
-- [ ] Reject absolute paths, parent traversal, device paths and unsafe links. Verify destination containment, including existing junctions. Bound expanded bytes and entry counts. Prompt before exceeding configured limits.
-- [ ] Evaluate 7z, TAR variants and RAR reading after ZIP passes. Check each dependency's license, supported operations and memory use before adopting it.
+- [x] Begin with ZIP. Enter opens an archive, Backspace leaves its root, F3 previews a member, F5 extracts or adds files, Alt+F5 packs and Alt+F9 extracts. Keep unsupported edit and move commands disabled.
+  *(Slice 1 done, browsing and viewing: Enter on a `.zip` file opens it like a folder, also from a typed path, the history and saved tabs. Backspace leaves it. F3 or Enter views a file inside; it is unpacked and checked once on a thread (Esc stops), then read where needed, so large files need little memory and nothing is written to the disk. The branch view works inside. All commands that need real files say why they are not available. An archive that changes on the disk is shown again on Ctrl+R, not by itself. Checked by `verify-zip.ps1`. Slice 2 done, extracting: F5 inside an archive copies out through the same job as any copy, so conflicts, staging, checking and stopping work alike. Alt+F9 unpacks one or several archives, each into a folder with its name unless that is switched off. Dates, attributes and the mark of a downloaded archive are passed on. Checked by `verify-unpack.ps1`. Slice 3 done, packing: Alt+F5 makes a ZIP archive or adds to one, F5 copies into the archive the other panel shows, or any typed one. Conflicts are decided as in any copy. Junctions and symbolic links are left out and listed. Data streams and permissions of the packed files are not kept, as ZIP has no common way for them. Checked by `verify-pack.ps1`, with .NET and `tar` reading the result. Not done, and not planned here: moving into or deleting from an archive, archives within archives, copying from one archive straight into another, dragging files in or out, setting a password.)*
+- [x] Index the directory once per archive revision. Read member data on demand. Build replacements beside the original, verify them and check the original has not changed before replacement.
+  *(Reading done: `ferrum-core/src/zip.rs`, our own reader for stored and Deflate members, ZIP64, UTF-8 and code page 437 names. Unpacking uses `miniz_oxide`, MIT OR Zlib OR Apache-2.0, two packages. Files with a password and other methods are listed and refused with the reason. Writing done: `ferrum-core/src/pack.rs`. The new archive is built beside the old one, new files first and then everything old as it was, unread, so also files we could not unpack stay. All new files are read back with their checksums, and the old archive must still be the same before it is replaced. Compression level 4: twice as fast as the usual 6, with results at most 2% larger where measured. Files over 4 GB and more than 65,535 files work.)*
+- [x] Reject absolute paths, parent traversal, device paths and unsafe links. Verify destination containment, including existing junctions. Bound expanded bytes and entry counts. Prompt before exceeding configured limits.
+  *(For browsing: names that lead outside the archive are not listed, and the status line counts them. Of several members with one name, compared without regard to case, the last is shown. For extracting: names Windows cannot have and symbolic links are left out and listed before anything is written. A junction at the destination is a conflict and never followed, and an archive is never replaced by a file it holds. More than 10 GB or 100,000 files (`unpack_ask_gb`, `unpack_ask_files` in the settings file), or more than the drive has free, asks first. A file that unpacks to another size than recorded is stopped and removed. Running out of space midway was not tried on a full drive.)*
+- [x] Evaluate 7z, TAR variants and RAR reading after ZIP passes. Check each dependency's license, supported operations and memory use before adopting it. *(Evaluated 2026-12-22, nothing adopted yet. Speed and memory measured on 253 MB of programs and source text; "damaged" is 40 seconds of randomly altered archives per library.)*
+
+  | Format | Library | License | New packages | Program grows by | Speed | Peak memory | Damaged input |
+  |---|---|---|---|---|---|---|---|
+  | TAR | own reader | – | 0 | not measured | – | – | to be written |
+  | .gz | `miniz_oxide`, already in use | MIT/Zlib/Apache-2.0 | 0 | – | not measured | – | tested with ZIP |
+  | .zst | `ruzstd` 0.9.1 | MIT | 2 | 111 KB | 494 MB/s | 3 MB | no panic |
+  | .bz2 | `bzip2` 0.6.1 (`libbz2-rs-sys`) | MIT/Apache-2.0, bzip2 | 2 | 38 KB | 66 MB/s | 3 MB | no panic |
+  | .xz | `lzma-rust2` | Apache-2.0 | 11 alone, 8 on top of 7z | 66 KB | 140 MB/s | 12 MB | no panic |
+  | 7z | `sevenz-rust2` 0.29.0 | Apache-2.0 | 4 | 287 KB | 185 MB/s | 12 MB | no panic |
+  | RAR | `rars` 0.13.5 | Apache-2.0 | 13 | about 1.7 MB | not measured | not measured | no panic |
+
+  - **Recommended:** TAR with all four compressions, and 7z, for reading and unpacking only. All of it is Rust, none needs a C compiler. Memory depends on the dictionary an archive asks for; the 7z and xz libraries accept a limit.
+  - **7z limits:** without further packages no passwords (about 15 more) and no PPMd or BZip2 inside 7z. 7-Zip's usual LZMA and LZMA2 work.
+  - **No index:** a compressed TAR must be read from the start to be listed, and a file in it or in a solid 7z needs everything before it unpacked. Listing needs progress and Esc, and unpacking has to go in the archive's own order.
+  - **RAR: not now.** `unrar` is C++ (needs a C++ compiler) and its license forbids using it to make a RAR archiver. `rars` has a plain license and read 105 of 205 sample files whole; nearly all others were encrypted or split, which were not enabled or tried. But it is a very large (about 200,000 lines), new library begun as an experiment with AI agents.
+  - **Not through Windows:** the system's own `tar.exe` 3.8.9 crashes when packing a file named "Grüße.txt" on this PC and cannot list such names; its library has no documented interface that we found.
 
 **Exit check.** Test large ZIPs, non-ASCII names, corrupt data, duplicates, traversal attempts, insufficient space and cancellation. A failed rewrite leaves the original intact. No extraction escapes the chosen destination.
+
+*(Passed for ZIP, but for insufficient space: only the warning beforehand was tried, not a drive that fills up.)*
 
 ### M7 · Folder comparison and synchronization
 

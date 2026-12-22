@@ -584,6 +584,10 @@ impl PanelView {
                 }
                 None => text::status_line(&totals, state, separator),
             };
+            let status = match panel.archive_note() {
+                Some(note) => format!("{note} \u{2014} {status}"),
+                None => status,
+            };
             let line = match panel.filter() {
                 Some(filter) => format!(" Filter \u{201C}{filter}\u{201D} \u{2014} {status}"),
                 None => format!(" {status}"),
@@ -591,6 +595,12 @@ impl PanelView {
             // SAFETY: `self.status` is a live static control.
             let _ = unsafe { SetWindowTextW(self.status, &HSTRING::from(line)) };
         }
+    }
+
+    /// Shows a message in the status line until the next change.
+    pub fn show_message(&self, text: &str) {
+        // SAFETY: `self.status` is a live static control.
+        let _ = unsafe { SetWindowTextW(self.status, &HSTRING::from(format!(" {text}"))) };
     }
 
     /// Repaints the cursor row after the active panel changed.

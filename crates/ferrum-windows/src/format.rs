@@ -2,15 +2,18 @@
 
 use std::time::SystemTime;
 
-use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Globalization::{
     DATE_SHORTDATE, GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, LOCALE_STHOUSAND,
     TIME_NOSECONDS,
 };
-use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::System::Time::{
+    FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+    TzSpecificLocalTimeToSystemTime,
+};
 use windows::core::PCWSTR;
 
-use crate::fs_enum::system_to_filetime;
+use crate::fs_enum::{filetime_to_system, system_to_filetime};
 
 /// The user's digit-group separator, e.g. "," or a no-break space.
 pub fn thousands_separator() -> String {
@@ -22,6 +25,40 @@ pub fn thousands_separator() -> String {
         Ok(len) if len > 1 => String::from_utf16_lossy(&buffer[..len - 1]),
         _ => ",".to_owned(),
     }
+}
+
+/// Local midnight at the start of a calendar day, as a system time.
+pub fn local_midnight(year: i32, month: u32, day: u32) -> Option<SystemTime> {
+    let part = |value: u32| u16::try_from(value).ok();
+    from_clock([u16::try_from(year).ok()?, part(month)?, part(day)?, 0, 0, 0])
+}
+
+/// The system time of year, month, day, hour, minute and second where the
+/// user is.
+pub fn from_clock([year, month, day, hour, minute, second]: [u16; 6]) -> Option<SystemTime> {
+    let local = SYSTEMTIME {
+        wYear: year,
+        wMonth: month,
+        wDay: day,
+        wHour: hour,
+        wMinute: minute,
+        wSecond: second,
+        ..Default::default()
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut filetime = FILETIME::default();
+    // SAFETY: all pointers refer to live locals of the right types.
+    unsafe {
+        TzSpecificLocalTimeToSystemTime(None, &local, &mut utc).ok()?;
+        SystemTimeToFileTime(&utc, &mut filetime).ok()?;
+    }
+    filetime_to_system(filetime)
+}
+
+/// The opposite of [`from_clock`].
+pub fn to_clock(time: SystemTime) -> Option<[u16; 6]> {
+    let t = local_time(time)?;
+    Some([t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond])
 }
 
 /// Year, month and day in the user's time zone.

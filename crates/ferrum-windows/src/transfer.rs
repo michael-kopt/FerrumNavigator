@@ -23,14 +23,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use ferrum_core::job::{Answer, Failure, Job, Keep, Options, Report, Verify};
+use ferrum_core::archive;
+use ferrum_core::archive::{Archives, Extracting};
+use ferrum_core::job::{Answer, Failure, FileOps, Job, Keep, Options, Report, Verify};
 use ferrum_core::journal::{self, Interrupted, Record};
+use ferrum_core::pack::{self, Packing};
 use ferrum_core::plan::{
     self, Choice, Conflict, Destination, Links, NodeKind, Operation, Plan, PlanError, Planner,
-    Refusal, Request, Steps,
+    Refusal, Request, Steps, Unpack,
 };
 use ferrum_core::text::{group_digits, human_bytes};
-use ferrum_core::{Waker, fileops};
+use ferrum_core::{Enumerator, Waker, fileops};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, CreateFontIndirectW, DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK,
@@ -53,9 +56,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
     ES_READONLY, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GWL_STYLE,
-    GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW,
-    IsChild, IsDialogMessageW, IsWindowVisible, LoadCursorW, MB_ICONWARNING, MB_OK, MSG,
-    MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW, RegisterClassExW,
+    GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IDYES,
+    IsChild, IsDialogMessageW, IsWindowVisible, LoadCursorW, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK,
+    MB_YESNO, MSG, MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW, RegisterClassExW,
     SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND,
@@ -82,6 +85,7 @@ const WM_APP_GONE: u32 = WM_APP + 43;
 const CLASS: PCWSTR = w!("FerrumTransfer");
 const PROGRESS_CLASS: PCWSTR = w!("msctls_progress32");
 const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
 const BS_DEFPUSHBUTTON: u32 = 0x0001;
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const SS_NOPREFIX: u32 = 0x0080;
@@ -108,6 +112,7 @@ const ID_STORAGE: u16 = 106;
 const ID_HARD_LINKS: u16 = 107;
 const ID_LIST: u16 = 104;
 const ID_PATHS: u16 = 108;
+const ID_OWN_FOLDER: u16 = 109;
 const ID_USE_PATHS: u16 = 114;
 const ID_OVERWRITE: u16 = 110;
 const ID_OLDER: u16 = 111;
@@ -149,9 +154,75 @@ pub struct Sources {
     pub names: Vec<OsString>,
     /// They come from a list that does not have every file.
     pub incomplete: bool,
+    /// Set when they are in an archive, or are archives to unpack.
+    pub unpacking: Option<Unpacking>,
+    /// Set when they may go into an archive.
+    pub packing: Option<IntoArchive>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IntoArchive {
+    pub archives: Arc<Archives>,
+    /// The destination is an archive in any case, by this name when only a
+    /// folder is typed.
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Unpacking {
+    pub archives: Arc<Archives>,
+    /// The sources are archives, all of which is unpacked.
+    pub whole: bool,
+    /// More than this asks first.
+    pub ask_bytes: u64,
+    pub ask_files: u64,
+}
+
+impl Unpacking {
+    /// What to ask before running `steps`, if anything: an archive of a few
+    /// KB can hold more than the drive.
+    fn question(&self, steps: &Steps, target: &Path) -> Option<String> {
+        let (bytes, files) = (steps.totals.bytes, steps.totals.files);
+        let free = crate::copy_ops::free_space(target);
+        let full = free.filter(|&free| free < bytes);
+        if full.is_none() && bytes <= self.ask_bytes && files <= self.ask_files {
+            return None;
+        }
+        let size = human_bytes(bytes);
+        let count = if files == 1 {
+            "1 file"
+        } else {
+            &format!("{files} files")
+        };
+        let room = full.map_or(String::new(), |free| {
+            format!("\n\nOnly {} are free there.", human_bytes(free))
+        });
+        Some(format!(
+            "This unpacks {size} in {count} to\n{}{room}\n\nGo on?",
+            target.display()
+        ))
+    }
 }
 
 impl Sources {
+    fn whole(&self) -> bool {
+        self.unpacking.as_ref().is_some_and(|u| u.whole)
+    }
+
+    /// The folder a typed relative path starts from: never one in an archive.
+    fn base(&self) -> PathBuf {
+        self.unpacking
+            .as_ref()
+            .and_then(|u| u.archives.archive_of(&self.folder))
+            .and_then(|archive| archive.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.folder.clone())
+    }
+
+    /// The question is only what archive to pack into.
+    fn packs(&self) -> bool {
+        self.packing.as_ref().is_some_and(|p| p.name.is_some())
+    }
+
     fn has_paths(&self) -> bool {
         self.names
             .iter()
@@ -172,8 +243,12 @@ thread_local! {
 
 enum Mail {
     Planned(std::result::Result<Plan, PlanError>),
-    Ready(std::result::Result<Steps, String>),
+    /// With a question to ask before starting.
+    Ready(std::result::Result<(Steps, Option<String>), String>),
 }
+
+/// Where to, and the archive that is in.
+type IntoResult = std::result::Result<(Destination, Option<PathBuf>), String>;
 
 struct Review {
     plan: Plan,
@@ -209,6 +284,8 @@ struct Transfer {
     /// Where the items go, for refreshing and the progress text.
     target: RefCell<PathBuf>,
     renamed: RefCell<Option<OsString>>,
+    /// The archive the items go into.
+    into: RefCell<Option<PathBuf>>,
     phase: RefCell<Phase>,
     page: Cell<Page>,
     options: Cell<Options>,
@@ -300,6 +377,8 @@ pub fn temporary_question(job: &Interrupted) -> String {
 pub fn ask(main: HWND, separator: &str, sources: Sources, suggested: &str) -> Result<()> {
     let transfer = create(main, separator, sources)?;
     set_text(transfer.control(ID_TARGET), suggested);
+    // Contents scattered over a folder are hard to collect again.
+    transfer.send(ID_OWN_FOLDER, BM_SETCHECK, 1, 0);
     transfer.set_modal(true);
     transfer.show(Page::Ask);
     Ok(())
@@ -307,7 +386,7 @@ pub fn ask(main: HWND, separator: &str, sources: Sources, suggested: &str) -> Re
 
 /// Starts without asking, for a rename.
 pub fn start(main: HWND, separator: &str, sources: Sources, to: Destination) -> Result<()> {
-    create(main, separator, sources)?.begin(to, Links::Keep);
+    create(main, separator, sources)?.begin(to, Links::Keep, None);
     Ok(())
 }
 
@@ -359,6 +438,8 @@ fn create<'a>(main: HWND, separator: &str, sources: Sources) -> Result<&'a Trans
     // SAFETY: a null module name returns the running executable's handle.
     let instance = unsafe { GetModuleHandleW(None)? };
     let title = match sources.operation {
+        _ if sources.whole() => w!("Unpack"),
+        _ if sources.packs() => w!("Pack"),
         Operation::Copy => w!("Copy"),
         Operation::Move => w!("Move"),
     };
@@ -387,9 +468,15 @@ fn create<'a>(main: HWND, separator: &str, sources: Sources) -> Result<&'a Trans
         let ok = tab | BS_DEFPUSHBUTTON;
         let edit = tab | ES_AUTOHSCROLL as u32;
         // In tab order.
-        let specs: [(u16, PCWSTR, PCWSTR, u32); 23] = [
+        let specs: [(u16, PCWSTR, PCWSTR, u32); 24] = [
             (ID_LABEL, WC_STATICW, w!(""), text),
             (ID_TARGET, WC_EDITW, w!(""), edit),
+            (
+                ID_OWN_FOLDER,
+                WC_BUTTONW,
+                w!("Into a &folder with the archive's name"),
+                check,
+            ),
             (ID_PATHS, WC_BUTTONW, w!("Keep relative &folders"), check),
             (
                 ID_VERIFY,
@@ -469,6 +556,7 @@ fn create<'a>(main: HWND, separator: &str, sources: Sources) -> Result<&'a Trans
         target: RefCell::new(sources.folder.clone()),
         sources,
         renamed: RefCell::new(None),
+        into: RefCell::new(None),
         phase: RefCell::new(Phase::Ask),
         page: Cell::new(Page::None),
         options: Cell::new(Options::default()),
@@ -707,8 +795,21 @@ impl Transfer {
         }
         let edit = self.control(ID_TARGET);
         let typed = crate::app::expand_environment(&crate::panel_view::window_text(edit));
-        match plan::destination(&self.sources.folder, &self.sources.names, &typed) {
-            Ok(to) => {
+        let plain = typed.trim().trim_matches('"').trim();
+        // Several files come out of an archive, so they need a folder.
+        let typed = if self.sources.whole() && !plain.is_empty() {
+            format!("{plain}\\")
+        } else {
+            typed
+        };
+        let base = self.sources.base();
+        let (folder, names) = (&self.sources.folder, &self.sources.names);
+        let to = self.archive_target(&base, &typed).unwrap_or_else(|| {
+            let to = plan::destination_from(&base, folder, names, &typed)?;
+            Ok((to, None))
+        });
+        match to {
+            Ok((to, into)) => {
                 let verify = if self.checked(ID_VERIFY) {
                     Verify::Contents
                 } else {
@@ -725,13 +826,89 @@ impl Transfer {
                 } else {
                     Links::Keep
                 };
-                self.begin(to, links);
+                self.begin(to, links, into);
             }
             Err(message) => {
                 self.warn(&message);
                 focus(edit);
             }
         }
+    }
+
+    /// Reads a typed destination that is an archive or in one; `None` when
+    /// it is neither.
+    fn archive_target(&self, base: &Path, typed: &str) -> Option<IntoResult> {
+        let mut path = ferrum_core::location::resolve_input(Some(base), typed)?;
+        let end = typed.trim().trim_matches('"').trim();
+        let folder = end.ends_with(['\\', '/']);
+        if let Some(name) = self.sources.packing.as_ref().and_then(|p| p.name.as_ref()) {
+            if folder || path.is_dir() {
+                path.push(name);
+            }
+            let file = path.file_name()?.to_owned();
+            if !archive::is_archive_name(&file) {
+                let mut file = file;
+                file.push(".zip");
+                path.set_file_name(file);
+            }
+            return Some(Ok((Destination::Folder(path.clone()), Some(path))));
+        }
+        let (found, inside) = archive::locate(&path)?;
+        if self.sources.names.len() != 1 {
+            return Some(
+                self.may_pack()
+                    .map(|_| (Destination::Folder(path), Some(found))),
+            );
+        }
+        if inside.as_os_str().is_empty() && !folder {
+            // One file onto another, as anywhere else.
+            return None;
+        }
+        Some(self.may_pack().and_then(|archives| {
+            let parent = path.parent().unwrap_or(&path);
+            let there = path.file_name().map(|last| archives.stat(parent, last));
+            let is_folder = match there {
+                _ if folder => true,
+                Some(Ok(Some(entry))) => entry.is_dir(),
+                Some(Err(error)) => return Err(format!("{}: {error}", found.display())),
+                _ => false,
+            };
+            let to = if is_folder {
+                Destination::Folder(path.clone())
+            } else {
+                let last = path.file_name().unwrap_or_default().to_string_lossy();
+                if let Some(problem) = fileops::name_problem(&last) {
+                    return Err(problem);
+                }
+                Destination::As(path.clone())
+            };
+            Ok((to, Some(found)))
+        }))
+    }
+
+    fn may_pack(&self) -> std::result::Result<Arc<Archives>, String> {
+        match &self.sources.packing {
+            Some(packing) => Ok(packing.archives.clone()),
+            None if self.sources.unpacking.is_some() => Err(
+                "Files in an archive cannot go straight into another one. Copy them to a folder \
+                 first."
+                    .to_owned(),
+            ),
+            None => Err("Files can only be copied into an archive, not moved (F5).".to_owned()),
+        }
+    }
+
+    /// What reads and writes for this transfer.
+    fn ops(&self) -> Arc<dyn FileOps> {
+        let archives = match (&self.sources.unpacking, &self.sources.packing) {
+            (Some(unpacking), _) => &unpacking.archives,
+            (None, Some(packing)) if self.into.borrow().is_some() => &packing.archives,
+            _ => return Arc::new(WindowsOps),
+        };
+        Arc::new(Extracting {
+            ops: WindowsOps,
+            archives: archives.clone(),
+        })
     }
 
     fn warn(&self, message: &str) {
@@ -746,8 +923,28 @@ impl Transfer {
         }
     }
 
+    /// Asks a question whose safe answer is no.
+    fn ask(&self, question: &str) -> bool {
+        // SAFETY: a live window of this thread; owner and strings are valid
+        // for the call.
+        unsafe {
+            let owner = if IsWindowVisible(self.hwnd).as_bool() {
+                self.hwnd
+            } else {
+                self.main
+            };
+            MessageBoxW(
+                Some(owner),
+                &HSTRING::from(question),
+                &HSTRING::from(ferrum_core::APP_NAME),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) == IDYES
+        }
+    }
+
     /// Plans on a worker thread.
-    fn begin(&self, to: Destination, links: Links) {
+    fn begin(&self, to: Destination, links: Links, into: Option<PathBuf>) {
+        self.into.replace(into.clone());
         match &to {
             Destination::Folder(folder) => *self.target.borrow_mut() = folder.clone(),
             Destination::As(path) => {
@@ -766,6 +963,12 @@ impl Transfer {
             keep_paths: self.checked(ID_PATHS),
             destination: to,
             links,
+            unpack: match self.sources.whole() {
+                false => Unpack::No,
+                true if self.checked(ID_OWN_FOLDER) => Unpack::OwnFolder,
+                true => Unpack::Contents,
+            },
+            into,
         };
         self.plan(request);
     }
@@ -782,9 +985,10 @@ impl Transfer {
     fn plan(&self, request: Request) {
         *self.request.borrow_mut() = Some(request.clone());
         let cancel = self.cancel.clone();
+        let ops = self.ops();
         self.work(move || {
             let planner = Planner {
-                enumerator: &WindowsOps,
+                enumerator: &*ops,
                 same_volume: &same_volume,
                 cancel: &cancel,
             };
@@ -818,7 +1022,9 @@ impl Transfer {
             plan.has_same_names()
                 && self.sources.has_paths()
                 && self.request.borrow().as_ref().is_some_and(|r| {
-                    !r.keep_paths && matches!(r.destination, Destination::Folder(_))
+                    !r.keep_paths
+                        && r.unpack != Unpack::Contents
+                        && matches!(r.destination, Destination::Folder(_))
                 }),
         );
         if plan.is_empty() {
@@ -930,34 +1136,59 @@ impl Transfer {
 
     /// Turns the decided plan into steps; looks up free names on the disk.
     fn prepare(&self, plan: Plan) {
-        self.work(move || Mail::Ready(plan.steps(&WindowsOps).map_err(|e| e.to_string())));
+        let ops = self.ops();
+        let unpacking = self.sources.unpacking.clone();
+        self.work(move || {
+            let steps = plan.steps(&*ops).map_err(|e| e.to_string());
+            Mail::Ready(steps.map(|steps| {
+                let question = unpacking.and_then(|u| u.question(&steps, plan.target()));
+                (steps, question)
+            }))
+        });
     }
 
-    fn ready(&self, result: std::result::Result<Steps, String>) {
+    fn ready(&self, result: std::result::Result<(Steps, Option<String>), String>) {
         if self.cancel.load(Ordering::Relaxed) {
             return self.close();
         }
-        let started = result.and_then(|steps| {
+        if let Ok((_, Some(question))) = &result {
+            let go_on = self.ask(question);
+            if !go_on || self.cancel.load(Ordering::Relaxed) {
+                return self.close();
+            }
+        }
+        let started = result.and_then(|(steps, _)| {
             if steps.steps.is_empty() {
                 return Ok(None);
             }
             let target = self.hwnd.0 as usize;
             let waker: Waker = Arc::new(move || post(target, WM_APP_JOB));
+            let into = self.into.borrow().clone();
             let record = JOURNALS.get().map(|dir| Record {
                 dir: dir.clone(),
-                task: self.sources.operation.into(),
+                task: match into {
+                    Some(_) => journal::Task::Pack,
+                    None => self.sources.operation.into(),
+                },
                 from: self.sources.folder.clone(),
-                to: self.target.borrow().clone(),
+                to: match into.as_ref().and_then(|archive| archive.parent()) {
+                    Some(parent) => parent.to_path_buf(),
+                    None => self.target.borrow().clone(),
+                },
             });
-            Job::start(
-                steps,
-                Arc::new(WindowsOps),
-                self.options.get(),
-                record,
-                waker,
-            )
-            .map(Some)
-            .map_err(|e| e.to_string())
+            if let Some(archive) = into {
+                let packing = Packing {
+                    archive,
+                    local: format::from_clock,
+                    clock: format::to_clock,
+                };
+                return pack::start(steps, self.ops(), packing, record, waker)
+                    .map(Some)
+                    .map_err(|e| e.to_string());
+            }
+            Job::start(steps, self.ops(), self.options.get(), record, waker)
+                .map(Some)
+                .map_err(|e| e.to_string())
         });
         match started {
             Ok(Some(job)) => {
@@ -1116,6 +1347,8 @@ impl Transfer {
             unsafe { (IsWindowVisible(self.hwnd).as_bool(), GetForegroundWindow()) };
         self.page.set(page);
         let verb = match self.sources.operation {
+            _ if self.sources.whole() => "Unpack",
+            _ if self.sources.packs() => "Pack",
             Operation::Copy => "Copy",
             Operation::Move => "Move",
         };
@@ -1356,14 +1589,22 @@ impl Transfer {
         match page {
             Page::Ask => {
                 full(ID_TARGET, row, &mut y);
-                if self.sources.has_paths() {
+                if self.sources.whole() {
+                    full(ID_OWN_FOLDER, s(20), &mut y);
+                } else if self.sources.has_paths() {
                     full(ID_PATHS, s(20), &mut y);
                 }
-                full(ID_VERIFY, s(20), &mut y);
-                full(ID_LINKS, s(20), &mut y);
-                full(ID_PERMISSIONS, s(20), &mut y);
-                full(ID_STORAGE, s(20), &mut y);
-                full(ID_HARD_LINKS, s(20), &mut y);
+                // An archive that is written is always checked.
+                if !self.sources.packs() {
+                    full(ID_VERIFY, s(20), &mut y);
+                }
+                // Archives have none of these.
+                if self.sources.unpacking.is_none() && !self.sources.packs() {
+                    full(ID_LINKS, s(20), &mut y);
+                    full(ID_PERMISSIONS, s(20), &mut y);
+                    full(ID_STORAGE, s(20), &mut y);
+                    full(ID_HARD_LINKS, s(20), &mut y);
+                }
             }
             Page::Review if self.send(ID_LIST, LVM_GETITEMCOUNT, 0, 0) > 0 => {
                 full(ID_LIST, s(260), &mut y);
@@ -1463,8 +1704,31 @@ pub fn suggestion(sources: &Sources, other: Option<&Path>) -> String {
     };
     match (other, &sources.names[..]) {
         (Some(other), _) if !same(other) => into_folder(other),
+        _ if sources.unpacking.is_some() => into_folder(&sources.base()),
         (_, [name]) => sources.folder.join(name).display().to_string(),
         _ => into_folder(&sources.folder),
+    }
+}
+
+/// The name for an archive of the sources: that of a single one, or of
+/// their folder.
+pub fn archive_name(folder: &Path, names: &[OsString]) -> String {
+    let base = match names {
+        [name] => {
+            let name = Path::new(name);
+            if folder.join(name).is_dir() {
+                name.file_name()
+            } else {
+                name.file_stem()
+            }
+        }
+        _ => folder.file_name(),
+    };
+    let base = base.unwrap_or_default().to_string_lossy();
+    if base.is_empty() {
+        "Archive.zip".to_owned()
+    } else {
+        format!("{base}.zip")
     }
 }
 
@@ -1484,6 +1748,8 @@ mod tests {
             folder: PathBuf::from(r"D:\a"),
             names: names.iter().map(OsString::from).collect(),
             incomplete: false,
+            unpacking: None,
+            packing: None,
         };
         let (one, two) = (sources(&["x.txt"]), sources(&["x.txt", "y.txt"]));
         let other = |path: &'static str| Some(Path::new(path));

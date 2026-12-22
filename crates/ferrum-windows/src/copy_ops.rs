@@ -32,8 +32,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FindFirstStreamW, FindNextStreamW,
-    FindStreamInfoStandard, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    LPPROGRESS_ROUTINE_CALLBACK_REASON, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    FindStreamInfoStandard, GetDiskFreeSpaceExW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, LPPROGRESS_ROUTINE_CALLBACK_REASON, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, PROGRESS_CANCEL,
     PROGRESS_CONTINUE, SetFileAttributesW, WIN32_FIND_STREAM_DATA,
 };
@@ -145,6 +145,66 @@ impl FileOps for WindowsOps {
         losses.details.append(&mut details);
         // Last, because they may not allow any of the above.
         if keep.permissions && !fidelity::copy_permissions(source, staged) {
+            losses.data.push(PERMISSIONS.to_owned());
+        }
+        Ok(losses)
+    }
+
+    fn finish_unpacked(&self, archive: &Path, target: &Path, entry: &Entry) -> io::Result<Losses> {
+        let mut losses = Losses::default();
+        if !entry.is_dir() {
+            // Windows warns before running what came from the internet. A
+            // file from a downloaded archive did, too.
+            let mark = OsString::from(DOWNLOAD_MARK);
+            match copy_stream(&stream_path(archive, &mark), &stream_path(target, &mark)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound && marked(archive) => {
+                    losses
+                        .details
+                        .push("the mark of a downloaded file".to_owned());
+                }
+                _ => {}
+            }
+        }
+        if let Some(modified) = entry.modified() {
+            set_times(target, FileTimes::new().set_modified(modified))?;
+        }
+        let given = entry.attributes();
+        let attributes = [
+            (given.read_only, FILE_ATTRIBUTE_READONLY),
+            (given.hidden, FILE_ATTRIBUTE_HIDDEN),
+            (given.system, FILE_ATTRIBUTE_SYSTEM),
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .fold(0, |all, (_, flag)| all | flag.0);
+        if attributes != 0 {
+            set_attributes(target, attributes)?;
+        }
+        Ok(losses)
+    }
+
+    fn take_after(&self, old: &Path, new: &Path) -> io::Result<Losses> {
+        let metadata = fs::symlink_metadata(old)?;
+        let wanted = streams(old)?;
+        for (name, _) in &wanted {
+            // What fails here shows up as missing below.
+            let _ = copy_stream(&stream_path(old, name), &stream_path(new, name));
+        }
+        let mut losses = missing_streams(&wanted, &streams(new)?);
+        if !compress(
+            new,
+            metadata.file_attributes() & FILE_ATTRIBUTE_COMPRESSED.0 != 0,
+        ) {
+            losses.details.push("compression".to_owned());
+        }
+        let attributes = metadata.file_attributes() & KEPT_ATTRIBUTES;
+        if attributes != 0 {
+            set_attributes(new, attributes)?;
+        }
+        if let Ok(created) = metadata.created() {
+            set_times(new, FileTimes::new().set_created(created))?;
+        }
+        if !fidelity::copy_permissions(old, new) {
             losses.data.push(PERMISSIONS.to_owned());
         }
         Ok(losses)
@@ -343,6 +403,22 @@ unsafe extern "system" fn on_progress(
     } else {
         PROGRESS_CANCEL
     }
+}
+
+/// Whether the file has the mark of a download.
+fn marked(path: &Path) -> bool {
+    streams(path).is_ok_and(|all| all.iter().any(|(name, _)| name == DOWNLOAD_MARK))
+}
+
+/// The bytes this user can still write below `folder`, which may not exist
+/// yet. `None` when the system does not tell.
+pub fn free_space(folder: &Path) -> Option<u64> {
+    let there = folder.ancestors().find(|a| a.is_dir())?;
+    let path = wide_path(&there.join(""));
+    let mut free = 0;
+    // SAFETY: the path is NUL-terminated; `free` is a live out-parameter.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(path.as_ptr()), Some(&raw mut free), None, None) }.ok()?;
+    Some(free)
 }
 
 /// Whether two existing folders are on one volume. When unsure it says no,
@@ -639,6 +715,8 @@ mod tests {
                 keep_paths: false,
                 destination: Destination::Folder(self.at("dst")),
                 links: Links::Keep,
+                unpack: Default::default(),
+                into: None,
             })
             .unwrap();
             assert!(plan.refused().is_empty(), "{:?}", plan.refused());
@@ -1061,5 +1139,48 @@ mod tests {
         junction(&t.at("alias"), &t.at("src"));
         assert!(same_volume(&t.at("alias"), &t.at("dst")));
         assert!(!same_volume(&t.at("src"), &t.at("missing")), "unsure is no");
+    }
+
+    #[test]
+    fn unpacked_files_get_attributes_and_the_download_mark() {
+        use ferrum_core::entry::{Attributes, EntryKind};
+        let t = Temp::new("unpacked");
+        let (archive, file) = (t.at("src/a.zip"), t.at("dst/x.exe"));
+        fs::write(&archive, "zip").unwrap();
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let entry = |kind| {
+            let attributes = Attributes {
+                read_only: true,
+                hidden: true,
+                ..Attributes::default()
+            };
+            Entry::new("x.exe".into(), kind, 1, Some(time), attributes)
+        };
+        let mark = OsString::from(":Zone.Identifier");
+        for marked in [false, true] {
+            if marked {
+                fs::write(stream_path(&archive, &mark), "[ZoneTransfer]\r\nZoneId=3").unwrap();
+            }
+            fs::write(&file, "x").unwrap();
+            let losses = WindowsOps
+                .finish_unpacked(&archive, &file, &entry(EntryKind::File))
+                .unwrap();
+            assert_eq!(losses, Losses::default());
+            let text = fs::read_to_string(stream_path(&file, &mark));
+            assert_eq!(text.is_ok_and(|t| t.contains("ZoneId=3")), marked);
+            let metadata = fs::metadata(&file).unwrap();
+            assert_eq!(metadata.modified().unwrap(), time);
+            let wanted = FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0;
+            assert_eq!(metadata.file_attributes() & wanted, wanted);
+            WindowsOps.remove_file(&file).unwrap();
+        }
+        let folder = t.at("dst/sub");
+        fs::create_dir(&folder).unwrap();
+        WindowsOps
+            .finish_unpacked(&archive, &folder, &entry(EntryKind::Directory))
+            .unwrap();
+        assert_eq!(fs::metadata(&folder).unwrap().modified().unwrap(), time);
+        set_attributes(&folder, 0).unwrap();
+        assert!(free_space(&t.at("dst/not/there")).unwrap() > 0);
     }
 }

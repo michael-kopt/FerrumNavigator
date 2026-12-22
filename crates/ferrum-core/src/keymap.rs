@@ -45,6 +45,8 @@ pub enum Action {
     BranchView,
     BranchOptions,
     MultiRename,
+    Unpack,
+    Pack,
     View,
     Edit,
     Copy,
@@ -54,7 +56,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 38] = [
+    pub const ALL: [Action; 40] = [
         Action::Open,
         Action::GoParent,
         Action::SwitchPanel,
@@ -94,6 +96,8 @@ impl Action {
         Action::BranchView,
         Action::BranchOptions,
         Action::MultiRename,
+        Action::Unpack,
+        Action::Pack,
     ];
 
     /// The name used in the settings file (`key.<id>=…`).
@@ -144,6 +148,8 @@ impl Action {
             Action::BranchView => ("branch_view", "Branch view"),
             Action::BranchOptions => ("branch_options", "Branch view options"),
             Action::MultiRename => ("multi_rename", "Multi-rename"),
+            Action::Pack => ("pack", "Pack files"),
+            Action::Unpack => ("unpack", "Unpack archive"),
             Action::View => ("view", "View"),
             Action::Edit => ("edit", "Edit"),
             Action::Copy => ("copy", "Copy"),
@@ -362,6 +368,8 @@ impl Default for Keymap {
             (Chord::ctrl(0x42), A::BranchView),
             (Chord::ctrl_shift(0x42), A::BranchOptions),
             (Chord::ctrl(0x4D), A::MultiRename),
+            (Chord::alt(0x74), A::Pack),
+            (Chord::alt(0x78), A::Unpack),
             (Chord::new(0x73), A::Edit),
             (Chord::new(0x74), A::Copy),
             (Chord::new(0x75), A::Move),

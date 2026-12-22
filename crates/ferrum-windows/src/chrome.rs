@@ -85,6 +85,8 @@ pub fn build_menu(keymap: &Keymap, theme: ThemeChoice, function_keys: bool) -> R
                 Do(A::Move),
                 Do(A::Rename),
                 Do(A::MultiRename),
+                Do(A::Pack),
+                Do(A::Unpack),
                 Do(A::NewFolder),
                 Do(A::Delete),
                 Do(A::DeletePermanently),

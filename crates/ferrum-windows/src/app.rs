@@ -14,9 +14,11 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use ferrum_core::Enumerator;
+use ferrum_core::archive::Archives;
 use ferrum_core::fileops::{self, NewFolder};
 use ferrum_core::journal::Interrupted;
 use ferrum_core::keymap::{Action, Chord, Keymap};
@@ -27,9 +29,10 @@ use ferrum_core::settings::{
     ExtensionColor, Loaded, SavedTab, Settings, SettingsFile, ThemeChoice, WindowPlacement,
     editor_command,
 };
+use ferrum_core::zip::Content;
 use ferrum_core::{
-    BranchOptions, Command, Effects, Found, Navigator, Panel, Row, Side, SortKey, TabState, Waker,
-    location, metrics,
+    BranchOptions, Command, Effects, Found, Navigator, Panel, Row, Side, SortKey, TabState,
+    ViewChange, Waker, location, metrics,
 };
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -96,8 +99,8 @@ use crate::panel_view::{Palette, PanelView, Theme, column_sort_key};
 use crate::shell;
 use crate::shell_items;
 use crate::shell_ops::{self, DeleteMode, Outcome};
-use crate::transfer::{self, Finished, Sources};
-use crate::viewer;
+use crate::transfer::{self, Finished, IntoArchive, Sources, Unpacking as FromArchive};
+use crate::viewer::{self, Subject};
 use crate::watch::DirectoryWatcher;
 
 const CLASS_NAME: PCWSTR = w!("FerrumNavigatorMain");
@@ -109,6 +112,8 @@ const WM_APP_ERROR: u32 = WM_APP + 2;
 /// lParam is a `Box<(PathBuf, Vec<OsString>)>`: a folder and what was to be
 /// deleted from it.
 const WM_APP_DELETED: u32 = WM_APP + 4;
+/// lParam is a `Box<Unpacked>`.
+const WM_APP_UNPACKED: u32 = WM_APP + 5;
 
 /// Initial window size at 96 DPI.
 const INITIAL_WIDTH: i32 = 1200;
@@ -226,6 +231,9 @@ fn existing_location(path: &Path) -> Option<PathBuf> {
     if path.to_string_lossy().starts_with(r"\\") {
         return Some(path.to_path_buf());
     }
+    if ferrum_core::archive::locate(path).is_some() {
+        return Some(path.to_path_buf());
+    }
     path.ancestors().find(|p| p.is_dir()).map(Path::to_path_buf)
 }
 
@@ -233,6 +241,9 @@ struct App {
     hwnd: HWND,
     nav: RefCell<Navigator>,
     views: [PanelView; 2],
+    archives: Arc<Archives>,
+    /// A file in an archive being unpacked for the viewer.
+    unpacking: RefCell<Option<Unpacking>>,
     theme: RefCell<Theme>,
     dpi: Cell<u32>,
     split: Cell<f32>,
@@ -265,6 +276,15 @@ struct App {
     strip: FunctionStrip,
 }
 
+/// Set `cancel` to stop.
+struct Unpacking {
+    side: Side,
+    cancel: Arc<AtomicBool>,
+}
+
+/// The path of an unpacked file, and its content or what went wrong.
+type Unpacked = (Arc<AtomicBool>, PathBuf, std::io::Result<Content>);
+
 /// Preferences from the settings file that are not part of the session.
 #[derive(Debug, Clone, Default)]
 struct Prefs {
@@ -273,6 +293,8 @@ struct Prefs {
     keys: Vec<(String, String)>,
     extension_colors: Vec<ExtensionColor>,
     editor: String,
+    unpack_ask_gb: u64,
+    unpack_ask_files: u64,
     /// The branch view's options, as typed.
     branch: String,
     rename_presets: Vec<Preset>,
@@ -328,14 +350,20 @@ impl App {
                 )
             };
         });
+        let archives = Arc::new(Archives::new(
+            Arc::new(FindFileEnumerator),
+            crate::format::from_clock,
+        ));
         Ok(Self {
             hwnd,
             nav: RefCell::new(Navigator::new(
-                Arc::new(FindFileEnumerator),
+                archives.clone(),
                 Some(Arc::new(DirectoryWatcher)),
                 waker,
             )),
             views,
+            archives,
+            unpacking: RefCell::new(None),
             theme: RefCell::new(theme),
             dpi: Cell::new(dpi),
             split: Cell::new(0.5),
@@ -520,6 +548,8 @@ impl App {
             keys: source.keys,
             extension_colors: source.extension_colors,
             editor: source.editor,
+            unpack_ask_gb: source.unpack_ask_gb,
+            unpack_ask_files: source.unpack_ask_files,
             branch: prefs.branch.clone(),
             rename_presets: prefs.rename_presets.clone(),
             ..Settings::default()
@@ -675,6 +705,10 @@ impl App {
                 }
             }
         }
+        if let Some(path) = effects.view {
+            let side = self.nav.try_borrow().map_or(Side::Left, |nav| nav.active());
+            self.unpack(side, path);
+        }
         if let Some(path) = effects.launch {
             let target = self.hwnd.0 as usize;
             shell::open(path, move |message| post_error(target, message));
@@ -702,6 +736,9 @@ impl App {
     /// (screen coordinates, from a right-click), or at the cursor row. A
     /// click on empty space, or no targets, gives the folder's own menu.
     fn show_context_menu(&self, side: Side, at: Option<(POINT, bool)>) {
+        if self.refused_in_archive(side, Action::ContextMenu) {
+            return;
+        }
         let Some((folder, names, row)) = self.nav.try_borrow().ok().and_then(|nav| {
             let panel = nav.panel(side);
             let folder = panel.location()?.to_path_buf();
@@ -757,6 +794,10 @@ impl App {
         }
         let Some((folder, names)) = self.nav.try_borrow().ok().and_then(|nav| {
             let panel = nav.panel(side);
+            // Other programs cannot reach files in an archive.
+            if panel.in_archive() {
+                return None;
+            }
             Some((panel.location()?.to_path_buf(), panel.drag_names(row)))
         }) else {
             return false;
@@ -796,10 +837,126 @@ impl App {
         let Some(path) = self.cursor_file(side) else {
             return;
         };
+        if self.in_archive(side) {
+            self.unpack(side, path);
+        } else {
+            self.show_viewer(Subject::File(path));
+        }
+    }
+
+    fn show_viewer(&self, subject: Subject) {
         let palette = self.theme.borrow().palette;
-        if let Err(message) = viewer::open(&path, palette, self.hwnd) {
+        if let Err(message) = viewer::open(subject, palette, self.hwnd) {
             post_error(self.hwnd.0 as usize, message);
         }
+    }
+
+    fn in_archive(&self, side: Side) -> bool {
+        self.nav
+            .try_borrow()
+            .is_ok_and(|nav| nav.panel(side).in_archive())
+    }
+
+    /// Unpacks a file in an archive on a thread and then shows it. Esc
+    /// stops; so does another file.
+    fn unpack(&self, side: Side, path: PathBuf) {
+        self.stop_unpacking();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.view(side)
+            .show_message(&format!("Unpacking {name}\u{2026} (Esc stops)"));
+        self.unpacking.replace(Some(Unpacking {
+            side,
+            cancel: cancel.clone(),
+        }));
+        let archives = self.archives.clone();
+        let target = self.hwnd.0 as usize;
+        let started = std::thread::Builder::new()
+            .name("unpack".to_owned())
+            .spawn(move || {
+                let content = archives.content(&path, &cancel);
+                let unpacked: Unpacked = (cancel, path, content);
+                let raw = Box::into_raw(Box::new(unpacked));
+                // SAFETY: on success the main window takes ownership of the
+                // box; on failure it is reclaimed here.
+                unsafe {
+                    let main = Some(HWND(target as *mut _));
+                    if PostMessageW(main, WM_APP_UNPACKED, WPARAM(0), LPARAM(raw as isize)).is_err()
+                    {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+            });
+        if let Err(error) = started {
+            self.stop_unpacking();
+            self.warn(&format!("Cannot unpack the file:\n{error}"));
+        }
+    }
+
+    /// Returns whether there was anything to stop.
+    fn stop_unpacking(&self) -> bool {
+        let Some(unpacking) = self.unpacking.take() else {
+            return false;
+        };
+        unpacking.cancel.store(true, Ordering::Relaxed);
+        self.restore_status(unpacking.side);
+        true
+    }
+
+    fn restore_status(&self, side: Side) {
+        if let Ok(nav) = self.nav.try_borrow() {
+            let change = ViewChange {
+                status: true,
+                ..ViewChange::default()
+            };
+            self.view(side)
+                .apply(&change, nav.panel(side), &self.separator);
+        }
+    }
+
+    fn on_unpacked(&self, (cancel, path, content): Unpacked) {
+        // A stopped one may still arrive.
+        let current = self
+            .unpacking
+            .borrow()
+            .as_ref()
+            .is_some_and(|u| Arc::ptr_eq(&u.cancel, &cancel));
+        if !current {
+            return;
+        }
+        if let Some(unpacking) = self.unpacking.take() {
+            self.restore_status(unpacking.side);
+        }
+        match content {
+            Ok(content) => self.show_viewer(Subject::Member(path, Arc::new(content))),
+            Err(error) => self.warn(&format!("Cannot view {}:\n{error}", path.display())),
+        }
+    }
+
+    /// Whether `action` cannot be done where the panel is; says so.
+    fn refused_in_archive(&self, side: Side, action: Action) -> bool {
+        use Action as A;
+        let what = match action {
+            A::Edit
+            | A::Move
+            | A::Rename
+            | A::MultiRename
+            | A::NewFolder
+            | A::Delete
+            | A::Pack
+            | A::DeletePermanently => "Files in an archive cannot be changed. F5 copies them out.",
+            A::ContextMenu => "Explorer's menu does not work inside an archive.",
+            A::FindFiles => "Searching inside archives is not supported.",
+            _ => return false,
+        };
+        let refused = self.in_archive(side);
+        if refused {
+            self.warn(&format!(
+                "{} is not available here.\n\n{what}",
+                action.label()
+            ));
+        }
+        refused
     }
 
     /// F4: opens the cursor file in the configured editor.
@@ -898,18 +1055,115 @@ impl App {
         }
     }
 
+    /// For transfers out of archives; `whole` when the sources are archives.
+    fn unpacking(&self, whole: bool) -> FromArchive {
+        let prefs = self.prefs.borrow();
+        FromArchive {
+            archives: self.archives.clone(),
+            whole,
+            ask_bytes: prefs.unpack_ask_gb.saturating_mul(1 << 30),
+            ask_files: prefs.unpack_ask_files,
+        }
+    }
+
+    /// Alt+F9: asks where to unpack the marked archives, the one under the
+    /// cursor, or the one the panel is in.
+    fn unpack_archives(&self, side: Side) {
+        let asked = self.nav.try_borrow().ok().and_then(|nav| {
+            let panel = nav.panel(side);
+            let location = panel.location()?;
+            let other = nav.panel(side.other());
+            let other = other.location().filter(|_| !other.in_archive());
+            let (folder, names) = match self.archives.archive_of(location) {
+                Some(archive) => {
+                    let name = archive.file_name()?.to_owned();
+                    (archive.parent()?.to_path_buf(), vec![name])
+                }
+                None => (location.to_path_buf(), panel.target_names()),
+            };
+            Some((
+                Sources {
+                    operation: Operation::Copy,
+                    folder,
+                    names,
+                    incomplete: panel.incomplete(),
+                    unpacking: Some(self.unpacking(true)),
+                    packing: None,
+                },
+                other.map(Path::to_path_buf),
+            ))
+        });
+        let Some((sources, other)) = asked else {
+            beep();
+            return;
+        };
+        // The plan names those that are none.
+        let any = |name: &OsString| {
+            Path::new(name)
+                .file_name()
+                .is_some_and(ferrum_core::archive::is_archive_name)
+        };
+        if !sources.names.iter().any(any) {
+            self.warn("Put the cursor on a ZIP archive, or mark some, to unpack.");
+            return;
+        }
+        let suggested = transfer::into_folder(other.as_deref().unwrap_or(&sources.folder));
+        self.ask_transfer(sources, &suggested);
+    }
+
+    /// Alt+F5: asks for the archive to pack the marked files, or the cursor
+    /// file, into.
+    fn pack_files(&self, side: Side) {
+        let asked = self.nav.try_borrow().ok().and_then(|nav| {
+            let panel = nav.panel(side);
+            let folder = panel.location()?.to_path_buf();
+            let names = panel.target_names();
+            let name = transfer::archive_name(&folder, &names);
+            let other = nav.panel(side.other());
+            let to = other.location().filter(|_| !other.in_archive());
+            let to = to.unwrap_or(&folder).join(&name).display().to_string();
+            let sources = Sources {
+                operation: Operation::Copy,
+                folder,
+                names,
+                incomplete: panel.incomplete(),
+                unpacking: None,
+                packing: Some(IntoArchive {
+                    archives: self.archives.clone(),
+                    name: Some(name),
+                }),
+            };
+            (!sources.names.is_empty()).then_some((sources, to))
+        });
+        match asked {
+            Some((sources, to)) => self.ask_transfer(sources, &to),
+            None => beep(),
+        }
+    }
+
     /// F5 and F6: asks where the marked files, or the cursor file, go. The
     /// other panel's folder is suggested.
     fn transfer(&self, side: Side, operation: Operation) {
         let Some((sources, other)) = self.nav.try_borrow().ok().and_then(|nav| {
             let panel = nav.panel(side);
+            // Files can be copied into an archive, not moved.
+            let packs = operation == Operation::Copy && !panel.in_archive();
             let sources = Sources {
                 operation,
                 folder: panel.location()?.to_path_buf(),
                 names: panel.target_names(),
                 incomplete: panel.incomplete(),
+                unpacking: panel.in_archive().then(|| self.unpacking(false)),
+                packing: packs.then(|| IntoArchive {
+                    archives: self.archives.clone(),
+                    name: None,
+                }),
             };
-            let other = nav.panel(side.other()).location().map(Path::to_path_buf);
+            let other = nav.panel(side.other());
+            let other = other
+                .location()
+                .filter(|_| packs || !other.in_archive())
+                .map(Path::to_path_buf);
             (!sources.names.is_empty()).then_some((sources, other))
         }) else {
             beep();
@@ -939,6 +1193,8 @@ impl App {
             names,
             folder,
             incomplete: false,
+            unpacking: None,
+            packing: None,
         };
         self.ask_transfer(sources, &transfer::into_folder(&dropped.target));
     }
@@ -952,6 +1208,9 @@ impl App {
         let row = view.hit_row(at.x, at.y);
         let nav = self.nav.try_borrow().ok()?;
         let panel = nav.panel(side);
+        if panel.in_archive() {
+            return None;
+        }
         let folder = panel.location()?;
         match row.and_then(|row| panel.row(row)) {
             Some(Row::Entry { entry, .. }) if entry.is_dir() => Some(folder.join(entry.path())),
@@ -1024,6 +1283,19 @@ impl App {
         if finished.target != finished.folder {
             self.edit_model(|nav| nav.refresh_folder(&finished.target, &[], None));
         }
+        // Other folders of an archive that was written, and the one it is in.
+        if let Some(archive) = self.archives.archive_of(&finished.target) {
+            let shown = |side| {
+                let nav = self.nav.try_borrow().ok()?;
+                let place = nav.panel(side).location()?.to_path_buf();
+                let same = self.archives.archive_of(&place).as_ref() == Some(&archive);
+                (place != finished.target && (same || archive.parent() == Some(&place)))
+                    .then_some(place)
+            };
+            for place in [Side::Left, Side::Right].into_iter().filter_map(shown) {
+                self.edit_model(|nav| nav.refresh_folder(&place, &[], None));
+            }
+        }
         // A rename adds nothing but the new name.
         let added = finished
             .renamed
@@ -1088,6 +1360,8 @@ impl App {
             folder,
             names: vec![name],
             incomplete: false,
+            unpacking: None,
+            packing: None,
         };
         Ok(Some((sources, to)))
     }
@@ -1187,6 +1461,9 @@ impl App {
             VK_HOME => Command::Home,
             VK_END => Command::End,
             VK_ESCAPE => {
+                if self.stop_unpacking() {
+                    return true;
+                }
                 self.execute(Command::Activate(side));
                 let mut stopped = false;
                 self.edit_model(|nav| {
@@ -1218,6 +1495,10 @@ impl App {
     /// function-key bar. Returns false when it did nothing.
     fn run_action(&self, side: Side, action: Action) -> bool {
         use Action as A;
+        // The menu refuses by itself, also for the right mouse button.
+        if action != A::ContextMenu && self.refused_in_archive(side, action) {
+            return true;
+        }
         let command = match action {
             A::Open => Command::Open,
             A::GoParent => Command::GoParent,
@@ -1305,6 +1586,14 @@ impl App {
             }
             A::DeletePermanently => {
                 self.delete_targets(side, DeleteMode::Permanent);
+                return true;
+            }
+            A::Pack => {
+                self.pack_files(side);
+                return true;
+            }
+            A::Unpack => {
+                self.unpack_archives(side);
                 return true;
             }
             A::Copy => {
@@ -1576,6 +1865,9 @@ impl App {
             .ok()
             .and_then(|nav| nav.panel(side).location().map(Path::to_path_buf));
         let path = location::resolve_input(current.as_deref(), &typed)?;
+        if ferrum_core::archive::locate(&path).is_some() {
+            return Some((path, None));
+        }
         let metadata = std::fs::metadata(&path).ok()?;
         if metadata.is_dir() {
             Some((path, None))
@@ -1794,7 +2086,9 @@ impl App {
                                 && index == panel.cursor()
                                 && self.theme.try_borrow().is_ok_and(|t| t.high_contrast);
                             let mut icons = self.icons.try_borrow_mut().ok()?;
-                            icons.icon(side, panel.location(), row, highlight)
+                            // Files in an archive have no icons of their own.
+                            let location = panel.location().filter(|_| !panel.in_archive());
+                            icons.icon(side, location, row, highlight)
                         })
                         .flatten();
                     // SAFETY: `info` is the structure the list just sent.
@@ -1923,6 +2217,8 @@ impl App {
                     prefs.keys = file.keys;
                     prefs.extension_colors = file.extension_colors;
                     prefs.editor = file.editor;
+                    prefs.unpack_ask_gb = file.unpack_ask_gb;
+                    prefs.unpack_ask_files = file.unpack_ask_files;
                     if file.theme != before.theme {
                         prefs.theme = file.theme;
                     }
@@ -2057,6 +2353,13 @@ impl App {
                 let presets = unsafe { Box::from_raw(lparam.0 as *mut Vec<Preset>) };
                 self.prefs.borrow_mut().rename_presets = *presets;
                 self.save_settings();
+                Some(LRESULT(0))
+            }
+            WM_APP_UNPACKED => {
+                // SAFETY: posted only by `unpack`, which leaks the box into
+                // lParam; ownership returns here.
+                let unpacked = unsafe { Box::from_raw(lparam.0 as *mut Unpacked) };
+                self.on_unpacked(*unpacked);
                 Some(LRESULT(0))
             }
             find::WM_APP_FEED => {
@@ -2626,6 +2929,9 @@ fn merge_effects(into: &mut Effects, other: Effects) {
         *mine |= theirs;
     }
     into.active_changed |= other.active_changed;
+    if other.view.is_some() {
+        into.view = other.view;
+    }
     if other.launch.is_some() {
         into.launch = other.launch;
     }
@@ -2639,6 +2945,8 @@ impl From<&Settings> for Prefs {
             keys: settings.keys.clone(),
             extension_colors: settings.extension_colors.clone(),
             editor: settings.editor.clone(),
+            unpack_ask_gb: settings.unpack_ask_gb,
+            unpack_ask_files: settings.unpack_ask_files,
             branch: settings.branch.clone(),
             rename_presets: settings.rename_presets.clone(),
         }

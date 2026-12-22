@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::archive::{Inside, is_archive_name, may_be_inside};
 use crate::branch::{BranchOptions, Found, Listing, Scan};
 use crate::entry::Entry;
 use crate::mask::{Filter, Mask};
@@ -113,6 +114,8 @@ pub enum OpenAction {
     LeaveBranch,
     /// Hand this file to the shell.
     Launch(PathBuf),
+    /// Show this file, which is in an archive.
+    View(PathBuf),
 }
 
 /// Counts shown in the status line.
@@ -173,6 +176,9 @@ pub struct Panel {
     timing: Option<LoadTiming>,
     branch: Option<Branch>,
     scan: Option<Scan>,
+    /// Set while the location is in an archive, or may be: until the
+    /// loader has looked, the name decides.
+    archive: Option<Inside>,
 }
 
 impl Default for Panel {
@@ -201,6 +207,7 @@ impl Panel {
             timing: None,
             branch: None,
             scan: None,
+            archive: None,
         }
     }
 
@@ -232,6 +239,32 @@ impl Panel {
 
     pub fn filter(&self) -> Option<&str> {
         self.filter.as_ref().map(Filter::text)
+    }
+
+    /// Whether the entries are in an archive and not files that programs
+    /// and file operations can reach.
+    pub fn in_archive(&self) -> bool {
+        self.archive.is_some()
+    }
+
+    /// About what the archive holds but the panel does not show.
+    pub fn archive_note(&self) -> Option<&str> {
+        self.archive.as_ref()?.note.as_deref()
+    }
+
+    /// What the loader found out about the location.
+    pub fn set_archive(
+        &mut self,
+        request: RequestId,
+        inside: Option<Inside>,
+    ) -> Option<ViewChange> {
+        (request == self.request && self.archive != inside).then(|| {
+            self.archive = inside;
+            ViewChange {
+                status: true,
+                ..ViewChange::default()
+            }
+        })
     }
 
     /// A branch view that does not have every file (yet).
@@ -482,6 +515,10 @@ impl Panel {
     ) -> (RequestId, ViewChange) {
         self.pending_marks = marks;
         self.request += 1;
+        // Listing the same place again changes nothing about it.
+        if self.location.as_ref() != Some(&path) {
+            self.archive = may_be_inside(&path).then(Inside::default);
+        }
         self.location = Some(path);
         self.entries.clear();
         self.marked.clear();
@@ -1045,7 +1082,16 @@ impl Panel {
                 path: location.join(entry.path()),
                 focus: None,
             },
-            Some(Row::Entry { entry, .. }) => OpenAction::Launch(location.join(entry.path())),
+            Some(Row::Entry { entry, .. }) => {
+                let path = location.join(entry.path());
+                if self.in_archive() {
+                    OpenAction::View(path)
+                } else if is_archive_name(entry.name()) {
+                    OpenAction::Navigate { path, focus: None }
+                } else {
+                    OpenAction::Launch(path)
+                }
+            }
             None => OpenAction::None,
         }
     }
@@ -1080,7 +1126,7 @@ fn add_totals(totals: &mut Totals, entry: &Entry, marked: bool) {
         totals.dirs += 1;
     } else {
         totals.files += 1;
-        totals.bytes += entry.size();
+        totals.bytes = totals.bytes.saturating_add(entry.size());
     }
     if marked {
         adjust_mark_totals(totals, entry, true);
@@ -1093,7 +1139,7 @@ fn adjust_mark_totals(totals: &mut Totals, entry: &Entry, marked: bool) {
         (true, false) => totals.marked_dirs -= 1,
         (false, true) => {
             totals.marked_files += 1;
-            totals.marked_bytes += entry.size();
+            totals.marked_bytes = totals.marked_bytes.saturating_add(entry.size());
         }
         (false, false) => {
             totals.marked_files -= 1;

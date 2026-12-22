@@ -30,6 +30,8 @@ const STAGED_END: &str = ".tmp";
 pub enum Task {
     Copy,
     Move,
+    /// Writes a new archive, which then takes the place of the old one.
+    Pack,
     /// Multi-rename; its temporary names hold the items themselves.
     Rename,
 }
@@ -78,6 +80,7 @@ impl Journal {
         let operation = match record.task {
             Task::Copy => "copy",
             Task::Move => "move",
+            Task::Pack => "pack",
             Task::Rename => "rename",
         };
         let started = SystemTime::now()
@@ -108,6 +111,11 @@ impl Journal {
             "> {index:x}\t{kind}\t{source}\t{}\n",
             target.display()
         ))
+    }
+
+    /// The one step of packing.
+    pub fn begin_archive(&mut self, archive: &Path) -> io::Result<()> {
+        self.line(&format!("> 0\tpack\t\t{}\n", archive.display()))
     }
 
     /// A step of a multi-rename, with what tells the item from others.
@@ -270,6 +278,7 @@ fn parse_header<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Option<Header>
     let task = match field("operation")? {
         "copy" => Task::Copy,
         "move" => Task::Move,
+        "pack" => Task::Pack,
         "rename" => Task::Rename,
         _ => return None,
     };
@@ -306,6 +315,16 @@ impl Interrupted {
         let what = match header.task {
             Task::Copy => "Copying",
             Task::Move => "Moving",
+            Task::Pack => {
+                return format!(
+                    "Packing was interrupted.\n\nFrom: {}\nTo a ZIP archive in: {}\nStarted: {}\n\n\
+                     An archive that was there before is unharmed: a new one takes its place only \
+                     when it is complete. Nothing will be continued by itself.",
+                    header.from.display(),
+                    header.to.display(),
+                    when(header.started)
+                );
+            }
             Task::Rename => return Self::rename_text(renamed, header, &when),
         };
         let mut text = format!(

@@ -25,6 +25,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::entry::Entry;
 use crate::journal::{self, Journal, Record};
 use crate::loader::{Enumerator, Waker};
 use crate::plan::{NodeKind, Stamp, Step, Steps, Totals};
@@ -79,6 +80,46 @@ pub trait FileOps: Enumerator {
         keep: Keep,
         progress: &mut dyn FnMut(u64) -> bool,
     ) -> io::Result<Losses>;
+
+    /// The file's stamp when it is in an archive, where the file system
+    /// cannot tell; `None` for ordinary files.
+    fn archived(&self, path: &Path) -> io::Result<Option<Stamp>> {
+        let _ = path;
+        Ok(None)
+    }
+
+    /// Whether `copy` has the contents of `source`; `None` when both are
+    /// ordinary files, which are compared without this. `go_on` is asked
+    /// from time to time; when it returns `false` the result is an error.
+    fn compare_archived(
+        &self,
+        source: &Path,
+        copy: &Path,
+        go_on: &dyn Fn() -> bool,
+    ) -> io::Result<Option<bool>> {
+        let _ = (source, copy, go_on);
+        Ok(None)
+    }
+
+    /// Gives `target`, just unpacked from `archive`, the time and attributes
+    /// of `entry`, and passes on the mark of a downloaded archive.
+    fn finish_unpacked(&self, archive: &Path, target: &Path, entry: &Entry) -> io::Result<Losses> {
+        let _ = archive;
+        if let (Some(time), false) = (entry.modified(), entry.is_dir()) {
+            File::options()
+                .write(true)
+                .open(target)?
+                .set_modified(time)?;
+        }
+        Ok(Losses::default())
+    }
+
+    /// Gives `new`, which is about to replace file `old`, what a rewritten
+    /// file should keep: permissions, streams, creation time, attributes.
+    fn take_after(&self, old: &Path, new: &Path) -> io::Result<Losses> {
+        let _ = (old, new);
+        Ok(Losses::default())
+    }
 
     /// How many names the file has, and its identity if the system tells.
     fn identity(&self, path: &Path) -> io::Result<(u32, Option<FileId>)>;
@@ -304,26 +345,26 @@ pub struct Progress {
 }
 
 #[derive(Debug, Default)]
-struct State {
-    progress: Progress,
+pub(crate) struct State {
+    pub progress: Progress,
     question: Option<Failure>,
     answer: Option<Answer>,
     report: Option<Report>,
 }
 
 #[derive(Default)]
-struct Shared {
-    cancel: AtomicBool,
+pub(crate) struct Shared {
+    pub cancel: AtomicBool,
     state: Mutex<State>,
     answered: Condvar,
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    pub fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn cancelled(&self) -> bool {
+    pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
 
@@ -362,6 +403,18 @@ impl Job {
         record: Option<Record>,
         waker: Waker,
     ) -> io::Result<Job> {
+        Self::spawn(steps, ops, options, waker, move |runner, steps| {
+            runner.run(steps, record.as_ref())
+        })
+    }
+
+    pub(crate) fn spawn(
+        steps: Steps,
+        ops: Arc<dyn FileOps>,
+        options: Options,
+        waker: Waker,
+        run: impl FnOnce(Runner, &[Step]) -> Report + Send + 'static,
+    ) -> io::Result<Job> {
         let shared = Arc::new(Shared::default());
         let job = Job {
             totals: steps.totals,
@@ -371,8 +424,8 @@ impl Job {
         thread::Builder::new()
             .name("file-job".to_owned())
             .spawn(move || {
-                let report = Runner::new(&*ops, options, &shared, &*waker)
-                    .run(&steps.steps, record.as_ref());
+                let runner = Runner::new(&*ops, options, &shared, &*waker);
+                let report = run(runner, &steps.steps);
                 shared.lock().report = Some(report);
                 waker();
             })?;
@@ -421,7 +474,7 @@ impl Drop for Job {
 }
 
 /// How a step ended early.
-enum Halt {
+pub(crate) enum Halt {
     Cancelled,
     Failed(JobError),
 }
@@ -432,12 +485,12 @@ impl<E: Into<JobError>> From<E> for Halt {
     }
 }
 
-struct Runner<'a> {
-    ops: &'a dyn FileOps,
+pub(crate) struct Runner<'a> {
+    pub ops: &'a dyn FileOps,
     options: Options,
-    shared: &'a Shared,
+    pub shared: &'a Shared,
     waker: &'a (dyn Fn() + Send + Sync),
-    report: Report,
+    pub report: Report,
     skip_all: bool,
     /// Target folders that do not exist because making them failed.
     unmade: HashSet<PathBuf>,
@@ -448,12 +501,12 @@ struct Runner<'a> {
     /// Copies of files with several names, by the source's identity.
     copied: HashMap<FileId, PathBuf>,
     /// Part of the temporary names, unique to this job.
-    tag: String,
-    journal: Option<Journal>,
+    pub tag: String,
+    pub journal: Option<Journal>,
 }
 
 impl<'a> Runner<'a> {
-    fn new(
+    pub fn new(
         ops: &'a dyn FileOps,
         options: Options,
         shared: &'a Shared,
@@ -508,7 +561,7 @@ impl<'a> Runner<'a> {
                 self.report.not_run += steps.len() - index;
                 break;
             }
-            bytes += size;
+            bytes = bytes.saturating_add(size);
             let mut state = self.shared.lock();
             state.progress.steps = index + 1;
             state.progress.bytes = bytes;
@@ -523,7 +576,7 @@ impl<'a> Runner<'a> {
     }
 
     /// Whether the step depends on a folder that could not be made.
-    fn blocked(&self, step: &Step) -> bool {
+    pub fn blocked(&self, step: &Step) -> bool {
         match step {
             Step::RemoveFolder { source } => self.unmoved.contains(source),
             Step::MakeFolder { target, .. }
@@ -536,7 +589,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn unmade(&mut self, step: &Step) {
+    pub fn unmade(&mut self, step: &Step) {
         if let Step::MakeFolder { source, target } = step {
             self.unmade.insert(target.clone());
             self.unmoved.extend(source.clone());
@@ -603,7 +656,7 @@ impl<'a> Runner<'a> {
     }
 
     /// Waits for the user's answer to a failure.
-    fn ask(&mut self, failure: &Failure) -> Answer {
+    pub fn ask(&mut self, failure: &Failure) -> Answer {
         if self.skip_all {
             return Answer::Skip;
         }
@@ -663,7 +716,7 @@ impl<'a> Runner<'a> {
             } => {
                 self.copy(index, source, target, *stamp, *replace, *remove_source)?;
                 self.report.done.files += 1;
-                self.report.done.bytes += stamp.size;
+                self.report.done.bytes = self.report.done.bytes.saturating_add(stamp.size);
             }
             Step::CopyLink {
                 source,
@@ -775,6 +828,24 @@ impl<'a> Runner<'a> {
         }
     }
 
+    /// The stamp of a file to copy, which must still be `stamp`.
+    pub fn check_source(&self, source: &Path, stamp: Stamp) -> Result<Stamp, JobError> {
+        match self.archived(source)? {
+            Some(now) if now == stamp => Ok(now),
+            Some(_) => Err(JobError::SourceChanged),
+            None => self.check_file(source, Some(stamp), JobError::SourceChanged),
+        }
+    }
+
+    fn archived(&self, source: &Path) -> Result<Option<Stamp>, JobError> {
+        self.ops
+            .archived(source)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => JobError::SourceGone,
+                _ => error.into(),
+            })
+    }
+
     /// The target is absent, or still the file the user agreed to replace.
     fn check_target(&self, target: &Path, replace: Option<Stamp>) -> Result<(), JobError> {
         // Without `replace` the rename itself fails if something is there.
@@ -797,7 +868,7 @@ impl<'a> Runner<'a> {
         replace: Option<Stamp>,
         remove_source: bool,
     ) -> Result<(), Halt> {
-        let before = self.check_file(source, Some(stamp), JobError::SourceChanged)?;
+        let before = self.check_source(source, stamp)?;
         self.check_target(target, replace)?;
         if replace.is_none() && std::fs::symlink_metadata(target).is_ok() {
             // The rename would refuse too, but only after copying it all.
@@ -900,14 +971,19 @@ impl<'a> Runner<'a> {
             losses.details.extend(unlinked);
             losses
         };
-        if real_stamp(&real_metadata(source)?) != before {
+        let after = match self.archived(source)? {
+            Some(stamp) => stamp,
+            None => real_stamp(&real_metadata(source)?),
+        };
+        if after != before {
             return Err(JobError::SourceChanged.into());
         }
         let copy = real_stamp(&real_metadata(staged)?);
         if copy.size != before.size {
             return Err(JobError::Verify("the size differs").into());
         }
-        if !same_time(copy, before) {
+        // An archive may give no time.
+        if before.modified.is_some() && !same_time(copy, before) {
             return Err(JobError::Verify("the modification time differs").into());
         }
         if self.options.verify == Verify::Contents && !self.same_contents(source, staged)? {
@@ -918,6 +994,14 @@ impl<'a> Runner<'a> {
 
     fn same_contents(&self, a: &Path, b: &Path) -> Result<bool, Halt> {
         const CHUNK: u64 = 1 << 20;
+        let go_on = || !self.shared.cancelled();
+        let compared = self.ops.compare_archived(a, b, &go_on);
+        if !go_on() {
+            return Err(Halt::Cancelled);
+        }
+        if let Some(same) = compared? {
+            return Ok(same);
+        }
         let (mut a, mut b) = (File::open(a)?, File::open(b)?);
         let (mut left, mut right) = (Vec::new(), Vec::new());
         loop {
@@ -982,11 +1066,11 @@ fn taken(error: io::Error) -> JobError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::entry::Entry;
     use crate::loader::StdEnumerator;
-    use crate::plan::{Choice, Destination, Links, Operation, Planner, Request};
+    use crate::plan::{Choice, Destination, Links, Operation, Planner, Request, Unpack};
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::ops::ControlFlow;
@@ -995,7 +1079,7 @@ mod tests {
 
     /// Plain std operations with a hook that can fail them, or change files
     /// at a chosen moment.
-    struct Ops {
+    pub(crate) struct Ops {
         hook: Hook,
         lose: bool,
     }
@@ -1050,6 +1134,10 @@ mod tests {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
             fs::rename(source, target)
+        }
+        fn take_after(&self, old: &Path, _new: &Path) -> io::Result<Losses> {
+            (self.hook)("take after", old)?;
+            Ok(Losses::default())
         }
         /// Files named `twin…` pass for names of one file.
         fn identity(&self, path: &Path) -> io::Result<(u32, Option<FileId>)> {
@@ -1132,6 +1220,8 @@ mod tests {
                 keep_paths: false,
                 destination: Destination::Folder(self.at("dst")),
                 links: Links::Keep,
+                unpack: Unpack::No,
+                into: None,
             })
             .unwrap();
             plan.decide_all(Choice::Overwrite);
@@ -1145,7 +1235,7 @@ mod tests {
         }
     }
 
-    fn ops(hook: impl Fn(&str, &Path) -> io::Result<()> + Send + Sync + 'static) -> Ops {
+    pub(crate) fn ops(hook: impl Fn(&str, &Path) -> io::Result<()> + Send + Sync + 'static) -> Ops {
         Ops {
             hook: Box::new(hook),
             lose: false,
@@ -1153,7 +1243,12 @@ mod tests {
     }
 
     /// Runs to the end, giving `answers` to the failures in turn.
-    fn run_with(steps: Steps, ops: Ops, verify: Verify, answers: &[Answer]) -> Report {
+    pub(crate) fn run_with(
+        steps: Steps,
+        ops: impl FileOps,
+        verify: Verify,
+        answers: &[Answer],
+    ) -> Report {
         let job = Job::start(
             steps,
             Arc::new(ops),

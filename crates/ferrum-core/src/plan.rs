@@ -16,6 +16,9 @@
 //!   destination folder the user chose may itself be reached through one.
 //! - A move within a volume is one rename per item, whatever a folder
 //!   holds. Folders are walked only to merge, or to cross volumes.
+//! - Items in an archive are copied out like any others, but its links are
+//!   left out, as are names that Windows cannot have. A whole archive is
+//!   unpacked as if it were a folder (see [`Unpack`]).
 //! - Files carry a [`Stamp`] of the source, and of the target they may
 //!   replace, so the job can tell when either changed after planning.
 
@@ -64,7 +67,18 @@ pub enum Destination {
 /// An existing folder, a trailing separator, or several sources mean "into
 /// this folder"; otherwise a single source gets the typed name.
 pub fn destination(folder: &Path, names: &[OsString], typed: &str) -> Result<Destination, String> {
-    let path = resolve_input(Some(folder), typed)
+    destination_from(folder, folder, names, typed)
+}
+
+/// The same for a typed path relative to `base`, which need not be where the
+/// sources are.
+pub fn destination_from(
+    base: &Path,
+    folder: &Path,
+    names: &[OsString],
+    typed: &str,
+) -> Result<Destination, String> {
+    let path = resolve_input(Some(base), typed)
         .ok_or_else(|| "Type where to copy or move to.".to_owned())?;
     let into = typed.trim().trim_matches('"').trim().ends_with(['\\', '/']);
     let single = match names {
@@ -150,6 +164,17 @@ fn missing_folders(folder: &Path) -> Result<Vec<PathBuf>, String> {
     Err(format!("{} is not available.", folder.display()))
 }
 
+/// Whether the sources are archives to unpack, rather than to copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Unpack {
+    #[default]
+    No,
+    /// Each into a folder with the archive's name.
+    OwnFolder,
+    /// What they hold goes directly into the destination.
+    Contents,
+}
+
 #[derive(Debug, Clone)]
 pub struct Request {
     pub operation: Operation,
@@ -162,6 +187,9 @@ pub struct Request {
     pub keep_paths: bool,
     pub destination: Destination,
     pub links: Links,
+    pub unpack: Unpack,
+    /// The archive that the destination is, or is in. It may not exist yet.
+    pub into: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +268,14 @@ pub enum Reason {
     /// Two sources would get the same name.
     SameTarget,
     TooDeep,
+    /// What a link in an archive leads to is up to whoever made it.
+    LinkInArchive,
+    LinkIntoArchive,
+    /// An archive cannot be packed into itself.
+    ArchiveItself,
+    NotAnArchive,
+    /// Parts of an archive that its index leaves out, and why.
+    Hidden(String),
     Unreadable(String),
 }
 
@@ -253,6 +289,11 @@ impl std::fmt::Display for Reason {
             Reason::OverItsParent => "it would replace the folder it is in",
             Reason::SameTarget => "another item gets the same name",
             Reason::TooDeep => "its folders are nested too deeply",
+            Reason::LinkInArchive => "links in archives are not unpacked",
+            Reason::LinkIntoArchive => "links are not packed",
+            Reason::ArchiveItself => "it is the archive being written",
+            Reason::NotAnArchive => "it is not a ZIP archive",
+            Reason::Hidden(what) => return write!(f, "not everything in it: {what}"),
             Reason::Unreadable(error) => return write!(f, "cannot be read: {error}"),
         })
     }
@@ -414,6 +455,29 @@ fn kind_of(dir: &Path, entry: &Entry) -> io::Result<NodeKind> {
     }
 }
 
+/// The kind of an item that may be in an archive.
+fn kind_in(archive: Option<&Path>, dir: &Path, entry: &Entry) -> io::Result<NodeKind> {
+    Ok(match archive {
+        None => kind_of(dir, entry)?,
+        Some(_) if entry.attributes().reparse_point => NodeKind::Link,
+        Some(_) if entry.is_dir() => NodeKind::Folder,
+        Some(_) => NodeKind::File,
+    })
+}
+
+fn usable(name: &OsStr) -> bool {
+    name_problem(&name.to_string_lossy()).is_none()
+}
+
+/// The folder an archive unpacks into: its name without the extension.
+fn own_folder(archive: &Path) -> PathBuf {
+    let stem = archive.file_stem().unwrap_or_default().to_string_lossy();
+    match stem.trim_end_matches(['.', ' ']) {
+        "" => archive.to_path_buf(),
+        stem => archive.with_file_name(stem),
+    }
+}
+
 /// Reads the disk for a plan. Runs on a worker thread: listing can be slow.
 pub struct Planner<'a> {
     pub enumerator: &'a dyn Enumerator,
@@ -431,10 +495,29 @@ impl std::fmt::Debug for Planner<'_> {
 
 /// What stays the same for the walk of one source.
 #[derive(Clone, Copy)]
-struct Walk {
+struct Walk<'a> {
     links: Links,
+    /// The archive the items are in.
+    archive: Option<&'a Path>,
+    /// The chosen item is that archive itself.
+    unpack: bool,
+    /// The archive they go into.
+    into: Option<&'a Path>,
     /// Items that need no merging move by a rename.
     rename: bool,
+}
+
+impl Walk<'_> {
+    /// Whether an item can have this name at the destination.
+    fn takes(&self, name: &OsStr) -> bool {
+        (self.archive.is_none() || usable(name)) && (self.into.is_none() || name.to_str().is_some())
+    }
+
+    /// Why links stay behind, where they do.
+    fn no_links(&self) -> Option<Reason> {
+        let from = self.archive.map(|_| Reason::LinkInArchive);
+        from.or(self.into.map(|_| Reason::LinkIntoArchive))
+    }
 }
 
 /// Where one of the chosen items comes from and goes to.
@@ -451,6 +534,52 @@ struct Root<'a> {
 }
 
 impl Planner<'_> {
+    /// Like [`missing_folders`] for `folder` in `archive`, which is itself
+    /// among them when it is new.
+    pub(crate) fn missing_in(&self, archive: &Path, folder: &Path) -> Result<Vec<PathBuf>, String> {
+        let parent = archive.parent().unwrap_or(archive);
+        if kind_at(parent)? != Some(NodeKind::Folder) {
+            return Err(format!("The folder {} does not exist.", parent.display()));
+        }
+        let mut path = archive.to_path_buf();
+        let mut there = match kind_at(archive)? {
+            Some(NodeKind::File) => true,
+            Some(_) => return Err(format!("{} is a folder.", archive.display())),
+            None => false,
+        };
+        let failed = |error: io::Error| format!("{}: {error}", archive.display());
+        if there {
+            // Any question shows whether the archive can be read.
+            self.enumerator
+                .stat(archive, OsStr::new("?"))
+                .map_err(failed)?;
+        }
+        let mut missing = Vec::new();
+        let names = [archive.file_name().unwrap_or_default()];
+        let inside = folder.strip_prefix(archive).unwrap_or(Path::new(""));
+        for (index, name) in names.into_iter().chain(inside.iter()).enumerate() {
+            if index > 0 {
+                there = there
+                    && match self.enumerator.stat(&path, name).map_err(failed)? {
+                        Some(entry) if entry.is_dir() => true,
+                        Some(_) => {
+                            let file = path.join(name);
+                            return Err(format!("{} is not a folder.", file.display()));
+                        }
+                        None => false,
+                    };
+                path.push(name);
+            }
+            if !there {
+                if let Some(problem) = name_problem(&name.to_string_lossy()) {
+                    return Err(problem);
+                }
+                missing.push(path.clone());
+            }
+        }
+        Ok(missing)
+    }
+
     pub fn plan(&self, request: &Request) -> Result<Plan, PlanError> {
         let (target, new_name) = match &request.destination {
             Destination::Folder(path) => (path.clone(), None),
@@ -464,7 +593,16 @@ impl Planner<'_> {
                 }
             },
         };
-        let missing = missing_folders(&target).map_err(PlanError::Destination)?;
+        let missing = match &request.into {
+            Some(_) if self.enumerator.archive_of(&request.folder).is_some() => Err(
+                "Files in an archive cannot go straight into another one. Copy them to a \
+                     folder first."
+                    .to_owned(),
+            ),
+            Some(archive) => self.missing_in(archive, &target),
+            None => missing_folders(&target),
+        }
+        .map_err(PlanError::Destination)?;
         let existing_part = missing
             .first()
             .and_then(|first| first.parent())
@@ -485,13 +623,60 @@ impl Planner<'_> {
         // By source folder: one below may be another volume, mounted there.
         let mut renames: HashMap<PathBuf, bool> = HashMap::new();
         let mut passages = HashMap::new();
-        for name in &request.names {
+        let mut archives: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        let contents = request.unpack == Unpack::Contents;
+        if request.unpack != Unpack::No {
+            for name in &request.names {
+                let path = request.folder.join(name);
+                if let Some(note) = self.enumerator.inside_archive(&path).and_then(|i| i.note) {
+                    let what = note.trim_start_matches("NOT SHOWN: ").to_owned();
+                    let reason = Reason::Hidden(what);
+                    plan.refused.push(Refusal { path, reason });
+                }
+            }
+        }
+        let mut inside = Vec::new();
+        if contents {
+            for name in &request.names {
+                let archive = request.folder.join(name);
+                let listed = match self.enumerator.archive_of(&archive) {
+                    Some(_) => self
+                        .list(&archive)?
+                        .map_err(|error| Reason::Unreadable(error.to_string())),
+                    None => Err(Reason::NotAnArchive),
+                };
+                match listed {
+                    Ok(entries) => {
+                        inside.extend(
+                            entries
+                                .iter()
+                                .map(|e| Path::new(name).join(e.name()).into_os_string()),
+                        );
+                    }
+                    Err(reason) => plan.refused.push(Refusal {
+                        path: archive,
+                        reason,
+                    }),
+                }
+            }
+        }
+        let names = if contents { &inside } else { &request.names };
+        let keep_paths = request.keep_paths && !contents;
+        for name in names {
             self.check_cancel()?;
             let source = request.folder.join(name);
             let name = Path::new(name);
             let from = name.parent().unwrap_or(Path::new(""));
+            let unpack = request.unpack == Unpack::OwnFolder;
+            let place = if unpack { Path::new(name) } else { from };
+            let archive = archives
+                .entry(place.to_path_buf())
+                .or_insert_with(|| self.enumerator.archive_of(&request.folder.join(place)));
             let walk = Walk {
                 links: request.links,
+                archive: archive.as_deref(),
+                unpack,
+                into: request.into.as_deref(),
                 rename: request.operation == Operation::Move
                     && *renames.entry(from.to_path_buf()).or_insert_with(|| {
                         (self.same_volume)(&request.folder.join(from), &existing_part)
@@ -502,13 +687,14 @@ impl Planner<'_> {
                 parts.next().is_some()
                     && path.components().all(|c| matches!(c, Component::Normal(_)))
             };
+            let own = unpack.then(|| own_folder(name));
             let place = if !plain(name) {
                 Err(Reason::BadName)
-            } else if request.keep_paths && new_name.is_none() {
-                self.passage(&mut plan, &mut passages, from)
+            } else if keep_paths && new_name.is_none() {
+                self.passage(&mut plan, &mut passages, &walk, from)
                     .map(|(parent, look)| Root {
                         name,
-                        target: name.to_path_buf(),
+                        target: own.unwrap_or_else(|| name.to_path_buf()),
                         parent,
                         look,
                     })
@@ -517,7 +703,7 @@ impl Planner<'_> {
                     name,
                     target: new_name
                         .as_deref()
-                        .or(name.file_name())
+                        .or(own.as_deref().unwrap_or(name).file_name())
                         .map(PathBuf::from)
                         .unwrap_or_default(),
                     parent: None,
@@ -579,6 +765,7 @@ impl Planner<'_> {
         &self,
         plan: &mut Plan,
         known: &mut Passages,
+        walk: &Walk,
         path: &Path,
     ) -> Result<(Option<usize>, bool), Reason> {
         let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
@@ -587,7 +774,7 @@ impl Planner<'_> {
         if let Some(&found) = known.get(path) {
             return Ok(found);
         }
-        let (parent, look) = self.passage(plan, known, above)?;
+        let (parent, look) = self.passage(plan, known, walk, above)?;
         let unreadable = |error: io::Error| Reason::Unreadable(error.to_string());
         let source_dir = plan.folder.join(above);
         let entry = self
@@ -595,8 +782,11 @@ impl Planner<'_> {
             .stat(&source_dir, name)
             .map_err(unreadable)?
             .ok_or(Reason::Gone)?;
-        if kind_of(&source_dir, &entry).map_err(unreadable)? != NodeKind::Folder {
+        if kind_in(walk.archive, &source_dir, &entry).map_err(unreadable)? != NodeKind::Folder {
             return Err(Reason::Gone);
+        }
+        if !walk.takes(name) {
+            return Err(Reason::BadName);
         }
         let target_dir = plan.target.join(above);
         let mut existing = None;
@@ -606,7 +796,7 @@ impl Planner<'_> {
                 .stat(&target_dir, name)
                 .map_err(unreadable)?
         {
-            let kind = kind_of(&target_dir, &there).map_err(unreadable)?;
+            let kind = kind_in(walk.into, &target_dir, &there).map_err(unreadable)?;
             existing = Some((kind, Stamp::of(&there)));
         }
         let mut node = self.node(None, parent, &entry, NodeKind::Folder, name, name, existing);
@@ -652,7 +842,15 @@ impl Planner<'_> {
             .stat(&from, &name)
             .map_err(unreadable)?
             .ok_or(Reason::Gone)?;
-        let kind = kind_of(&from, &entry).map_err(unreadable)?;
+        let kind = if walk.unpack {
+            walk.archive.ok_or(Reason::NotAnArchive)?;
+            NodeKind::Folder
+        } else {
+            kind_in(walk.archive, &from, &entry).map_err(unreadable)?
+        };
+        if !walk.takes(&target_name) {
+            return Err(Reason::BadName);
+        }
 
         let within = |folder: &[String], path: &Path| [folder, &folded(path)].concat();
         let source = within(real_folder, place.name);
@@ -666,11 +864,22 @@ impl Planner<'_> {
         if kind == NodeKind::Folder && real_target.starts_with(&source) {
             return Err(Reason::IntoItself);
         }
-        if !same && source.starts_with(&target) {
+        if walk.into.is_some() && real_target.starts_with(&source) {
+            return Err(Reason::ArchiveItself);
+        }
+        // Out of an archive, folders on its own path merge like any other.
+        let over = match walk.archive {
+            Some(archive) => folded(&real_path(archive)) == target,
+            None => source.starts_with(&target),
+        };
+        if !same && over {
             return Err(Reason::OverItsParent);
         }
         if kind == NodeKind::Link && walk.links == Links::Skip {
             return Ok(None);
+        }
+        if let (NodeKind::Link, Some(reason)) = (kind, walk.no_links()) {
+            return Err(reason);
         }
         let mut existing = None;
         if !recase
@@ -680,7 +889,7 @@ impl Planner<'_> {
                 .stat(&into, &target_name)
                 .map_err(unreadable)?
         {
-            let there_kind = kind_of(&into, &there).map_err(unreadable)?;
+            let there_kind = kind_in(walk.into, &into, &there).map_err(unreadable)?;
             // Also when one of them was reached by a short (8.3) name.
             if kind != NodeKind::Link
                 && there_kind != NodeKind::Link
@@ -798,18 +1007,27 @@ impl Planner<'_> {
                 }
             }
         }
+        // Unpacking must not replace the archive it reads.
+        let archive = walk
+            .archive
+            .filter(|_| !there.is_empty())
+            .map(|archive| folded(&real_path(archive)));
         let mut taken = HashSet::new();
         for entry in entries {
             let name = entry.name();
             let path = source.join(name);
+            if !walk.takes(name) {
+                refuse(plan, path, Reason::BadName);
+                continue;
+            }
             // Possible in folders with case-sensitive names.
             if !taken.insert(fold_name(name)) {
                 refuse(plan, path, Reason::SameTarget);
                 continue;
             }
-            let kinds = kind_of(source, &entry).and_then(|kind| {
+            let kinds = kind_in(walk.archive, source, &entry).and_then(|kind| {
                 let existing = match there.get(&fold_name(name)) {
-                    Some(e) => Some((kind_of(target, e)?, Stamp::of(e))),
+                    Some(e) => Some((kind_in(walk.into, target, e)?, Stamp::of(e))),
                     None => None,
                 };
                 Ok((kind, existing))
@@ -823,6 +1041,17 @@ impl Planner<'_> {
             };
             if kind == NodeKind::Link && walk.links == Links::Skip {
                 plan.nodes[id].incomplete = true;
+                continue;
+            }
+            if let (NodeKind::Link, Some(reason)) = (kind, walk.no_links()) {
+                refuse(plan, path, reason);
+                continue;
+            }
+            if let (Some(archive), Some(_)) = (&archive, existing)
+                && archive.last() == Some(&fold_name(name))
+                && *archive == folded(&real_path(&target.join(name)))
+            {
+                refuse(plan, path, Reason::OverItsParent);
                 continue;
             }
             let child = plan.nodes.len();
@@ -1010,7 +1239,8 @@ impl Plan {
             match node.kind {
                 NodeKind::File => {
                     out.totals.files += 1;
-                    out.totals.bytes += node.stamp.size;
+                    // An archive may claim any size.
+                    out.totals.bytes = out.totals.bytes.saturating_add(node.stamp.size);
                     out.steps.push(Step::CopyFile {
                         source,
                         target,
@@ -1179,6 +1409,8 @@ mod tests {
             keep_paths: false,
             destination: to,
             links: Links::Keep,
+            unpack: Unpack::No,
+            into: None,
         }
     }
 

@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::archive::{Inside, may_be_inside};
 use crate::branch::{self, Listing, Lookup, Scan};
 use crate::entry::{Attributes, Entry, EntryKind};
 use crate::metrics;
@@ -55,6 +56,18 @@ pub trait Enumerator: Send + Sync + 'static {
 
     /// Looks up one entry. `Ok(None)` means it does not exist.
     fn stat(&self, dir: &Path, name: &OsStr) -> io::Result<Option<Entry>>;
+
+    /// The archive that `dir` is, or is in.
+    fn archive_of(&self, dir: &Path) -> Option<PathBuf> {
+        let _ = dir;
+        None
+    }
+
+    /// Set when `dir` is an archive or a folder in one.
+    fn inside_archive(&self, dir: &Path) -> Option<Inside> {
+        let _ = dir;
+        None
+    }
 }
 
 /// What a watcher reports about a directory.
@@ -169,6 +182,13 @@ impl Side {
 
 #[derive(Debug)]
 pub enum LoadEvent {
+    /// Comes first for a location that may be in an archive, going by its
+    /// name; `None` when it is not.
+    Archive {
+        side: Side,
+        request: RequestId,
+        inside: Option<Inside>,
+    },
     Batch {
         side: Side,
         request: RequestId,
@@ -259,9 +279,14 @@ impl Loader {
         let watcher = self.watcher.clone();
         let spawned = thread::Builder::new()
             .name(format!("load-{side:?}-{request}"))
-            .spawn(move || match listing {
-                Some(listing) => worker.run_listing(&*enumerator, &path, &listing),
-                None => worker.run(&*enumerator, watcher.as_deref(), &path),
+            .spawn(move || {
+                // An archive is not watched: Windows watches folders only.
+                let is_archive = worker.report_archive(&*enumerator, &path);
+                let watcher = watcher.filter(|_| !is_archive);
+                match listing {
+                    Some(listing) => worker.run_listing(&*enumerator, &path, &listing),
+                    None => worker.run(&*enumerator, watcher.as_deref(), &path),
+                }
             });
 
         if let Err(error) = spawned {
@@ -369,6 +394,20 @@ impl Worker {
         if !self.pending.swap(true, Ordering::SeqCst) {
             (self.waker)();
         }
+    }
+
+    fn report_archive(&self, enumerator: &dyn Enumerator, path: &Path) -> bool {
+        if !may_be_inside(path) {
+            return false;
+        }
+        let inside = enumerator.inside_archive(path);
+        let is_archive = inside.is_some();
+        self.send(LoadEvent::Archive {
+            side: self.side,
+            request: self.request,
+            inside,
+        });
+        is_archive
     }
 
     fn run(&self, enumerator: &dyn Enumerator, watcher: Option<&dyn Watcher>, path: &Path) {

@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod branch;
 pub mod entry;
 pub mod fileops;
@@ -19,6 +20,7 @@ pub mod location;
 pub mod mask;
 pub mod metrics;
 pub mod navigator;
+pub mod pack;
 pub mod panel;
 pub mod plan;
 pub mod rename;
@@ -28,6 +30,7 @@ pub mod settings;
 pub mod sort;
 pub mod text;
 pub mod viewer;
+pub mod zip;
 
 pub use branch::{BranchOptions, Found, Listing, Scan};
 pub use entry::{Attributes, Entry, EntryKind};

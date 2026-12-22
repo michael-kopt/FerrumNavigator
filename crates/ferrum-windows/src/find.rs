@@ -20,12 +20,11 @@ use std::time::SystemTime;
 
 use ferrum_core::search::{self, Hit, Query, Search, Summary, TextQuery, When};
 use ferrum_core::{Found, text};
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, HBRUSH, HFONT, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
 use windows::Win32::UI::Controls::{
     EM_SETSEL, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW,
     LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETNEXTITEM,
@@ -54,7 +53,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::format;
-use crate::fs_enum::{FindFileEnumerator, filetime_to_system};
+use crate::format::local_midnight;
+use crate::fs_enum::FindFileEnumerator;
 use crate::panel_view::Palette;
 use crate::viewer;
 
@@ -489,24 +489,6 @@ fn get_text(hwnd: HWND) -> String {
 fn checked(hwnd: HWND) -> bool {
     // SAFETY: asks a live check box for its state.
     unsafe { SendMessageW(hwnd, BM_GETCHECK, None, None) }.0 == 1
-}
-
-/// Local midnight at the start of a calendar day, as a system time.
-fn local_midnight(year: i32, month: u32, day: u32) -> Option<SystemTime> {
-    let local = SYSTEMTIME {
-        wYear: u16::try_from(year).ok()?,
-        wMonth: month as u16,
-        wDay: day as u16,
-        ..Default::default()
-    };
-    let mut utc = SYSTEMTIME::default();
-    let mut filetime = FILETIME::default();
-    // SAFETY: all pointers refer to live locals of the right types.
-    unsafe {
-        TzSpecificLocalTimeToSystemTime(None, &local, &mut utc).ok()?;
-        SystemTimeToFileTime(&utc, &mut filetime).ok()?;
-    }
-    filetime_to_system(filetime)
 }
 
 impl Finder {
@@ -1002,7 +984,9 @@ impl Finder {
         if path.is_dir() {
             return;
         }
-        if let Err(message) = viewer::open(&path, self.palette.get(), self.hwnd) {
+        if let Err(message) =
+            viewer::open(viewer::Subject::File(path), self.palette.get(), self.hwnd)
+        {
             // SAFETY: a modal message box owned by this window.
             unsafe {
                 MessageBoxW(

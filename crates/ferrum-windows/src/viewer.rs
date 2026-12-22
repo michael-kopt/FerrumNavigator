@@ -11,6 +11,7 @@ use std::thread;
 
 use ferrum_core::text;
 use ferrum_core::viewer::{FileSource, MAX_ROW, Mode, Needle, Source, Viewer, find};
+use ferrum_core::zip::Content;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -58,6 +59,29 @@ const WM_APP_FIND_CANCEL: u32 = WM_APP + 22;
 const SCROLL_MAX: i32 = 10_000;
 const MARGIN: i32 = 4;
 
+/// What a viewer shows. Kept to open it once more for searching.
+#[derive(Debug, Clone)]
+pub enum Subject {
+    File(PathBuf),
+    /// A file in an archive, and what to call it.
+    Member(PathBuf, Arc<Content>),
+}
+
+impl Subject {
+    fn path(&self) -> &Path {
+        match self {
+            Subject::File(path) | Subject::Member(path, _) => path,
+        }
+    }
+
+    fn open(&self) -> std::io::Result<Box<dyn Source>> {
+        Ok(match self {
+            Subject::File(path) => Box::new(FileSource::open(path)?),
+            Subject::Member(_, content) => Box::new(content.open()?),
+        })
+    }
+}
+
 /// A match offset, and whether the search went past the end and wrapped.
 type Found = std::result::Result<Option<(u64, bool)>, String>;
 
@@ -78,8 +102,8 @@ struct Search {
 
 struct Window {
     hwnd: HWND,
-    path: PathBuf,
-    viewer: RefCell<Viewer<FileSource>>,
+    subject: Subject,
+    viewer: RefCell<Viewer<Box<dyn Source>>>,
     palette: Palette,
     font: Cell<HFONT>,
     char_width: Cell<i32>,
@@ -115,13 +139,14 @@ pub fn register_class() -> Result<()> {
     Ok(())
 }
 
-/// Opens a viewer for `path` over the area of `near`. Fails with a readable
+/// Opens a viewer for `subject` over the area of `near`. Fails with a readable
 /// message when the file cannot be opened.
-pub fn open(path: &Path, palette: Palette, near: HWND) -> std::result::Result<(), String> {
-    let source = FileSource::open(path)
-        .map_err(|error| format!("Cannot view {}:\n{error}", path.display()))?;
+pub fn open(subject: Subject, palette: Palette, near: HWND) -> std::result::Result<(), String> {
+    let source = subject
+        .open()
+        .map_err(|error| format!("Cannot view {}:\n{error}", subject.path().display()))?;
     let viewer = Viewer::new(source);
-    create(path, viewer, palette, near)
+    create(subject, viewer, palette, near)
         .map_err(|error| format!("Cannot open a viewer window:\n{}", error.message()))
 }
 
@@ -135,10 +160,15 @@ pub fn close_all() {
     }
 }
 
-fn create(path: &Path, viewer: Viewer<FileSource>, palette: Palette, near: HWND) -> Result<()> {
+fn create(
+    subject: Subject,
+    viewer: Viewer<Box<dyn Source>>,
+    palette: Palette,
+    near: HWND,
+) -> Result<()> {
     // SAFETY: a null module name returns the running executable's handle.
     let instance = unsafe { GetModuleHandleW(None)? };
-    let title = HSTRING::from(format!("{} - Viewer", path.display()));
+    let title = HSTRING::from(format!("{} - Viewer", subject.path().display()));
     let mut rect = RECT::default();
     let mut placement = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
@@ -201,7 +231,7 @@ fn create(path: &Path, viewer: Viewer<FileSource>, palette: Palette, near: HWND)
     };
     let window = Box::new(Window {
         hwnd,
-        path: path.to_path_buf(),
+        subject,
         viewer: RefCell::new(viewer),
         palette,
         font: Cell::new(HFONT::default()),
@@ -501,7 +531,7 @@ impl Window {
     }
 
     /// Applies a movement, then refreshes the scroll bars, status and text.
-    fn scroll(&self, change: impl FnOnce(&mut Viewer<FileSource>, usize)) {
+    fn scroll(&self, change: impl FnOnce(&mut Viewer<Box<dyn Source>>, usize)) {
         let visible = self.visible();
         if let Ok(mut viewer) = self.viewer.try_borrow_mut() {
             change(&mut viewer, visible);
@@ -866,12 +896,13 @@ impl Window {
         });
         self.set_message(format!("Searching for “{text}”… (Esc stops)"));
         self.changed();
-        let path = self.path.clone();
+        let subject = self.subject.clone();
         let target = self.hwnd.0 as usize;
         let spawned = thread::Builder::new()
             .name("viewer-find".into())
             .spawn(move || {
-                let found: Found = FileSource::open(&path)
+                let found: Found = subject
+                    .open()
                     .and_then(|mut source| {
                         let len = source.len();
                         // Wrap to the other end, keeping code-unit alignment.

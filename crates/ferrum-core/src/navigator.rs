@@ -57,6 +57,8 @@ pub struct Effects {
     pub tabs: [bool; 2],
     /// A file for the shell to open.
     pub launch: Option<PathBuf>,
+    /// A file in an archive for the viewer.
+    pub view: Option<PathBuf>,
 }
 
 impl Effects {
@@ -677,6 +679,10 @@ impl Navigator {
             OpenAction::None => Effects::default(),
             OpenAction::Navigate { path, focus } => self.navigate(self.active, path, focus),
             OpenAction::LeaveBranch => self.leave_branch(),
+            OpenAction::View(path) => Effects {
+                view: Some(path),
+                ..Effects::default()
+            },
             OpenAction::Launch(path) => Effects {
                 launch: Some(path),
                 ..Effects::default()
@@ -689,6 +695,11 @@ impl Navigator {
         let mut effects = Effects::default();
         for event in self.loader.drain() {
             let (side, change) = match event {
+                LoadEvent::Archive {
+                    side,
+                    request,
+                    inside,
+                } => (side, self.panels[side.index()].set_archive(request, inside)),
                 LoadEvent::Batch {
                     side,
                     request,
