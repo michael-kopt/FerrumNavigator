@@ -50,3 +50,18 @@ mod tests {
         assert!(title.ends_with(VERSION));
     }
 }
+
+/// Support for tests that create files.
+#[doc(hidden)]
+pub mod testing {
+    use std::path::PathBuf;
+
+    /// Where tests create files: `FERRUM_TEST_DIR` when set (the local
+    /// `.cargo/config.toml` points it at a test folder), else the system
+    /// temporary folder.
+    pub fn temp_root() -> PathBuf {
+        std::env::var_os("FERRUM_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+    }
+}

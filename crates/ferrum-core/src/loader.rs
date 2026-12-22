@@ -490,8 +490,17 @@ mod tests {
         }
     }
 
+    /// A path under the test folder that does not exist; nothing is created.
+    fn absent_dir(name: &str) -> PathBuf {
+        crate::testing::temp_root().join(format!(
+            "ferrum-loader-absent-{name}-{}",
+            std::process::id()
+        ))
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ferrum-loader-{name}-{}", std::process::id()));
+        let dir = crate::testing::temp_root()
+            .join(format!("ferrum-loader-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -528,7 +537,7 @@ mod tests {
             None,
             Arc::new(move || waker_signal.wake()),
         );
-        loader.start(Side::Right, 1, temp_dir("missing").join("nope"));
+        loader.start(Side::Right, 1, absent_dir("missing"));
         let (count, error) = collect_until_done(&loader, &signal, Side::Right);
         assert_eq!(count, 0);
         assert!(error.is_some());
@@ -751,7 +760,7 @@ mod tests {
     #[test]
     fn a_failed_listing_does_not_keep_watching() {
         let (loader, signal, watcher) = watched_loader();
-        loader.start(Side::Left, 1, temp_dir("watch-fail").join("missing"));
+        loader.start(Side::Left, 1, absent_dir("watch-fail"));
         let (_, error) = collect_until_done(&loader, &signal, Side::Left);
         assert!(error.is_some());
         let deadline = Instant::now() + Duration::from_secs(5);

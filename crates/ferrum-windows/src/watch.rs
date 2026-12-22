@@ -260,7 +260,8 @@ mod tests {
 
     #[test]
     fn reports_created_renamed_and_deleted_names() {
-        let dir = std::env::temp_dir().join(format!("ferrum-watch-{}", std::process::id()));
+        let dir =
+            ferrum_core::testing::temp_root().join(format!("ferrum-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

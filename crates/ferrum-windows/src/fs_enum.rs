@@ -216,7 +216,8 @@ mod tests {
 
     #[test]
     fn lists_a_directory_with_sizes_and_kinds() {
-        let dir = std::env::temp_dir().join(format!("ferrum-find-{}", std::process::id()));
+        let dir =
+            ferrum_core::testing::temp_root().join(format!("ferrum-find-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("five.bin"), b"12345").unwrap();
