@@ -12,6 +12,8 @@ try {
     $exe = Join-Path $dist 'fn.exe'
     Copy-Item 'target\x86_64-pc-windows-msvc\release\ferrum-windows.exe' $exe -Force
     Copy-Item 'LICENSE-MIT', 'LICENSE-APACHE' $dist -Force -ErrorAction SilentlyContinue
+    # The icon font embedded in fn.exe is MIT-licensed; its notice ships too.
+    Copy-Item 'crates\ferrum-windows\assets\PHOSPHOR-LICENSE.txt' (Join-Path $dist 'THIRD-PARTY-PHOSPHOR.txt') -Force
 
     $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  fn.exe" | Set-Content (Join-Path $dist 'SHA256SUMS') -Encoding ascii

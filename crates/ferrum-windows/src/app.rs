@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::fs_enum::FindFileEnumerator;
-use crate::icons::{IconCache, IconWorker, WM_APP_ICONS};
+use crate::icons::{IconCache, IconMode, WM_APP_ICONS, destroy_list};
 use crate::panel_view::{PanelView, Theme, column_sort_key};
 use crate::shell;
 use crate::watch::DirectoryWatcher;
@@ -138,7 +138,6 @@ struct App {
     split: Cell<f32>,
     dragging: Cell<bool>,
     separator: String,
-    icon_worker: IconWorker,
     icons: RefCell<IconCache>,
 }
 
@@ -184,26 +183,40 @@ impl App {
             split: Cell::new(0.5),
             dragging: Cell::new(false),
             separator: crate::format::thousands_separator(),
-            icon_worker: IconWorker::start(hwnd),
-            icons: RefCell::new(IconCache::default()),
+            icons: RefCell::new(IconCache::new(IconMode::from_env(), hwnd)),
         })
+    }
+
+    /// Builds the icons for the current DPI and contrast and hands them to
+    /// the panels.
+    fn rebuild_icons(&self) {
+        let size = self.scale(16);
+        let high_contrast = self.theme.borrow().high_contrast;
+        let Ok(mut icons) = self.icons.try_borrow_mut() else {
+            return;
+        };
+        let (new, old) = icons.rebuild(size, high_contrast);
+        drop(icons);
+        // Setting the image list makes the lists ask for display info, which
+        // borrows the cache again, so no borrow is held here.
+        if let Some(list) = new {
+            for view in &self.views {
+                view.set_image_list(list);
+            }
+        }
+        if let Some(old) = old {
+            destroy_list(old);
+        }
     }
 
     fn receive_icons(&self) {
         let Ok(mut icons) = self.icons.try_borrow_mut() else {
             return;
         };
-        let arrived = icons.receive(&self.icon_worker);
+        let repaint = icons.receive();
         drop(icons);
-        // Setting the image list makes the lists ask for display info, which
-        // borrows the cache again, so no borrow is held here.
-        if let Some(image_list) = arrived.image_list {
-            for view in &self.views {
-                view.set_image_list(image_list);
-            }
-        }
         for side in [Side::Left, Side::Right] {
-            if arrived.repaint[side.index()] {
+            if repaint[side.index()] {
                 self.view(side).repaint_rows();
             }
         }
@@ -218,6 +231,7 @@ impl App {
             effects.panels[1].merge(right_change);
             effects
         };
+        self.rebuild_icons();
         self.layout();
         self.apply(effects);
         // SAFETY: `self.hwnd` is the live main window.
@@ -276,7 +290,7 @@ impl App {
             if let Ok(mut icons) = self.icons.try_borrow_mut() {
                 for side in [Side::Left, Side::Right] {
                     if effects.panels[side.index()].location {
-                        icons.reset(side, &self.icon_worker);
+                        icons.reset(side);
                     }
                 }
             }
@@ -387,9 +401,14 @@ impl App {
                     let wants_icon = (info.item.mask & (LVIF_IMAGE | LVIF_STATE)).0 != 0;
                     let icon = wants_icon
                         .then(|| {
-                            let row = panel.row(usize::try_from(info.item.iItem).ok()?)?;
+                            let index = usize::try_from(info.item.iItem).ok()?;
+                            let row = panel.row(index)?;
+                            // The cursor bar gets the high-contrast variant.
+                            let highlight = nav.active() == side
+                                && index == panel.cursor()
+                                && self.theme.try_borrow().is_ok_and(|t| t.high_contrast);
                             let mut icons = self.icons.try_borrow_mut().ok()?;
-                            icons.icon(side, panel.location(), row, &self.icon_worker)
+                            icons.icon(side, panel.location(), row, highlight)
                         })
                         .flatten();
                     // SAFETY: `info` is the structure the list just sent.
@@ -447,6 +466,7 @@ impl App {
         }
         // Replacing drops the old theme, deleting fonts no control uses now.
         *self.theme.borrow_mut() = theme;
+        self.rebuild_icons();
         self.layout();
         // SAFETY: repaints the live main window and its children.
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, true) };

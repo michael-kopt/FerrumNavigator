@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod entry;
+pub mod icon_kind;
 pub mod loader;
 pub mod metrics;
 pub mod navigator;
@@ -16,6 +17,7 @@ pub mod sort;
 pub mod text;
 
 pub use entry::{Attributes, Entry, EntryKind};
+pub use icon_kind::IconKind;
 pub use loader::{DirChange, Enumerator, Side, StdEnumerator, Waker, WatchGuard, Watcher};
 pub use navigator::{Command, Effects, Navigator};
 pub use panel::{LoadState, Panel, Row, Totals, Update, ViewChange};

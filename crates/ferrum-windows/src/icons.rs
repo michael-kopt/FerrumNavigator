@@ -1,21 +1,27 @@
-//! Shell icons and overlays.
+//! Row icons.
 //!
-//! Every `SHGetFileInfoW` call runs on one background thread with its own STA
-//! COM apartment: icon handlers and overlay handlers (cloud sync clients, for
-//! example) can load DLLs, touch the network or hang. The UI thread asks for
-//! the rows it paints and shows a placeholder until the answer arrives: the
-//! icon last seen for the same extension, or the generic file or folder icon.
+//! By default every row gets a generic glyph for its kind (`glyphs.rs`),
+//! like Total Commander's standard icons: no shell call, no third-party icon
+//! or overlay handler loaded into the process, instant for any number of
+//! rows, and sharp at every DPI. `FERRUM_ICONS` picks another mode:
 //!
-//! Requests are served newest first, so the rows on screen win over rows that
-//! were scrolled past; the queue is bounded and drops the oldest requests.
+//! - `generic` (default): glyphs only.
+//! - `programs`: real shell icons for files that carry their own icon
+//!   (programs, shortcuts, icon files), glyphs for everything else.
+//! - `all`: real shell icons, with overlays, for every entry.
+//! - `none`: no icons.
 //!
-//! Thread contract: `IconWorker` and `IconCache` live on the UI thread. The
-//! worker thread owns its COM apartment and talks back only through the
-//! shared result list and `WM_APP_ICONS`.
+//! Real icons are looked up by one background thread with its own STA COM
+//! apartment, newest request first through a bounded queue, because shell
+//! handlers can load DLLs, touch the network or hang. A row shows its glyph
+//! (or the icon last seen for its extension) until the real one arrives; the
+//! worker hands back an `HICON` that the UI copies into the panel image list.
 //!
-//! Known limits: the system image list is sized for the system DPI, not per
-//! monitor; paths of `MAX_PATH` or more get their extension's icon, because
-//! the shell call does not accept long paths.
+//! Thread contract: `IconCache` lives on the UI thread; the worker talks
+//! back only through the shared event list and `WM_APP_ICONS`.
+//!
+//! Known limits: real icons come at the system small-icon size and are
+//! scaled to the panel's DPI; paths of `MAX_PATH` or more keep their glyph.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::ffi::OsStrExt;
@@ -25,20 +31,22 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::SystemTime;
 
-use ferrum_core::{Row, Side};
+use ferrum_core::icon_kind::is_link;
+use ferrum_core::{IconKind, Row, Side};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
-};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::UI::Controls::{HIMAGELIST, ImageList_Destroy, ImageList_ReplaceIcon};
 use windows::Win32::UI::Shell::{
-    SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_OVERLAYINDEX, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
-    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+    SHFILEINFOW, SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_OVERLAYINDEX, SHGFI_SMALLICON,
+    SHGFI_SYSICONINDEX, SHGetFileInfoW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, PostMessageW, WM_APP};
 use windows::core::PCWSTR;
+
+use crate::glyphs;
 
 /// Posted to the main window when icon results are waiting.
 pub const WM_APP_ICONS: u32 = WM_APP + 3;
@@ -48,8 +56,7 @@ const QUEUE_LIMIT: usize = 1024;
 /// A side's cache is cleared when it grows past this.
 const CACHE_LIMIT: usize = 200_000;
 
-/// Extensions whose files carry their own icon, so the extension says nothing
-/// about the icon of another file.
+/// Extensions whose files carry their own icon.
 const OWN_ICON: [&str; 12] = [
     "exe",
     "lnk",
@@ -65,11 +72,33 @@ const OWN_ICON: [&str; 12] = [
     "pif",
 ];
 
-/// A system image list index and an overlay number (0 for none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Icon {
-    pub index: i32,
-    pub overlay: u8,
+pub enum IconMode {
+    None,
+    Generic,
+    Programs,
+    All,
+}
+
+impl IconMode {
+    /// Reads `FERRUM_ICONS`; until the options dialog exists this is the
+    /// setting.
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("FERRUM_ICONS").ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("none") => IconMode::None,
+            Some("programs") => IconMode::Programs,
+            Some("all") => IconMode::All,
+            _ => IconMode::Generic,
+        }
+    }
+
+    fn uses_shell(self) -> bool {
+        matches!(self, IconMode::Programs | IconMode::All)
+    }
 }
 
 /// An entry is looked up again when its modification time changes.
@@ -85,17 +114,21 @@ struct Request {
     shared_ext: Option<String>,
 }
 
-enum Event {
-    /// The system image list and the generic indices.
-    Ready { list: isize, folder: i32, file: i32 },
-    /// `icon` is `None` when the request was dropped or the lookup failed.
-    Icon {
-        side: Side,
-        generation: u64,
-        key: Key,
-        shared_ext: Option<String>,
-        icon: Option<Icon>,
-    },
+/// A real icon: the system image index and overlay identify it; `icon` is
+/// an icon handle the receiver must destroy.
+struct ShellIcon {
+    system: i32,
+    overlay: u8,
+    icon: isize,
+}
+
+struct Event {
+    side: Side,
+    generation: u64,
+    key: Key,
+    shared_ext: Option<String>,
+    /// `None` when the request was dropped or the lookup failed.
+    icon: Option<ShellIcon>,
 }
 
 struct Shared {
@@ -128,14 +161,12 @@ impl Shared {
     }
 }
 
-pub struct IconWorker {
+struct IconWorker {
     shared: Arc<Shared>,
 }
 
 impl IconWorker {
-    /// Starts the worker; it posts `WM_APP_ICONS` to `target` once the
-    /// system image list is available.
-    pub fn start(target: HWND) -> Self {
+    fn start(target: HWND) -> Self {
         let shared = Arc::new(Shared {
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
@@ -149,7 +180,7 @@ impl IconWorker {
             .name("icons".into())
             .spawn(move || run(&worker));
         if let Err(error) = spawned {
-            // Panels work without icons.
+            // Rows keep their glyphs.
             ferrum_core::metrics::log(format_args!("could not start icon worker: {error}"));
         }
         Self { shared }
@@ -162,7 +193,7 @@ impl IconWorker {
             && let Some(dropped) = queue.pop_front()
         {
             // Tell the cache, so the row is asked for again when repainted.
-            self.shared.post(Event::Icon {
+            self.shared.post(Event {
                 side: dropped.side,
                 generation: dropped.generation,
                 key: dropped.key,
@@ -200,85 +231,49 @@ impl Drop for IconWorker {
 fn run(shared: &Shared) {
     // SAFETY: initialises COM for this thread only; balanced at the end.
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-
-    let (list, folder) = class_icon("folder", FILE_ATTRIBUTE_DIRECTORY);
-    let (_, file) = class_icon("file", FILE_ATTRIBUTE_NORMAL);
-    if list != 0 {
-        shared.post(Event::Ready { list, folder, file });
-        loop {
-            let request = {
-                let queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                let mut queue = shared
-                    .wake
-                    .wait_while(queue, |q| {
-                        q.is_empty() && !shared.stop.load(Ordering::SeqCst)
-                    })
-                    .unwrap_or_else(|e| e.into_inner());
-                if shared.stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                queue.pop_back()
-            };
-            let Some(request) = request else { continue };
-            let icon = entry_icon(&request.path, request.directory);
-            shared.post(Event::Icon {
-                side: request.side,
-                generation: request.generation,
-                key: request.key,
-                shared_ext: request.shared_ext,
-                icon,
-            });
-        }
-    } else {
-        ferrum_core::metrics::log(format_args!("system image list unavailable"));
+    loop {
+        let request = {
+            let queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queue = shared
+                .wake
+                .wait_while(queue, |q| {
+                    q.is_empty() && !shared.stop.load(Ordering::SeqCst)
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            if shared.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            queue.pop_back()
+        };
+        let Some(request) = request else { continue };
+        let icon = shell_icon(&request.path, request.directory);
+        shared.post(Event {
+            side: request.side,
+            generation: request.generation,
+            key: request.key,
+            shared_ext: request.shared_ext,
+            icon,
+        });
     }
-
     if com.is_ok() {
         // SAFETY: matches the successful CoInitializeEx above on this thread.
         unsafe { CoUninitialize() };
     }
 }
 
-fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
-    text.encode_wide().chain([0]).collect()
-}
-
-/// The icon a name gets from its type alone, without touching the disk.
-/// Returns the system image list handle (0 on failure) and the index.
-fn class_icon(name: &str, attributes: FILE_FLAGS_AND_ATTRIBUTES) -> (isize, i32) {
-    let name = wide(name.as_ref());
-    let mut info = SHFILEINFOW::default();
-    // SAFETY: `name` is NUL-terminated; `info` is a valid out-parameter of
-    // the size passed. SHGFI_SYSICONINDEX returns the image list handle.
-    let list = unsafe {
-        SHGetFileInfoW(
-            PCWSTR(name.as_ptr()),
-            attributes,
-            Some(&mut info),
-            size_of::<SHFILEINFOW>() as u32,
-            SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
-        )
-    };
-    (list as isize, info.iIcon)
-}
-
-/// The icon and overlay of an existing entry.
-fn entry_icon(path: &Path, directory: bool) -> Option<Icon> {
+/// The real icon of an existing entry, with its overlays drawn in.
+fn shell_icon(path: &Path, directory: bool) -> Option<ShellIcon> {
+    let full: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    if full.len() > 260 {
+        // The shell call does not take long paths; the glyph stays.
+        return None;
+    }
     let attributes = if directory {
         FILE_ATTRIBUTE_DIRECTORY
     } else {
         FILE_ATTRIBUTE_NORMAL
     };
-    let full = wide(path.as_os_str());
-    if full.len() > 260 {
-        // Too long for the shell: fall back to the type's icon.
-        let name = path.file_name()?.to_string_lossy();
-        let (list, index) = class_icon(&name, attributes);
-        return (list != 0).then_some(Icon { index, overlay: 0 });
-    }
     let mut info = SHFILEINFOW::default();
-    // Overlays need SHGFI_ICON; the icon handle is destroyed right away.
-    let flags: SHGFI_FLAGS = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_ICON | SHGFI_OVERLAYINDEX;
     // SAFETY: `full` is NUL-terminated; `info` is a valid out-parameter.
     let found = unsafe {
         SHGetFileInfoW(
@@ -286,74 +281,120 @@ fn entry_icon(path: &Path, directory: bool) -> Option<Icon> {
             attributes,
             Some(&mut info),
             size_of::<SHFILEINFOW>() as u32,
-            flags,
+            SHGFI_ICON
+                | SHGFI_SMALLICON
+                | SHGFI_SYSICONINDEX
+                | SHGFI_ADDOVERLAYS
+                | SHGFI_OVERLAYINDEX,
         )
     };
-    if !info.hIcon.is_invalid() {
-        // SAFETY: the shell created this icon for us.
-        let _ = unsafe { DestroyIcon(info.hIcon) };
+    if found == 0 || info.hIcon.is_invalid() {
+        return None;
     }
-    (found != 0).then_some(Icon {
-        index: info.iIcon & 0x00FF_FFFF,
+    Some(ShellIcon {
+        system: info.iIcon & 0x00FF_FFFF,
         overlay: (info.iIcon as u32 >> 24) as u8,
+        icon: info.hIcon.0 as isize,
     })
+}
+
+fn destroy_icon(icon: isize) {
+    // SAFETY: the worker created this icon for us and nothing else owns it.
+    let _ = unsafe { DestroyIcon(HICON(icon as *mut _)) };
 }
 
 #[derive(Default)]
 struct SideCache {
     generation: u64,
-    known: HashMap<Key, Icon>,
+    known: HashMap<Key, i32>,
     pending: HashSet<Key>,
 }
 
-/// What the UI knows about icons. UI thread only.
-#[derive(Default)]
+/// The panels' image list and what each row shows. UI thread only.
 pub struct IconCache {
-    generic: Option<(i32, i32)>,
+    mode: IconMode,
+    list: Option<HIMAGELIST>,
+    worker: Option<IconWorker>,
+    /// Real icons already in the list, by system index and overlay.
+    copied: HashMap<(i32, u8), i32>,
+    /// The real icon last seen for an extension whose files share one.
     by_ext: HashMap<String, i32>,
     sides: [SideCache; 2],
 }
 
-/// What `WM_APP_ICONS` changed.
-#[derive(Debug, Default)]
-pub struct Arrived {
-    /// The system image list became available (as a raw HIMAGELIST).
-    pub image_list: Option<isize>,
-    /// Panels with new icons to paint.
-    pub repaint: [bool; 2],
-}
-
 impl IconCache {
+    pub fn new(mode: IconMode, target: HWND) -> Self {
+        if mode != IconMode::None && glyphs::register_font().is_none() {
+            ferrum_core::metrics::log(format_args!("icon font did not register"));
+        }
+        Self {
+            mode,
+            list: None,
+            worker: mode.uses_shell().then(|| IconWorker::start(target)),
+            copied: HashMap::new(),
+            by_ext: HashMap::new(),
+            sides: Default::default(),
+        }
+    }
+
+    /// Builds the image list for `size`-pixel icons and forgets every real
+    /// icon (their indices belong to the old list). Returns the new list to
+    /// give the panels, and the old one to destroy once they have it.
+    pub fn rebuild(
+        &mut self,
+        size: i32,
+        high_contrast: bool,
+    ) -> (Option<HIMAGELIST>, Option<HIMAGELIST>) {
+        if self.mode == IconMode::None {
+            return (None, None);
+        }
+        let old = self.list.take();
+        self.list = glyphs::build_image_list(size, high_contrast);
+        self.copied.clear();
+        self.by_ext.clear();
+        for side in [Side::Left, Side::Right] {
+            self.reset(side);
+        }
+        (self.list, old)
+    }
+
     /// Forgets a side's icons after it moved to another location.
-    pub fn reset(&mut self, side: Side, worker: &IconWorker) {
+    pub fn reset(&mut self, side: Side) {
         let cache = &mut self.sides[side.index()];
         cache.generation += 1;
         cache.known.clear();
         cache.pending.clear();
-        worker.purge(side, cache.generation);
+        if let Some(worker) = &self.worker {
+            worker.purge(side, cache.generation);
+        }
     }
 
-    /// The icon to paint for a row now, asking the worker for the real one
-    /// when it is not known yet. `None` before the image list is ready.
+    /// The image list index to paint for a row now. `highlight` is set for the cursor
+    /// bar. In the shell modes this asks for the real icon when it is not
+    /// known yet. `None` when icons are off.
     pub fn icon(
         &mut self,
         side: Side,
         location: Option<&Path>,
         row: Row<'_>,
-        worker: &IconWorker,
-    ) -> Option<Icon> {
-        let (folder, file) = self.generic?;
-        let Row::Entry { entry, .. } = row else {
-            return Some(Icon {
-                index: folder,
-                overlay: 0,
-            });
+        highlight: bool,
+    ) -> Option<i32> {
+        self.list?;
+        let generic = glyphs::image_index(IconKind::for_row(row), is_link(row), highlight);
+        let (Some(worker), Row::Entry { entry, .. }) = (&self.worker, row) else {
+            return Some(generic);
         };
+        let ext = entry.sort_ext();
+        if self.mode == IconMode::Programs && (entry.is_dir() || !OWN_ICON.contains(&ext)) {
+            return Some(generic);
+        }
         let cache = &mut self.sides[side.index()];
         let key = (entry.sort_key().to_owned(), entry.modified());
-        if let Some(&icon) = cache.known.get(&key) {
-            return Some(icon);
+        if let Some(&index) = cache.known.get(&key) {
+            return Some(index);
         }
+        let shared_ext =
+            (!entry.is_dir() && !ext.is_empty() && !OWN_ICON.contains(&ext)).then_some(ext);
         if let Some(location) = location
             && cache.pending.insert(key.clone())
         {
@@ -363,62 +404,72 @@ impl IconCache {
                 key,
                 path: location.join(entry.name()),
                 directory: entry.is_dir(),
-                shared_ext: (!entry.is_dir())
-                    .then(|| class_extension(entry.sort_key()))
-                    .flatten()
-                    .map(str::to_owned),
+                shared_ext: shared_ext.map(str::to_owned),
             });
         }
-        let index = if entry.is_dir() {
-            folder
-        } else {
-            self.by_ext.get(entry.sort_ext()).copied().unwrap_or(file)
-        };
-        Some(Icon { index, overlay: 0 })
+        let placeholder = shared_ext.and_then(|ext| self.by_ext.get(ext)).copied();
+        Some(placeholder.unwrap_or(generic))
     }
 
-    /// Takes the worker's results.
-    pub fn receive(&mut self, worker: &IconWorker) -> Arrived {
-        let mut arrived = Arrived::default();
+    /// Takes the worker's results. Returns the panels to repaint.
+    pub fn receive(&mut self) -> [bool; 2] {
+        let mut repaint = [false; 2];
+        let Some(worker) = &self.worker else {
+            return repaint;
+        };
         for event in worker.take_events() {
-            match event {
-                Event::Ready { list, folder, file } => {
-                    self.generic = Some((folder, file));
-                    arrived.image_list = Some(list);
-                }
-                Event::Icon {
-                    side,
-                    generation,
-                    key,
-                    shared_ext,
-                    icon,
-                } => {
-                    let cache = &mut self.sides[side.index()];
-                    if generation != cache.generation {
+            let cache = &mut self.sides[event.side.index()];
+            let current = event.generation == cache.generation;
+            if current {
+                cache.pending.remove(&event.key);
+            }
+            let Some(shell) = event.icon else { continue };
+            let (Some(list), true) = (self.list, current) else {
+                destroy_icon(shell.icon);
+                continue;
+            };
+            let index = match self.copied.get(&(shell.system, shell.overlay)) {
+                Some(&index) => index,
+                None => {
+                    // SAFETY: `list` is live; the list copies the icon.
+                    let index =
+                        unsafe { ImageList_ReplaceIcon(list, -1, HICON(shell.icon as *mut _)) };
+                    if index < 0 {
+                        destroy_icon(shell.icon);
                         continue;
                     }
-                    cache.pending.remove(&key);
-                    let Some(icon) = icon else { continue };
-                    if let Some(ext) = shared_ext {
-                        self.by_ext.insert(ext, icon.index);
-                    }
-                    if cache.known.len() >= CACHE_LIMIT {
-                        cache.known.clear();
-                    }
-                    cache.known.insert(key, icon);
-                    arrived.repaint[side.index()] = true;
+                    self.copied.insert((shell.system, shell.overlay), index);
+                    index
                 }
+            };
+            destroy_icon(shell.icon);
+            if let Some(ext) = event.shared_ext.filter(|_| shell.overlay == 0) {
+                self.by_ext.insert(ext, index);
             }
+            if cache.known.len() >= CACHE_LIMIT {
+                cache.known.clear();
+            }
+            cache.known.insert(event.key, index);
+            repaint[event.side.index()] = true;
         }
-        arrived
+        repaint
     }
 }
 
-/// The extension of a case-folded file name when files of that type share
-/// one icon.
-fn class_extension(name: &str) -> Option<&str> {
-    let (stem, ext) = name.rsplit_once('.')?;
-    (!stem.is_empty() && !OWN_ICON.contains(&ext)).then_some(ext)
+impl Drop for IconCache {
+    fn drop(&mut self) {
+        if let Some(list) = self.list.take() {
+            // SAFETY: the panels were created with LVS_SHAREIMAGELISTS and
+            // are destroyed before the app state that owns the cache.
+            let _ = unsafe { ImageList_Destroy(Some(list)) };
+        }
+    }
+}
+
+/// Destroys an image list the panels no longer use.
+pub fn destroy_list(list: HIMAGELIST) {
+    // SAFETY: the caller has given the panels a new list first.
+    let _ = unsafe { ImageList_Destroy(Some(list)) };
 }
 
 #[cfg(test)]
@@ -426,12 +477,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_shared_type_icons_are_reused_by_extension() {
-        assert_eq!(class_extension("report.pdf"), Some("pdf"));
-        assert_eq!(class_extension("archive.tar.gz"), Some("gz"));
-        assert_eq!(class_extension("setup.exe"), None);
-        assert_eq!(class_extension("shortcut.lnk"), None);
-        assert_eq!(class_extension(".gitignore"), None);
-        assert_eq!(class_extension("makefile"), None);
+    fn mode_defaults_to_generic_glyphs() {
+        assert_eq!(IconMode::parse(None), IconMode::Generic);
+        assert_eq!(IconMode::parse(Some("bogus")), IconMode::Generic);
+        assert_eq!(IconMode::parse(Some("programs")), IconMode::Programs);
+        assert_eq!(IconMode::parse(Some("all")), IconMode::All);
+        assert_eq!(IconMode::parse(Some("none")), IconMode::None);
+        assert!(IconMode::All.uses_shell() && IconMode::Programs.uses_shell());
+        assert!(!IconMode::Generic.uses_shell() && !IconMode::None.uses_shell());
     }
 }
