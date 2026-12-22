@@ -7,6 +7,20 @@
 
 #![forbid(unsafe_code)]
 
+pub mod entry;
+pub mod loader;
+pub mod metrics;
+pub mod navigator;
+pub mod panel;
+pub mod sort;
+pub mod text;
+
+pub use entry::{Attributes, Entry, EntryKind};
+pub use loader::{Enumerator, Side, StdEnumerator, Waker};
+pub use navigator::{Command, Effects, Navigator};
+pub use panel::{LoadState, Panel, Row, Totals, ViewChange};
+pub use sort::{Sort, SortKey};
+
 /// Product name shown in window titles and dialogs.
 pub const APP_NAME: &str = "Ferrum Navigator";
 

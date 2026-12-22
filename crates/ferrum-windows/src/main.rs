@@ -5,6 +5,14 @@
 
 #[cfg(windows)]
 mod app;
+#[cfg(windows)]
+mod format;
+#[cfg(windows)]
+mod fs_enum;
+#[cfg(windows)]
+mod panel_view;
+#[cfg(windows)]
+mod shell;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

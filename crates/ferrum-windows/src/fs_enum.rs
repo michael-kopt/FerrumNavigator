@@ -1,0 +1,242 @@
+//! Directory enumeration with `FindFirstFileExW`.
+//!
+//! `FindExInfoBasic` skips the short 8.3 name and `FIND_FIRST_EX_LARGE_FETCH`
+//! uses a larger buffer. Each result already carries size, attributes and
+//! timestamps, so listing never makes a per-file metadata call.
+//!
+//! Thread contract: runs on loader worker threads only. Owns its find handle
+//! and closes it on every path out.
+
+use std::ffi::OsString;
+use std::io;
+use std::ops::ControlFlow;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ferrum_core::{Attributes, Entry, EntryKind, Enumerator};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, FindClose,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+};
+use windows::core::PCWSTR;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FindFileEnumerator;
+
+/// Closes a find handle when dropped.
+struct FindHandle(HANDLE);
+
+impl Drop for FindHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from a successful FindFirstFileExW and is
+        // closed exactly once, here.
+        let _ = unsafe { FindClose(self.0) };
+    }
+}
+
+impl Enumerator for FindFileEnumerator {
+    fn enumerate(
+        &self,
+        dir: &Path,
+        sink: &mut dyn FnMut(Entry) -> ControlFlow<()>,
+    ) -> io::Result<()> {
+        let pattern = search_pattern(dir);
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: `pattern` is NUL-terminated and outlives the call; `data`
+        // is a valid WIN32_FIND_DATAW out-parameter for FindExInfoBasic.
+        let handle = unsafe {
+            FindFirstFileExW(
+                PCWSTR(pattern.as_ptr()),
+                FindExInfoBasic,
+                (&raw mut data).cast(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        let handle = match handle {
+            Ok(handle) if handle != INVALID_HANDLE_VALUE => FindHandle(handle),
+            // An empty drive root has no "." entry, so nothing matches.
+            Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(()),
+            Err(error) => return Err(to_io(&error)),
+            Ok(_) => return Err(io::Error::last_os_error()),
+        };
+
+        loop {
+            if let Some(entry) = to_entry(&data)
+                && sink(entry).is_break()
+            {
+                return Ok(());
+            }
+            // SAFETY: `handle` is an open find handle; `data` is a valid
+            // out-parameter.
+            if let Err(error) = unsafe { FindNextFileW(handle.0, &mut data) } {
+                return if error.code() == ERROR_NO_MORE_FILES.to_hresult() {
+                    Ok(())
+                } else {
+                    Err(to_io(&error))
+                };
+            }
+        }
+    }
+}
+
+/// `dir\*` as a NUL-terminated wide string. Paths at or beyond `MAX_PATH`
+/// get the `\\?\` prefix so they work without the system long-path policy.
+fn search_pattern(dir: &Path) -> Vec<u16> {
+    let joined = dir.join("*");
+    let mut wide: Vec<u16> = joined.as_os_str().encode_wide().collect();
+    let is_drive_path = wide.len() > 2 && wide[1] == u16::from(b':');
+    let is_unc = wide.starts_with(&[u16::from(b'\\'), u16::from(b'\\')]);
+    let already_prefixed = wide.starts_with(&[92, 92, 63, 92]); // \\?\
+    if wide.len() >= 260 && !already_prefixed {
+        let prefix: Vec<u16> = if is_unc {
+            // \\server\share -> \\?\UNC\server\share
+            wide.drain(..2);
+            r"\\?\UNC\".encode_utf16().collect()
+        } else if is_drive_path {
+            r"\\?\".encode_utf16().collect()
+        } else {
+            Vec::new()
+        };
+        wide.splice(0..0, prefix);
+    }
+    wide.push(0);
+    wide
+}
+
+fn to_entry(data: &WIN32_FIND_DATAW) -> Option<Entry> {
+    let length = data
+        .cFileName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(data.cFileName.len());
+    let name = &data.cFileName[..length];
+    if name == [u16::from(b'.')] || name == [u16::from(b'.'), u16::from(b'.')] {
+        return None;
+    }
+    let raw = data.dwFileAttributes;
+    let has = |flag: u32| raw & flag != 0;
+    let kind = if has(FILE_ATTRIBUTE_DIRECTORY.0) {
+        EntryKind::Directory
+    } else {
+        EntryKind::File
+    };
+    let size = match kind {
+        EntryKind::Directory => 0,
+        EntryKind::File => (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow),
+    };
+    let attributes = Attributes {
+        hidden: has(FILE_ATTRIBUTE_HIDDEN.0),
+        system: has(FILE_ATTRIBUTE_SYSTEM.0),
+        read_only: has(FILE_ATTRIBUTE_READONLY.0),
+        reparse_point: has(FILE_ATTRIBUTE_REPARSE_POINT.0),
+    };
+    Some(Entry::new(
+        OsString::from_wide(name),
+        kind,
+        size,
+        filetime_to_system(data.ftLastWriteTime),
+        attributes,
+    ))
+}
+
+/// 100 ns intervals between 1601-01-01 and 1970-01-01.
+const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+
+pub fn filetime_to_system(time: FILETIME) -> Option<SystemTime> {
+    let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    if ticks == 0 {
+        return None;
+    }
+    let since_unix = ticks.checked_sub(UNIX_EPOCH_AS_FILETIME)?;
+    UNIX_EPOCH.checked_add(Duration::from_nanos(since_unix.saturating_mul(100)))
+}
+
+pub fn system_to_filetime(time: SystemTime) -> Option<FILETIME> {
+    let since_unix = time.duration_since(UNIX_EPOCH).ok()?;
+    let ticks =
+        UNIX_EPOCH_AS_FILETIME.checked_add(u64::try_from(since_unix.as_nanos() / 100).ok()?)?;
+    Some(FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    })
+}
+
+fn to_io(error: &windows::core::Error) -> io::Error {
+    let code = error.code().0 as u32;
+    // HRESULT_FROM_WIN32: 0x8007xxxx carries a Win32 error code.
+    if code & 0xFFFF_0000 == 0x8007_0000 {
+        io::Error::from_raw_os_error((code & 0xFFFF) as i32)
+    } else {
+        io::Error::other(error.message())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_a_directory_with_sizes_and_kinds() {
+        let dir = std::env::temp_dir().join(format!("ferrum-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("five.bin"), b"12345").unwrap();
+        std::fs::write(dir.join("Ünïcödé.txt"), b"").unwrap();
+
+        let mut seen = Vec::new();
+        FindFileEnumerator
+            .enumerate(&dir, &mut |e| {
+                seen.push((
+                    e.name().to_string_lossy().into_owned(),
+                    e.is_dir(),
+                    e.size(),
+                ));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                ("five.bin".to_owned(), false, 5),
+                ("sub".to_owned(), true, 0),
+                ("Ünïcödé.txt".to_owned(), false, 0),
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_directory_is_an_error() {
+        let result = FindFileEnumerator
+            .enumerate(Path::new(r"C:\does\not\exist\ferrum"), &mut |_| {
+                ControlFlow::Continue(())
+            });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn long_paths_get_the_extended_prefix() {
+        let long = format!(r"C:\{}", "a".repeat(300));
+        let pattern = String::from_utf16_lossy(&search_pattern(Path::new(&long)));
+        assert!(pattern.starts_with(r"\\?\C:\"));
+        let unc = format!(r"\\server\share\{}", "b".repeat(300));
+        let pattern = String::from_utf16_lossy(&search_pattern(Path::new(&unc)));
+        assert!(pattern.starts_with(r"\\?\UNC\server\share\"));
+    }
+
+    #[test]
+    fn filetime_round_trip() {
+        let now = SystemTime::now();
+        let back = filetime_to_system(system_to_filetime(now).unwrap()).unwrap();
+        let drift = now.duration_since(back).unwrap_or_default();
+        assert!(drift < Duration::from_micros(1));
+    }
+}

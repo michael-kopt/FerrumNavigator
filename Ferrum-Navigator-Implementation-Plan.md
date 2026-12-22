@@ -85,15 +85,15 @@ cargo build --release --locked -p ferrum-windows
 
 ### M1 · Prove the two-panel interface
 
-- [ ] Implement one reusable panel with a path field, name, extension, size and modified columns, and a status line. Place two instances in a resizable split view.
-- [ ] Use `SysListView32` with `LVS_REPORT | LVS_OWNERDATA`. Set the virtual item count and serve `LVN_GETDISPINFO` from memory. Use `LVN_ODCACHEHINT` for prefetching. Keep sorting in the model.
-- [ ] Enumerate with `FindFirstFileExW` using `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH`. Each entry already carries size, attributes and timestamps, so never make a per-file metadata call during listing.
-- [ ] Decide how marks reach accessibility before building custom draw. Either mirror marks into the control's selection state with `LVM_SETCALLBACKMASK` and `LVIS_SELECTED`, so UI Automation and Narrator see them while the model stays authoritative, or implement a custom UI Automation provider. Verify with Narrator and Accessibility Insights that the focused row and its marked state are announced.
+- [x] Implement one reusable panel with a path field, name, extension, size and modified columns, and a status line. Place two instances in a resizable split view.
+- [x] Use `SysListView32` with `LVS_REPORT | LVS_OWNERDATA`. Set the virtual item count and serve `LVN_GETDISPINFO` from memory. Use `LVN_ODCACHEHINT` for prefetching. Keep sorting in the model. *(Prefetching is not needed while all row data is in memory; `LVN_ODCACHEHINT` becomes the trigger for icon loading.)*
+- [x] Enumerate with `FindFirstFileExW` using `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH`. Each entry already carries size, attributes and timestamps, so never make a per-file metadata call during listing.
+- [x] Decide how marks reach accessibility before building custom draw. Either mirror marks into the control's selection state with `LVM_SETCALLBACKMASK` and `LVIS_SELECTED`, so UI Automation and Narrator see them while the model stays authoritative, or implement a custom UI Automation provider. Verify with Narrator and Accessibility Insights that the focused row and its marked state are announced. **Decision:** the list's own input is disabled (keys and clicks become model commands) and marks are pushed into native selection with `LVM_SETITEMSTATE`, the cursor into the focused state. MSAA reports marked rows as *selected* and the cursor row as *focused*. **Still to do:** a hands-on check with Narrator and Accessibility Insights.
 - [ ] Load shell icons and overlays on a worker thread with its own COM initialization. Show a generic icon until the real one arrives. Never call `SHGetFileInfo` or the system image list from the UI thread for an uncached entry.
 - [ ] Watch each visible directory with `ReadDirectoryChangesW`. Coalesce notifications, treat buffer overflow as a full rescan, apply changes to the snapshot by identity and preserve the cursor and marks. Refresh affected panels when a job finishes. Watching a network share must not block local panels.
-- [ ] Connect real directory workers. Support arrows, Page Up/Down, Home/End, Tab, Enter, Backspace and Insert. Restore the previous cursor when returning to a parent.
-- [ ] Use native custom-draw notifications for file colors and marks. Distinguish the active panel, focused row and marked files with borders or symbols as well as color. Respect high contrast, DPI scaling and system fonts.
-- [ ] Add timings for input processing, enumeration, first visible rows and completed sorting. Run section 5 before expanding scope.
+- [x] Connect real directory workers. Support arrows, Page Up/Down, Home/End, Tab, Enter, Backspace and Insert. Restore the previous cursor when returning to a parent.
+- [x] Use native custom-draw notifications for file colors and marks. Distinguish the active panel, focused row and marked files with borders or symbols as well as color. Respect high contrast, DPI scaling and system fonts. *(Cursor: filled bar in the active panel, frame in the inactive one. Marks: bold plus dark red, or the high-contrast hot-light color. Hidden and system entries are dimmed. Configurable extension colors come in M2.)*
+- [ ] Add timings for input processing, enumeration, first visible rows and completed sorting. Run section 5 before expanding scope. *(Timings are logged with `FERRUM_TIMINGS=1`; the section 5 run is still to do.)*
 
 **Exit check.** With 100,000 files in one panel, rapidly change folders in the other. Late batches never replace the current location. Selection survives sorting. A slow share cannot block local browsing. Files created, renamed or deleted by another program appear in the panel without losing the cursor. Narrator announces the focused row and whether it is marked.
 
@@ -186,6 +186,7 @@ cargo build --release --locked -p ferrum-windows
 | F5 / F6 / F7 / F8 | Copy / move or rename / create directory / recycle |
 | Ctrl+B / Ctrl+M | Branch view / multi-rename |
 | Alt+F5 / Alt+F9 | Pack / extract |
+| Ctrl+R / Ctrl+F3–F6 | Refresh panel / sort by name, extension, date, size |
 | Esc | Cancel the focused interaction or dismiss its dialog |
 | F10 / Alt+F4 | Activate the menu bar (Windows convention) / quit |
 

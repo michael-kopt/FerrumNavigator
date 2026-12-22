@@ -1,0 +1,449 @@
+//! The native controls of one panel: path bar, virtual list and status line.
+//!
+//! The list is a `SysListView32` with `LVS_OWNERDATA`: it stores no items and
+//! asks for the text of visible rows only. Sorting, cursor and marks live in
+//! the core model. Marks are mirrored into the control's native selection
+//! state so UI Automation and Narrator report them; the cursor is mirrored as
+//! the focused item. The list's own keyboard and mouse handling is disabled
+//! (see `app.rs`) so that nothing but the model changes those states.
+//!
+//! Drawing cues do not rely on color alone: the cursor is a filled bar in the
+//! active panel and a frame in the inactive one, and marked rows are bold.
+//!
+//! Thread contract: UI thread only.
+
+use std::path::Path;
+
+use ferrum_core::{Panel, Row, Side, SortKey, ViewChange, text};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW,
+    COLOR_WINDOWTEXT, FrameRect, GetSysColor, GetSysColorBrush, HFONT, InflateRect, SelectObject,
+};
+use windows::Win32::System::SystemServices::{
+    SS_CENTERIMAGE, SS_LEFTNOWORDWRAP, SS_NOPREFIX, SS_NOTIFY, SS_PATHELLIPSIS,
+};
+use windows::Win32::UI::Controls::{
+    CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDIS_SELECTED,
+    CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, HDF_SORTDOWN,
+    HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMW, HDM_SETITEMW, HEADER_CONTROL_FORMAT_FLAGS,
+    LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW,
+    LVHITTESTINFO, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE,
+    LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETITEMRECT, LVM_INSERTCOLUMNW,
+    LVM_REDRAWITEMS, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT,
+    LVM_SETITEMSTATE, LVM_SUBITEMHITTEST, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, NMLVCUSTOMDRAW, NMLVDISPINFOW, WC_LISTVIEWW,
+    WC_STATICW,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, GetClientRect, HMENU, MoveWindow, SendMessageW, SetWindowTextW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+};
+use windows::core::{HSTRING, PWSTR, Result};
+
+/// Column titles, widths at 96 DPI, alignment and sort key.
+const COLUMNS: [(&str, i32, bool, SortKey); 4] = [
+    ("Name", 280, false, SortKey::Name),
+    ("Ext", 60, false, SortKey::Extension),
+    ("Size", 110, true, SortKey::Size),
+    ("Modified", 150, false, SortKey::Modified),
+];
+
+pub fn column_sort_key(column: i32) -> Option<SortKey> {
+    usize::try_from(column)
+        .ok()
+        .and_then(|c| COLUMNS.get(c))
+        .map(|c| c.3)
+}
+
+/// Control ids: path bar, list and status per side.
+pub fn control_id(side: Side, part: u16) -> u16 {
+    100 + part * 10 + side.index() as u16
+}
+
+/// Fonts and colors shared by both panels.
+#[derive(Debug)]
+pub struct Theme {
+    pub font: HFONT,
+    pub bold: HFONT,
+    /// Height of the path bar and status line in pixels.
+    pub bar_height: i32,
+    pub high_contrast: bool,
+}
+
+impl Theme {
+    fn mark_color(&self) -> COLORREF {
+        if self.high_contrast {
+            sys_color(COLOR_HOTLIGHT)
+        } else {
+            // Dark red: 5.9:1 contrast on white.
+            COLORREF(0x0000_00C4)
+        }
+    }
+}
+
+fn sys_color(index: windows::Win32::Graphics::Gdi::SYS_COLOR_INDEX) -> COLORREF {
+    // SAFETY: reads a system color; no preconditions.
+    COLORREF(unsafe { GetSysColor(index) })
+}
+
+fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> LRESULT {
+    // SAFETY: `hwnd` is a live child window owned by this thread; callers pass
+    // parameters valid for `msg`.
+    unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam))) }
+}
+
+#[derive(Debug)]
+pub struct PanelView {
+    pub side: Side,
+    pub path: HWND,
+    pub list: HWND,
+    pub status: HWND,
+}
+
+impl PanelView {
+    pub fn create(parent: HWND, instance: HINSTANCE, side: Side, dpi: u32) -> Result<Self> {
+        let child = |class, ex: WINDOW_EX_STYLE, style: u32, part: u16| -> Result<HWND> {
+            // SAFETY: `parent` is a live window; class names are static; the
+            // control id is passed in the menu slot as required for children.
+            unsafe {
+                CreateWindowExW(
+                    ex,
+                    class,
+                    None,
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(parent),
+                    Some(HMENU(usize::from(control_id(side, part)) as *mut _)),
+                    Some(instance),
+                    None,
+                )
+            }
+        };
+        let path = child(
+            WC_STATICW,
+            WINDOW_EX_STYLE::default(),
+            SS_NOPREFIX.0 | SS_PATHELLIPSIS.0 | SS_CENTERIMAGE.0 | SS_NOTIFY.0,
+            0,
+        )?;
+        let list = child(
+            WC_LISTVIEWW,
+            WS_EX_CLIENTEDGE,
+            WS_TABSTOP.0 | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
+            1,
+        )?;
+        let status = child(
+            WC_STATICW,
+            WINDOW_EX_STYLE::default(),
+            SS_NOPREFIX.0 | SS_LEFTNOWORDWRAP.0 | SS_CENTERIMAGE.0,
+            2,
+        )?;
+
+        let extended = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+        send(
+            list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            extended as usize,
+            extended as isize,
+        );
+        for (index, (title, width, right, _)) in COLUMNS.iter().enumerate() {
+            let mut title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+            let column = LVCOLUMNW {
+                mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
+                fmt: if *right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
+                cx: width * dpi as i32 / 96,
+                pszText: PWSTR(title.as_mut_ptr()),
+                iSubItem: index as i32,
+                ..Default::default()
+            };
+            send(list, LVM_INSERTCOLUMNW, index, (&raw const column) as isize);
+        }
+        Ok(Self {
+            side,
+            path,
+            list,
+            status,
+        })
+    }
+
+    pub fn set_font(&self, font: HFONT) {
+        for hwnd in [self.path, self.list, self.status] {
+            send(hwnd, WM_SETFONT, font.0 as usize, 1);
+        }
+    }
+
+    pub fn layout(&self, x: i32, width: i32, height: i32, bar: i32) {
+        let list_height = (height - 2 * bar).max(0);
+        // SAFETY: moves live child windows of this thread.
+        unsafe {
+            let _ = MoveWindow(self.path, x, 0, width, bar, true);
+            let _ = MoveWindow(self.list, x, bar, width, list_height, true);
+            let _ = MoveWindow(self.status, x, bar + list_height, width, bar, true);
+        }
+        self.fit_name_column();
+    }
+
+    /// Gives the name column whatever width the other columns leave, so the
+    /// list never needs a horizontal scroll bar at its default widths.
+    fn fit_name_column(&self) {
+        let mut client = RECT::default();
+        // SAFETY: `self.list` is live; `client` is a valid out-parameter.
+        if unsafe { GetClientRect(self.list, &mut client) }.is_err() {
+            return;
+        }
+        let others: i32 = (1..COLUMNS.len())
+            .map(|column| send(self.list, LVM_GETCOLUMNWIDTH, column, 0).0 as i32)
+            .sum();
+        // SAFETY: reads the DPI of a live window.
+        let minimum = 80 * unsafe { GetDpiForWindow(self.list) } as i32 / 96;
+        let width = (client.right - others).max(minimum);
+        if send(self.list, LVM_GETCOLUMNWIDTH, 0, 0).0 as i32 != width {
+            send(self.list, LVM_SETCOLUMNWIDTH, 0, width as isize);
+        }
+    }
+
+    /// Scales the fixed columns when the window moves to a monitor with
+    /// another DPI; the name column is refitted on the next layout.
+    pub fn rescale_columns(&self, old_dpi: u32, new_dpi: u32) {
+        for column in 1..COLUMNS.len() {
+            let width = send(self.list, LVM_GETCOLUMNWIDTH, column, 0).0 as i32;
+            let scaled = width * new_dpi as i32 / old_dpi.max(1) as i32;
+            send(self.list, LVM_SETCOLUMNWIDTH, column, scaled as isize);
+        }
+    }
+
+    /// Rows a Page Up/Down moves: one less than a full page, so one row of
+    /// context stays visible.
+    pub fn page_rows(&self) -> usize {
+        let per_page = send(self.list, LVM_GETCOUNTPERPAGE, 0, 0).0;
+        usize::try_from(per_page - 1).unwrap_or(1).max(1)
+    }
+
+    /// Row under a point in list client coordinates.
+    pub fn hit_row(&self, x: i32, y: i32) -> Option<usize> {
+        let mut info = LVHITTESTINFO {
+            pt: POINT { x, y },
+            ..Default::default()
+        };
+        send(self.list, LVM_SUBITEMHITTEST, 0, (&raw mut info) as isize);
+        usize::try_from(info.iItem).ok()
+    }
+
+    fn set_state(&self, row: Option<usize>, state: u32, mask: u32) {
+        let item = LVITEMW {
+            state: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(state),
+            stateMask: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(mask),
+            ..Default::default()
+        };
+        // Index -1 applies the state to every item.
+        let index = row.unwrap_or(usize::MAX);
+        send(
+            self.list,
+            LVM_SETITEMSTATE,
+            index,
+            (&raw const item) as isize,
+        );
+    }
+
+    fn redraw(&self, row: usize) {
+        send(self.list, LVM_REDRAWITEMS, row, row as isize);
+    }
+
+    /// Brings the controls in line with the model after `change`.
+    pub fn apply(&self, change: &ViewChange, panel: &Panel, separator: &str) {
+        if change.is_empty() {
+            return;
+        }
+        if change.location {
+            // A leading space keeps the text off the control's edge.
+            let path = panel.location().map(Path::display).map(|p| format!(" {p}"));
+            // SAFETY: `self.path` is a live static control.
+            let _ = unsafe { SetWindowTextW(self.path, &HSTRING::from(path.unwrap_or_default())) };
+        }
+        let rows = panel.row_count();
+        if change.layout {
+            send(self.list, LVM_SETITEMCOUNT, rows, LVSICF_NOSCROLL as isize);
+            self.set_state(None, 0, LVIS_SELECTED.0);
+            for row in panel.marked_rows() {
+                self.set_state(Some(row), LVIS_SELECTED.0, LVIS_SELECTED.0);
+            }
+            self.update_sort_arrows(panel);
+        }
+        for &row in &change.marks {
+            let marked = matches!(panel.row(row), Some(Row::Entry { marked: true, .. }));
+            self.set_state(
+                Some(row),
+                if marked { LVIS_SELECTED.0 } else { 0 },
+                LVIS_SELECTED.0,
+            );
+            self.redraw(row);
+        }
+        if change.layout {
+            // The vertical scroll bar may have just appeared or gone.
+            self.fit_name_column();
+        }
+        if rows > 0 && (change.layout || change.cursor_from.is_some()) {
+            let cursor = panel.cursor();
+            self.set_state(Some(cursor), LVIS_FOCUSED.0, LVIS_FOCUSED.0);
+            if change.cursor_from.is_some() || change.location {
+                send(self.list, LVM_ENSUREVISIBLE, cursor, 0);
+            }
+            if let Some(previous) = change.cursor_from.filter(|&r| r < rows) {
+                self.redraw(previous);
+            }
+            self.redraw(cursor);
+        }
+        if change.status || change.layout {
+            let line = format!(
+                " {}",
+                text::status_line(&panel.totals(), panel.state(), separator)
+            );
+            // SAFETY: `self.status` is a live static control.
+            let _ = unsafe { SetWindowTextW(self.status, &HSTRING::from(line)) };
+        }
+    }
+
+    /// Repaints the cursor row after the active panel changed.
+    pub fn redraw_cursor(&self, panel: &Panel) {
+        if panel.row_count() > 0 {
+            self.redraw(panel.cursor());
+        }
+    }
+
+    fn update_sort_arrows(&self, panel: &Panel) {
+        let header = HWND(send(self.list, LVM_GETHEADER, 0, 0).0 as *mut _);
+        let sort = panel.sort();
+        for (index, column) in COLUMNS.iter().enumerate() {
+            let mut item = HDITEMW {
+                mask: HDI_FORMAT,
+                ..Default::default()
+            };
+            send(header, HDM_GETITEMW, index, (&raw mut item) as isize);
+            let mut format = item.fmt.0 & !(HDF_SORTUP.0 | HDF_SORTDOWN.0);
+            if column.3 == sort.key {
+                format |= if sort.descending {
+                    HDF_SORTDOWN.0
+                } else {
+                    HDF_SORTUP.0
+                };
+            }
+            item.fmt = HEADER_CONTROL_FORMAT_FLAGS(format);
+            send(header, HDM_SETITEMW, index, (&raw const item) as isize);
+        }
+    }
+
+    /// Answers `LVN_GETDISPINFOW` from the in-memory snapshot.
+    ///
+    /// # Safety
+    /// `info` must be the notification structure the list just sent.
+    pub unsafe fn fill_display_info(info: &mut NMLVDISPINFOW, panel: &Panel, separator: &str) {
+        let item = &mut info.item;
+        if (item.mask & LVIF_TEXT).0 == 0 || item.pszText.is_null() || item.cchTextMax <= 0 {
+            return;
+        }
+        let Ok(row) = usize::try_from(item.iItem) else {
+            return;
+        };
+        let text = cell_text(panel, row, item.iSubItem, separator);
+        let capacity = item.cchTextMax as usize - 1;
+        let mut written = 0;
+        for (i, unit) in text.encode_utf16().take(capacity).enumerate() {
+            // SAFETY: the list provides a buffer of `cchTextMax` units.
+            unsafe { *item.pszText.0.add(i) = unit };
+            written = i + 1;
+        }
+        // SAFETY: `written <= capacity < cchTextMax`.
+        unsafe { *item.pszText.0.add(written) = 0 };
+    }
+
+    /// Handles `NM_CUSTOMDRAW` for the list.
+    pub fn custom_draw(
+        &self,
+        draw: &mut NMLVCUSTOMDRAW,
+        panel: &Panel,
+        active: bool,
+        theme: &Theme,
+    ) -> LRESULT {
+        let stage = draw.nmcd.dwDrawStage;
+        if stage == CDDS_PREPAINT {
+            return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+        }
+        let row = draw.nmcd.dwItemSpec;
+        let is_cursor = row == panel.cursor();
+        if stage == CDDS_ITEMPREPAINT {
+            let (marked, dim) = match panel.row(row) {
+                Some(Row::Entry { entry, marked }) => {
+                    let attributes = entry.attributes();
+                    (marked, attributes.hidden || attributes.system)
+                }
+                _ => (false, false),
+            };
+            // The model, not the native selection, decides how rows look.
+            draw.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_FOCUS);
+            if is_cursor && active {
+                draw.clrText = sys_color(COLOR_HIGHLIGHTTEXT);
+                draw.clrTextBk = sys_color(COLOR_HIGHLIGHT);
+            } else {
+                draw.clrText = if marked {
+                    theme.mark_color()
+                } else if dim {
+                    sys_color(COLOR_GRAYTEXT)
+                } else {
+                    sys_color(COLOR_WINDOWTEXT)
+                };
+                draw.clrTextBk = sys_color(COLOR_WINDOW);
+            }
+            let font = if marked { theme.bold } else { theme.font };
+            // SAFETY: the list owns `hdc` for the duration of this notification.
+            unsafe { SelectObject(draw.nmcd.hdc, font.into()) };
+            let mut result = CDRF_NEWFONT;
+            if is_cursor && !active {
+                result |= CDRF_NOTIFYPOSTPAINT;
+            }
+            return LRESULT(result as isize);
+        }
+        if stage == CDDS_ITEMPOSTPAINT && is_cursor && !active {
+            let mut bounds = RECT {
+                left: LVIR_BOUNDS as i32,
+                ..Default::default()
+            };
+            send(self.list, LVM_GETITEMRECT, row, (&raw mut bounds) as isize);
+            // SAFETY: `hdc` belongs to the list during this notification;
+            // the system brush must not be deleted, and is not.
+            unsafe {
+                let brush = GetSysColorBrush(COLOR_HIGHLIGHT);
+                FrameRect(draw.nmcd.hdc, &bounds, brush);
+                let _ = InflateRect(&mut bounds, -1, -1);
+                FrameRect(draw.nmcd.hdc, &bounds, brush);
+            }
+        }
+        LRESULT(CDRF_DODEFAULT as isize)
+    }
+}
+
+fn cell_text(panel: &Panel, row: usize, column: i32, separator: &str) -> String {
+    match panel.row(row) {
+        None => String::new(),
+        Some(Row::Parent) => match column {
+            0 => "..".to_owned(),
+            2 => "<DIR>".to_owned(),
+            _ => String::new(),
+        },
+        Some(Row::Entry { entry, .. }) => match column {
+            0 => entry.display_parts().0,
+            1 => entry.display_parts().1,
+            2 if entry.is_dir() && entry.attributes().reparse_point => "<LINK>".to_owned(),
+            2 if entry.is_dir() => "<DIR>".to_owned(),
+            2 => text::group_digits(entry.size(), separator),
+            3 => entry
+                .modified()
+                .map(crate::format::date_time)
+                .unwrap_or_default(),
+            _ => String::new(),
+        },
+    }
+}
