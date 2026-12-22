@@ -2,7 +2,7 @@
 //! dragging files out to Explorer or other programs. Both run on the UI
 //! thread, which `app::run` initialises for OLE.
 //!
-//! Items are handed to the shell as ID lists of one folder's children. The
+//! Items are handed to the shell as ID lists below one folder. The
 //! shell owns what happens next (its menu commands, or the drop target's
 //! copy or move); dropping into Ferrum's panels waits for the job engine.
 
@@ -10,7 +10,9 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    E_INVALIDARG, ERROR_CANCELLED, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
@@ -18,7 +20,7 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN, CMIC_MASK_PTINVOKE,
     CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2,
-    IContextMenu3, ILFindLastID, ILFree, IShellFolder, SHBindToParent, SHDoDragDrop,
+    IContextMenu3, ILFindChild, ILFindLastID, ILFree, IShellFolder, SHBindToParent, SHDoDragDrop,
     SHGetDesktopFolder, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -62,6 +64,28 @@ fn ui_object<T: Interface>(hwnd: HWND, folder: &Path, names: &[OsString]) -> Res
     let first = items
         .first()
         .ok_or_else(|| windows::core::Error::from(ERROR_CANCELLED))?;
+    let parent = |name: &OsString| folder.join(name).parent().map(Path::to_path_buf);
+    if names.iter().any(|name| parent(name) != parent(&names[0])) {
+        // From a branch view. The last ids below only mean something in one
+        // folder; in another they could name a different file. So these go
+        // to the shell as paths of ids below `folder`. (The desktop folder
+        // takes absolute ones too, but its menu's Delete does nothing.)
+        let root = Pidl::parse(folder)?;
+        // SAFETY: the lists are live for the calls; the found ones point
+        // into them.
+        return unsafe {
+            let below: Vec<*const ITEMIDLIST> = items
+                .iter()
+                .map(|item| ILFindChild(root.0, item.0).cast_const())
+                .collect();
+            if below.iter().any(|ids| ids.is_null()) {
+                return Err(E_INVALIDARG.into());
+            }
+            let desktop = SHGetDesktopFolder()?;
+            let root: IShellFolder = desktop.BindToObject(root.0, None)?;
+            root.GetUIObjectOf(hwnd, &below, None)
+        };
+    }
     // SAFETY: the lists are live for the calls; the last ids point into them.
     unsafe {
         let parent: IShellFolder = SHBindToParent(first.0, None)?;
@@ -204,4 +228,57 @@ pub fn drag(hwnd: HWND, folder: &Path, names: &[OsString]) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+
+    const CMIC_MASK_NOASYNC: u32 = 0x100;
+    const CMIC_MASK_FLAG_NO_UI: u32 = 0x400;
+
+    #[test]
+    fn items_of_several_folders_stay_the_ones_that_were_chosen() {
+        let root = ferrum_core::testing::temp_root()
+            .join(format!("ferrum-shell-items-{}", std::process::id()));
+        for folder in ["a", "b"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("same.txt"), folder).unwrap();
+        }
+        std::fs::write(root.join("same.txt"), "not chosen").unwrap();
+        let names: Vec<OsString> = vec!["a\\same.txt".into(), "b\\same.txt".into()];
+        // SAFETY: OLE is initialised on this thread for as long as the
+        // objects live.
+        let dragged = unsafe {
+            OleInitialize(None).unwrap();
+            let data: IDataObject = ui_object(HWND::default(), &root, &names).unwrap();
+            let dragged = crate::drop_target::files(&data);
+            drop(data);
+            let menu = context_menu(HWND::default(), &root, &names);
+            // Deletes for good, without asking: only the chosen two may go.
+            let info = CMINVOKECOMMANDINFO {
+                cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
+                fMask: CMIC_MASK_FLAG_NO_UI | CMIC_MASK_SHIFT_DOWN | CMIC_MASK_NOASYNC,
+                lpVerb: windows::core::s!("delete"),
+                ..Default::default()
+            };
+            let menu = menu.unwrap();
+            let popup = CreatePopupMenu().unwrap();
+            menu.QueryContextMenu(popup, 0, FIRST_COMMAND, LAST_COMMAND, CMF_NORMAL)
+                .unwrap();
+            menu.InvokeCommand(&info).unwrap();
+            let _ = DestroyMenu(popup);
+            drop(menu);
+
+            OleUninitialize();
+            dragged
+        };
+        let expected: Vec<_> = names.iter().map(|name| root.join(name)).collect();
+        let gone = expected.iter().all(|path| !path.exists());
+        let kept = root.join("same.txt").exists();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(dragged, expected);
+        assert!(gone && kept, "gone: {gone}, kept: {kept}");
+    }
 }

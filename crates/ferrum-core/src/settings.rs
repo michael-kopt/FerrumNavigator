@@ -12,6 +12,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::loader::Side;
+use crate::rename::Preset;
 use crate::sort::{Sort, SortKey};
 
 const VERSION: u32 = 1;
@@ -31,6 +32,10 @@ pub struct Settings {
     pub extension_colors: Vec<ExtensionColor>,
     /// Command line for F4; empty means Notepad. See [`editor_command`].
     pub editor: String,
+    /// What the branch view lists (see [`crate::BranchOptions`]).
+    pub branch: String,
+    /// Saved rules of the multi-rename window.
+    pub rename_presets: Vec<Preset>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -61,6 +66,8 @@ impl Default for Settings {
             theme: ThemeChoice::System,
             function_keys: true,
             editor: String::new(),
+            branch: String::new(),
+            rename_presets: Vec::new(),
             keys: Vec::new(),
             extension_colors: Vec::new(),
         }
@@ -149,6 +156,8 @@ impl Settings {
                 _ => {}
             },
             "editor" => value.clone_into(&mut self.editor),
+            "branch" => value.clone_into(&mut self.branch),
+            "rename_preset" => self.rename_presets.extend(Preset::parse(value)),
             "color" => self.extension_colors.extend(parse_extension_color(value)),
             _ if key.starts_with("key.") => {
                 self.keys
@@ -200,6 +209,10 @@ impl Settings {
         });
         text.push_str(&format!("function_keys={}\n", u8::from(self.function_keys)));
         text.push_str(&format!("editor={}\n", self.editor));
+        text.push_str(&format!("branch={}\n", self.branch));
+        for preset in &self.rename_presets {
+            text.push_str(&format!("rename_preset={}\n", preset.to_line()));
+        }
         for color in &self.extension_colors {
             text.push_str(&format!(
                 "color=#{:06x} {}\n",
@@ -279,6 +292,8 @@ fn sort_key_name(key: SortKey) -> &'static str {
         SortKey::Extension => "ext",
         SortKey::Size => "size",
         SortKey::Modified => "modified",
+        // Only within a branch view, which is not saved.
+        SortKey::Folder => "name",
     }
 }
 

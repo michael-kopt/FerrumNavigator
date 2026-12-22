@@ -1,0 +1,1535 @@
+//! Runs the steps of a [`Plan`](crate::plan::Plan) on a worker thread.
+//!
+//! Safety rules, in the order a file goes through them:
+//! 1. The source must still look as it did while planning.
+//! 2. The copy is written beside its target under a temporary name, so the
+//!    target never holds half a file.
+//! 3. The copy is verified: size and time by default, every byte on request.
+//! 4. The target must still be what the user approved replacing, or still
+//!    absent. Then the copy is renamed into place.
+//! 5. For a move, the source is removed last, and only if it did not change
+//!    meanwhile and nothing was lost on the way (such as extra data streams
+//!    on a FAT drive).
+//!
+//! A step that fails asks what to do through [`Job::question`]: retry, skip
+//! or stop. Steps that depend on a folder that could not be made are left
+//! out. Cancelling ends the current file's copy and removes its temporary
+//! file; what was completed stays.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::journal::{self, Journal, Record};
+use crate::loader::{Enumerator, Waker};
+use crate::plan::{NodeKind, Stamp, Step, Steps, Totals};
+
+/// FAT keeps times to two seconds.
+const TIME_TOLERANCE: Duration = Duration::from_secs(2);
+
+/// What a copy could not carry over.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Losses {
+    /// Data that exists only in the source. A move keeps the source then.
+    pub data: Vec<String>,
+    /// Lesser things, such as the mark of a downloaded file.
+    pub details: Vec<String>,
+}
+
+impl Losses {
+    fn all(self) -> Vec<String> {
+        self.data.into_iter().chain(self.details).collect()
+    }
+}
+
+/// What a copy keeps beyond contents, times, attributes, data streams and
+/// links, which are always kept. All off by default, as in Explorer. A move
+/// by renaming keeps everything anyway.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Keep {
+    /// Permissions set on the item itself. Off: only those that the new
+    /// folder hands down.
+    pub permissions: bool,
+    /// Whether the item is sparse or compressed. Off: never sparse, and
+    /// compressed when the new folder is.
+    pub storage: bool,
+    /// Names of one file stay names of one file, among those copied
+    /// together. Off: each becomes a file of its own.
+    pub hard_links: bool,
+}
+
+/// Tells whether two names are the same file. Volume, then file number.
+pub type FileId = (u64, [u8; 16]);
+
+/// The file operations a job needs from the platform.
+pub trait FileOps: Enumerator {
+    /// Copies a file with its times, attributes and streams to `staged`,
+    /// which must not exist. `durable`: flush it to the disk. `progress`
+    /// gets the bytes copied so far and returns `false` to stop.
+    fn copy_file(
+        &self,
+        source: &Path,
+        staged: &Path,
+        durable: bool,
+        keep: Keep,
+        progress: &mut dyn FnMut(u64) -> bool,
+    ) -> io::Result<Losses>;
+
+    /// How many names the file has, and its identity if the system tells.
+    fn identity(&self, path: &Path) -> io::Result<(u32, Option<FileId>)>;
+
+    /// Whether `a` and `A` are two names in folder `dir`.
+    fn case_sensitive(&self, dir: &Path) -> bool {
+        let _ = dir;
+        false
+    }
+
+    /// Makes `name`, which must not exist, another name of file `existing`.
+    fn hard_link(&self, existing: &Path, name: &Path) -> io::Result<()>;
+
+    /// Renames within a volume; never copies. Without `replace` it must
+    /// fail when `target` exists.
+    fn rename(&self, source: &Path, target: &Path, replace: bool) -> io::Result<()>;
+
+    /// Makes the same link at `target`, which must not exist.
+    fn copy_link(&self, source: &Path, target: &Path) -> io::Result<()>;
+
+    /// Gives `target` the times and attributes of folder `source`.
+    /// `modified` is the time from before a move began to empty the source.
+    fn finish_folder(
+        &self,
+        source: &Path,
+        target: &Path,
+        modified: Option<SystemTime>,
+        keep: Keep,
+    ) -> io::Result<Losses>;
+
+    /// Removes a file, also a read-only one.
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+
+    /// Removes a folder only if it is empty.
+    fn remove_folder(&self, path: &Path) -> io::Result<()>;
+
+    /// Removes a link, not what it leads to.
+    fn remove_link(&self, path: &Path) -> io::Result<()>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Verify {
+    /// Size and modification time, which costs next to nothing.
+    #[default]
+    SizeAndTime,
+    /// Also compare every byte. Reads both files again; Windows may answer
+    /// from its cache rather than the disk.
+    Contents,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Options {
+    pub verify: Verify,
+    pub keep: Keep,
+}
+
+/// Why a step failed. Its source is untouched and its target unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobError {
+    SourceGone,
+    SourceChanged,
+    /// The file to replace is not the one that was approved.
+    TargetChanged,
+    TargetExists,
+    Verify(&'static str),
+    Io(io::ErrorKind, String),
+}
+
+impl From<io::Error> for JobError {
+    fn from(error: io::Error) -> Self {
+        // Without the " (os error 32)" that Rust adds.
+        let mut message = error.to_string();
+        if let Some(at) = message.rfind(" (os error ") {
+            message.truncate(at);
+        }
+        JobError::Io(error.kind(), message)
+    }
+}
+
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            JobError::SourceGone => "The source no longer exists.",
+            JobError::SourceChanged => "The source changed after the operation was planned.",
+            JobError::TargetChanged => "The file to replace changed after you approved it.",
+            JobError::TargetExists => "Something with this name appeared at the destination.",
+            JobError::Verify(what) => return write!(f, "The copy does not match: {what}."),
+            JobError::Io(_, message) => message,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// `None` for a missing destination folder that could not be made.
+    pub source: Option<PathBuf>,
+    pub target: PathBuf,
+    pub error: JobError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Retry,
+    Skip,
+    /// Skip this and every later failure without asking.
+    SkipAll,
+    Stop,
+}
+
+/// Why a moved item's source is still there although its copy is in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kept {
+    Changed,
+    WouldLose(Vec<String>),
+    /// Also a folder that is not empty.
+    CannotRemove(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    pub done: Totals,
+    /// Skipped after an error.
+    pub failed: Vec<Failure>,
+    pub kept: Vec<(PathBuf, Kept)>,
+    /// What copies are missing, by target.
+    pub lost: Vec<(PathBuf, Vec<String>)>,
+    /// Temporary files that could not be removed.
+    pub leftovers: Vec<PathBuf>,
+    /// Steps not run: after stopping, or inside a folder that failed.
+    pub not_run: usize,
+    pub cancelled: bool,
+    pub elapsed: Duration,
+}
+
+impl Report {
+    /// Whether the user has to know more than that it ended.
+    pub fn is_clean(&self) -> bool {
+        !self.cancelled
+            && self.failed.is_empty()
+            && self.kept.is_empty()
+            && self.lost.is_empty()
+            && self.leftovers.is_empty()
+            && self.not_run == 0
+    }
+
+    /// What did not go as planned, in paragraphs with a heading each.
+    pub fn text(&self) -> String {
+        const SHOWN: usize = 200;
+        let done = &self.done;
+        let count = done.files + done.links + done.renames;
+        let mut text = format!(
+            "{} {} done{}.",
+            count,
+            if count == 1 { "item" } else { "items" },
+            if self.cancelled { ", then stopped" } else { "" }
+        );
+        let mut section = |title: &str, lines: Vec<String>| {
+            if lines.is_empty() {
+                return;
+            }
+            text.push_str(&format!("\n\n{title}"));
+            for line in lines.iter().take(SHOWN) {
+                text.push_str("\n    ");
+                text.push_str(line);
+            }
+            if lines.len() > SHOWN {
+                text.push_str(&format!("\n    and {} more", lines.len() - SHOWN));
+            }
+        };
+        section(
+            "Not done:",
+            self.failed
+                .iter()
+                .map(|f| {
+                    let path = f.source.as_ref().unwrap_or(&f.target);
+                    format!("{} - {}", path.display(), f.error)
+                })
+                .collect(),
+        );
+        section(
+            "Copied, but the original is still there:",
+            self.kept
+                .iter()
+                .map(|(path, kept)| {
+                    let why = match kept {
+                        Kept::Changed => "it changed meanwhile".to_owned(),
+                        Kept::WouldLose(what) => format!("the copy lacks {}", what.join(", ")),
+                        Kept::CannotRemove(error) => error.clone(),
+                    };
+                    format!("{} - {why}", path.display())
+                })
+                .collect(),
+        );
+        section(
+            "Copied without:",
+            self.lost
+                .iter()
+                .map(|(path, what)| format!("{} - {}", path.display(), what.join(", ")))
+                .collect(),
+        );
+        section(
+            "Temporary files that could not be removed:",
+            self.leftovers
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
+        );
+        if self.not_run > 0 {
+            text.push_str(&format!("\n\nSteps not started: {}", self.not_run));
+        }
+        text
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Progress {
+    pub steps: usize,
+    /// Bytes dealt with, including those of skipped files.
+    pub bytes: u64,
+    pub current: PathBuf,
+    pub current_bytes: u64,
+    pub current_size: u64,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    progress: Progress,
+    question: Option<Failure>,
+    answer: Option<Answer>,
+    report: Option<Report>,
+}
+
+#[derive(Default)]
+struct Shared {
+    cancel: AtomicBool,
+    state: Mutex<State>,
+    answered: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn cancel(&self) {
+        // Under the lock, so a worker about to wait cannot miss it.
+        let state = self.lock();
+        self.cancel.store(true, Ordering::Relaxed);
+        drop(state);
+        self.answered.notify_all();
+    }
+}
+
+/// A running or finished job. Dropping it cancels.
+pub struct Job {
+    totals: Totals,
+    steps: usize,
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job").finish_non_exhaustive()
+    }
+}
+
+impl Job {
+    /// Starts on a new thread. `waker` is called from it when a question is
+    /// waiting and when the job has ended; poll [`Job::progress`] for the
+    /// rest.
+    /// `record` keeps a journal while the job runs (see [`crate::journal`]);
+    /// a journal that cannot be written does not stop the job.
+    pub fn start(
+        steps: Steps,
+        ops: Arc<dyn FileOps>,
+        options: Options,
+        record: Option<Record>,
+        waker: Waker,
+    ) -> io::Result<Job> {
+        let shared = Arc::new(Shared::default());
+        let job = Job {
+            totals: steps.totals,
+            steps: steps.steps.len(),
+            shared: shared.clone(),
+        };
+        thread::Builder::new()
+            .name("file-job".to_owned())
+            .spawn(move || {
+                let report = Runner::new(&*ops, options, &shared, &*waker)
+                    .run(&steps.steps, record.as_ref());
+                shared.lock().report = Some(report);
+                waker();
+            })?;
+        Ok(job)
+    }
+
+    pub fn totals(&self) -> Totals {
+        self.totals
+    }
+
+    pub fn step_count(&self) -> usize {
+        self.steps
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.shared.lock().progress.clone()
+    }
+
+    /// The failure the job is waiting on, if any.
+    pub fn question(&self) -> Option<Failure> {
+        self.shared.lock().question.clone()
+    }
+
+    pub fn answer(&self, answer: Answer) {
+        let mut state = self.shared.lock();
+        if state.question.take().is_some() {
+            state.answer = Some(answer);
+            self.shared.answered.notify_all();
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.shared.cancel();
+    }
+
+    /// Set once the job has ended.
+    pub fn report(&self) -> Option<Report> {
+        self.shared.lock().report.clone()
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// How a step ended early.
+enum Halt {
+    Cancelled,
+    Failed(JobError),
+}
+
+impl<E: Into<JobError>> From<E> for Halt {
+    fn from(error: E) -> Self {
+        Halt::Failed(error.into())
+    }
+}
+
+struct Runner<'a> {
+    ops: &'a dyn FileOps,
+    options: Options,
+    shared: &'a Shared,
+    waker: &'a (dyn Fn() + Send + Sync),
+    report: Report,
+    skip_all: bool,
+    /// Target folders that do not exist because making them failed.
+    unmade: HashSet<PathBuf>,
+    /// Their sources, which a move must not remove, even when empty.
+    unmoved: HashSet<PathBuf>,
+    /// Modification times of source folders when their copies were made.
+    folder_times: HashMap<PathBuf, SystemTime>,
+    /// Copies of files with several names, by the source's identity.
+    copied: HashMap<FileId, PathBuf>,
+    /// Part of the temporary names, unique to this job.
+    tag: String,
+    journal: Option<Journal>,
+}
+
+impl<'a> Runner<'a> {
+    fn new(
+        ops: &'a dyn FileOps,
+        options: Options,
+        shared: &'a Shared,
+        waker: &'a (dyn Fn() + Send + Sync),
+    ) -> Self {
+        static JOBS: AtomicU64 = AtomicU64::new(0);
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        Self {
+            ops,
+            options,
+            shared,
+            waker,
+            report: Report::default(),
+            skip_all: false,
+            unmade: HashSet::new(),
+            unmoved: HashSet::new(),
+            folder_times: HashMap::new(),
+            copied: HashMap::new(),
+            tag: format!(
+                "{:x}-{time:x}-{:x}",
+                std::process::id(),
+                JOBS.fetch_add(1, Ordering::Relaxed)
+            ),
+            journal: None,
+        }
+    }
+
+    fn run(mut self, steps: &[Step], record: Option<&Record>) -> Report {
+        self.journal = record.and_then(|r| Journal::create(r, &self.tag, steps.len()).ok());
+        let started = Instant::now();
+        let mut bytes = 0;
+        for (index, step) in steps.iter().enumerate() {
+            let (current, size) = match step {
+                Step::CopyFile { source, stamp, .. } => (source, stamp.size),
+                Step::CopyLink { source, .. }
+                | Step::Rename { source, .. }
+                | Step::FinishFolder { source, .. }
+                | Step::RemoveFolder { source } => (source, 0),
+                Step::MakeFolder { target, .. } => (target, 0),
+            };
+            self.shared.lock().progress = Progress {
+                steps: index,
+                bytes,
+                current: current.clone(),
+                current_bytes: 0,
+                current_size: size,
+            };
+            if self.shared.cancelled() || !self.run_recorded(index, step) {
+                self.report.cancelled = true;
+                self.report.not_run += steps.len() - index;
+                break;
+            }
+            bytes += size;
+            let mut state = self.shared.lock();
+            state.progress.steps = index + 1;
+            state.progress.bytes = bytes;
+            state.progress.current_bytes = 0;
+            state.progress.current_size = 0;
+        }
+        self.report.elapsed = started.elapsed();
+        if let Some(journal) = self.journal.take() {
+            journal.close();
+        }
+        self.report
+    }
+
+    /// Whether the step depends on a folder that could not be made.
+    fn blocked(&self, step: &Step) -> bool {
+        match step {
+            Step::RemoveFolder { source } => self.unmoved.contains(source),
+            Step::MakeFolder { target, .. }
+            | Step::CopyFile { target, .. }
+            | Step::CopyLink { target, .. }
+            | Step::Rename { target, .. }
+            | Step::FinishFolder { target, .. } => {
+                !self.unmade.is_empty() && target.ancestors().any(|a| self.unmade.contains(a))
+            }
+        }
+    }
+
+    fn unmade(&mut self, step: &Step) {
+        if let Step::MakeFolder { source, target } = step {
+            self.unmade.insert(target.clone());
+            self.unmoved.extend(source.clone());
+        }
+    }
+
+    /// Runs a step with a line in the journal before and after. A journal
+    /// that cannot be written, say on a full disk, must not stop the job.
+    fn run_recorded(&mut self, index: usize, step: &Step) -> bool {
+        if let Some(journal) = &mut self.journal {
+            let _ = journal.begin(index, step);
+        }
+        let before = self.report.failed.len() + self.report.not_run;
+        let go_on = self.run_step(index, step);
+        let done = go_on && before == self.report.failed.len() + self.report.not_run;
+        if let Some(journal) = &mut self.journal {
+            let _ = journal.end(done);
+        }
+        go_on
+    }
+
+    /// Returns `false` to stop the job.
+    fn run_step(&mut self, index: usize, step: &Step) -> bool {
+        if self.blocked(step) {
+            self.report.not_run += 1;
+            self.unmade(step);
+            return true;
+        }
+        loop {
+            let error = match self.execute(index, step) {
+                Ok(()) => return true,
+                Err(Halt::Cancelled) => return false,
+                Err(Halt::Failed(error)) => error,
+            };
+            let (source, target) = match step {
+                Step::MakeFolder { source, target } => (source.clone(), target),
+                Step::CopyFile { source, target, .. }
+                | Step::CopyLink { source, target, .. }
+                | Step::Rename { source, target, .. }
+                | Step::FinishFolder { source, target } => (Some(source.clone()), target),
+                Step::RemoveFolder { source } => (Some(source.clone()), source),
+            };
+            let failure = Failure {
+                source,
+                target: target.clone(),
+                error,
+            };
+            match self.ask(&failure) {
+                Answer::Retry => {}
+                Answer::Skip | Answer::SkipAll => {
+                    self.report.failed.push(failure);
+                    self.unmade(step);
+                    return true;
+                }
+                Answer::Stop => {
+                    // Counted as failed, not as "not run", so step on.
+                    self.report.failed.push(failure);
+                    self.unmade(step);
+                    self.shared.cancel.store(true, Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
+    }
+
+    /// Waits for the user's answer to a failure.
+    fn ask(&mut self, failure: &Failure) -> Answer {
+        if self.skip_all {
+            return Answer::Skip;
+        }
+        {
+            let mut state = self.shared.lock();
+            state.answer = None;
+            state.question = Some(failure.clone());
+        }
+        (self.waker)();
+        let mut state = self.shared.lock();
+        let answer = loop {
+            if let Some(answer) = state.answer.take() {
+                break answer;
+            }
+            if self.shared.cancelled() {
+                state.question = None;
+                break Answer::Stop;
+            }
+            state = self
+                .shared
+                .answered
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        };
+        drop(state);
+        self.skip_all |= answer == Answer::SkipAll;
+        answer
+    }
+
+    fn execute(&mut self, index: usize, step: &Step) -> Result<(), Halt> {
+        match step {
+            Step::MakeFolder { source, target } => {
+                if let Some(source) = source
+                    && let Ok(time) = std::fs::metadata(source).and_then(|m| m.modified())
+                {
+                    self.folder_times.insert(source.clone(), time);
+                }
+                match std::fs::create_dir(target) {
+                    Ok(()) => {}
+                    // Only the destination itself may turn up meanwhile; a
+                    // folder of the plan would be merged without asking.
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        if source.is_some() || !target.is_dir() {
+                            return Err(JobError::TargetExists.into());
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                self.report.done.folders += 1;
+            }
+            Step::CopyFile {
+                source,
+                target,
+                stamp,
+                replace,
+                remove_source,
+            } => {
+                self.copy(index, source, target, *stamp, *replace, *remove_source)?;
+                self.report.done.files += 1;
+                self.report.done.bytes += stamp.size;
+            }
+            Step::CopyLink {
+                source,
+                target,
+                remove_source,
+            } => {
+                check_link(source)?;
+                self.ops.copy_link(source, target).map_err(taken)?;
+                self.report.done.links += 1;
+                if *remove_source {
+                    let removed = match check_link(source) {
+                        Ok(()) => self.ops.remove_link(source).map_err(JobError::from),
+                        Err(error) => Err(error),
+                    };
+                    self.keep_on_error(source, removed);
+                }
+            }
+            Step::Rename {
+                source,
+                target,
+                kind,
+                stamp,
+                replace,
+            } => {
+                match kind {
+                    NodeKind::Link => check_link(source)?,
+                    NodeKind::File => {
+                        self.check_file(source, *stamp, JobError::SourceChanged)?;
+                    }
+                    NodeKind::Folder => {
+                        let metadata = real_metadata(source)?;
+                        if !metadata.is_dir() {
+                            return Err(JobError::SourceChanged.into());
+                        }
+                    }
+                }
+                self.check_target(target, *replace)?;
+                self.ops
+                    .rename(source, target, replace.is_some())
+                    .map_err(taken)?;
+                self.report.done.renames += 1;
+            }
+            Step::FinishFolder { source, target } => {
+                // The contents are safe: report, rather than fail.
+                let modified = self.folder_times.get(source).copied();
+                let lost = match self
+                    .ops
+                    .finish_folder(source, target, modified, self.options.keep)
+                {
+                    Ok(losses) => {
+                        if !losses.data.is_empty() {
+                            self.unmoved.insert(source.clone());
+                            self.report
+                                .kept
+                                .push((source.clone(), Kept::WouldLose(losses.data.clone())));
+                        }
+                        losses.all()
+                    }
+                    Err(error) => vec![format!("times and attributes ({error})")],
+                };
+                self.note_lost(target, lost);
+            }
+            Step::RemoveFolder { source } => {
+                let removed = self.ops.remove_folder(source).map_err(JobError::from);
+                self.keep_on_error(source, removed);
+            }
+        }
+        Ok(())
+    }
+
+    fn note_lost(&mut self, target: &Path, lost: Vec<String>) {
+        if !lost.is_empty() {
+            self.report.lost.push((target.to_path_buf(), lost));
+        }
+    }
+
+    fn keep_on_error(&mut self, source: &Path, removed: Result<(), JobError>) {
+        if let Err(error) = removed {
+            let kept = match error {
+                // Someone else removed it: nothing is kept.
+                JobError::SourceGone | JobError::Io(io::ErrorKind::NotFound, _) => return,
+                JobError::SourceChanged => Kept::Changed,
+                other => Kept::CannotRemove(other.to_string()),
+            };
+            self.report.kept.push((source.to_path_buf(), kept));
+        }
+    }
+
+    /// The file's stamp now, if it still is the file with `stamp`. A folder
+    /// listing can lag behind the file itself, so either may match.
+    fn check_file(
+        &self,
+        path: &Path,
+        stamp: Option<Stamp>,
+        changed: JobError,
+    ) -> Result<Stamp, JobError> {
+        let listed = match (path.parent(), path.file_name()) {
+            (Some(dir), Some(name)) => self.ops.stat(dir, name)?.map(|entry| Stamp::of(&entry)),
+            _ => None,
+        };
+        let metadata = real_metadata(path)?;
+        if metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(changed);
+        }
+        let real = real_stamp(&metadata);
+        match stamp {
+            Some(_) if stamp != listed && stamp != Some(real) => Err(changed),
+            _ => Ok(real),
+        }
+    }
+
+    /// The target is absent, or still the file the user agreed to replace.
+    fn check_target(&self, target: &Path, replace: Option<Stamp>) -> Result<(), JobError> {
+        // Without `replace` the rename itself fails if something is there.
+        if replace.is_some() {
+            match self.check_file(target, replace, JobError::TargetChanged) {
+                // It went away: nothing is lost by taking its place.
+                Err(JobError::SourceGone) => {}
+                other => drop(other?),
+            }
+        }
+        Ok(())
+    }
+
+    fn copy(
+        &mut self,
+        index: usize,
+        source: &Path,
+        target: &Path,
+        stamp: Stamp,
+        replace: Option<Stamp>,
+        remove_source: bool,
+    ) -> Result<(), Halt> {
+        let before = self.check_file(source, Some(stamp), JobError::SourceChanged)?;
+        self.check_target(target, replace)?;
+        if replace.is_none() && std::fs::symlink_metadata(target).is_ok() {
+            // The rename would refuse too, but only after copying it all.
+            return Err(JobError::TargetExists.into());
+        }
+        let staged = target.with_file_name(journal::staged_name(&self.tag, index));
+        let (names, id) = if self.options.keep.hard_links {
+            self.ops.identity(source)?
+        } else {
+            (1, None)
+        };
+        // Looked up whatever the count: a move takes the names away one by
+        // one, so the last one is alone.
+        let other = id.and_then(|id| self.copied.get(&id).cloned());
+        let result = self
+            .stage(source, &staged, before, remove_source, other.as_deref())
+            .and_then(|losses| {
+                self.check_target(target, replace)?;
+                self.ops
+                    .rename(&staged, target, replace.is_some())
+                    .map_err(taken)?;
+                Ok(losses)
+            });
+        let losses = match result {
+            Ok(losses) => losses,
+            Err(halt) => {
+                // A name this unique is ours even when the copy failed.
+                match self.ops.remove_file(&staged) {
+                    // "Not found" says little when the whole drive is gone.
+                    Err(error)
+                        if error.kind() != io::ErrorKind::NotFound
+                            || !staged.parent().is_some_and(Path::is_dir) =>
+                    {
+                        self.report.leftovers.push(staged);
+                    }
+                    _ => {}
+                }
+                return Err(halt);
+            }
+        };
+        let mut losses = losses;
+        if let Some(id) = id.filter(|_| names > 1) {
+            self.copied.insert(id, target.to_path_buf());
+        } else if names > 1 {
+            losses.details.push("its hard links".to_owned());
+        }
+        if remove_source {
+            if losses.data.is_empty() {
+                let removed = match real_metadata(source).map(|m| real_stamp(&m)) {
+                    Ok(now) if now == before => {
+                        self.ops.remove_file(source).map_err(JobError::from)
+                    }
+                    Ok(_) => Err(JobError::SourceChanged),
+                    Err(error) => Err(error),
+                };
+                self.keep_on_error(source, removed);
+            } else {
+                self.report
+                    .kept
+                    .push((source.to_path_buf(), Kept::WouldLose(losses.data.clone())));
+            }
+        }
+        self.note_lost(target, losses.all());
+        Ok(())
+    }
+
+    /// Copies to the temporary name and verifies the copy. `other` is the
+    /// copy of another name of the same file: a link to it will do.
+    fn stage(
+        &self,
+        source: &Path,
+        staged: &Path,
+        before: Stamp,
+        durable: bool,
+        other: Option<&Path>,
+    ) -> Result<Losses, Halt> {
+        let mut unlinked = None;
+        if let Some(other) = other {
+            // The copy may have been changed or removed since it was made.
+            let same = real_metadata(other).is_ok_and(|m| similar(real_stamp(&m), before));
+            if !same || self.ops.hard_link(other, staged).is_err() {
+                unlinked = Some(format!("the hard link to {}", other.display()));
+            }
+        }
+        let losses = if other.is_some() && unlinked.is_none() {
+            Losses::default()
+        } else {
+            let keep = self.options.keep;
+            let mut progress = |bytes: u64| {
+                self.shared.lock().progress.current_bytes = bytes.min(before.size);
+                !self.shared.cancelled()
+            };
+            let copied = self
+                .ops
+                .copy_file(source, staged, durable, keep, &mut progress);
+            if self.shared.cancelled() {
+                return Err(Halt::Cancelled);
+            }
+            let mut losses = copied?;
+            losses.details.extend(unlinked);
+            losses
+        };
+        if real_stamp(&real_metadata(source)?) != before {
+            return Err(JobError::SourceChanged.into());
+        }
+        let copy = real_stamp(&real_metadata(staged)?);
+        if copy.size != before.size {
+            return Err(JobError::Verify("the size differs").into());
+        }
+        if !same_time(copy, before) {
+            return Err(JobError::Verify("the modification time differs").into());
+        }
+        if self.options.verify == Verify::Contents && !self.same_contents(source, staged)? {
+            return Err(JobError::Verify("the contents differ").into());
+        }
+        Ok(losses)
+    }
+
+    fn same_contents(&self, a: &Path, b: &Path) -> Result<bool, Halt> {
+        const CHUNK: u64 = 1 << 20;
+        let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        loop {
+            if self.shared.cancelled() {
+                return Err(Halt::Cancelled);
+            }
+            left.clear();
+            right.clear();
+            (&mut a).take(CHUNK).read_to_end(&mut left)?;
+            (&mut b).take(CHUNK).read_to_end(&mut right)?;
+            if left != right {
+                return Ok(false);
+            }
+            if left.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+}
+
+/// Reads the item itself rather than its folder's listing.
+fn real_metadata(path: &Path) -> Result<std::fs::Metadata, JobError> {
+    std::fs::symlink_metadata(path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => JobError::SourceGone,
+        _ => error.into(),
+    })
+}
+
+fn real_stamp(metadata: &std::fs::Metadata) -> Stamp {
+    Stamp {
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+    }
+}
+
+fn same_time(a: Stamp, b: Stamp) -> bool {
+    match (a.modified, b.modified) {
+        (Some(a), Some(b)) => {
+            a.duration_since(b).unwrap_or_else(|e| e.duration()) <= TIME_TOLERANCE
+        }
+        (a, b) => a == b,
+    }
+}
+
+fn similar(a: Stamp, b: Stamp) -> bool {
+    a.size == b.size && same_time(a, b)
+}
+
+fn check_link(path: &Path) -> Result<(), JobError> {
+    if real_metadata(path)?.file_type().is_symlink() {
+        Ok(())
+    } else {
+        Err(JobError::SourceChanged)
+    }
+}
+
+fn taken(error: io::Error) -> JobError {
+    match error.kind() {
+        io::ErrorKind::AlreadyExists => JobError::TargetExists,
+        _ => error.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::Entry;
+    use crate::loader::StdEnumerator;
+    use crate::plan::{Choice, Destination, Links, Operation, Planner, Request};
+    use std::ffi::{OsStr, OsString};
+    use std::fs;
+    use std::ops::ControlFlow;
+
+    type Hook = Box<dyn Fn(&str, &Path) -> io::Result<()> + Send + Sync>;
+
+    /// Plain std operations with a hook that can fail them, or change files
+    /// at a chosen moment.
+    struct Ops {
+        hook: Hook,
+        lose: bool,
+    }
+
+    impl Enumerator for Ops {
+        fn enumerate(
+            &self,
+            dir: &Path,
+            sink: &mut dyn FnMut(Entry) -> ControlFlow<()>,
+        ) -> io::Result<()> {
+            StdEnumerator.enumerate(dir, sink)
+        }
+        fn stat(&self, dir: &Path, name: &OsStr) -> io::Result<Option<Entry>> {
+            StdEnumerator.stat(dir, name)
+        }
+    }
+
+    impl FileOps for Ops {
+        fn copy_file(
+            &self,
+            source: &Path,
+            staged: &Path,
+            _durable: bool,
+            _keep: Keep,
+            progress: &mut dyn FnMut(u64) -> bool,
+        ) -> io::Result<Losses> {
+            (self.hook)("copy", source)?;
+            fs::write(staged, b"half")?;
+            if !progress(4) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            (self.hook)("halfway", source)?;
+            fs::copy(source, staged)?;
+            let time = fs::metadata(source)?.modified()?;
+            File::options()
+                .write(true)
+                .open(staged)?
+                .set_modified(time)?;
+            (self.hook)("copied", staged)?;
+            Ok(Losses {
+                data: if self.lose {
+                    vec![":extra".into()]
+                } else {
+                    vec![]
+                },
+                details: vec![],
+            })
+        }
+        fn rename(&self, source: &Path, target: &Path, replace: bool) -> io::Result<()> {
+            (self.hook)("rename", target)?;
+            if !replace && target.exists() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            fs::rename(source, target)
+        }
+        /// Files named `twin…` pass for names of one file.
+        fn identity(&self, path: &Path) -> io::Result<(u32, Option<FileId>)> {
+            let twin = named(path, "twin1") || named(path, "twin2") || named(path, "twin3");
+            Ok(if twin {
+                (3, Some((1, [7; 16])))
+            } else {
+                (1, None)
+            })
+        }
+        fn hard_link(&self, existing: &Path, name: &Path) -> io::Result<()> {
+            (self.hook)("link", existing)?;
+            fs::hard_link(existing, name)
+        }
+        fn copy_link(&self, _source: &Path, _target: &Path) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn finish_folder(
+            &self,
+            _source: &Path,
+            _target: &Path,
+            _modified: Option<SystemTime>,
+            _keep: Keep,
+        ) -> io::Result<Losses> {
+            Ok(Losses::default())
+        }
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            (self.hook)("remove", path)?;
+            fs::remove_file(path)
+        }
+        fn remove_folder(&self, path: &Path) -> io::Result<()> {
+            fs::remove_dir(path)
+        }
+        fn remove_link(&self, _path: &Path) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str, items: &[(&str, &str)]) -> Self {
+            let dir = crate::testing::temp_root()
+                .join(format!("ferrum-job-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            for sub in ["src", "dst"] {
+                fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            for (path, text) in items {
+                let path = dir.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+            Self(dir)
+        }
+        fn at(&self, path: &str) -> PathBuf {
+            self.0.join(path)
+        }
+        fn read(&self, path: &str) -> Option<String> {
+            fs::read_to_string(self.at(path)).ok()
+        }
+        fn list(&self, path: &str) -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(self.at(path))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+        fn steps(&self, operation: Operation, names: &[&str], renames: bool) -> Steps {
+            let mut plan = Planner {
+                enumerator: &StdEnumerator,
+                same_volume: &|_, _| renames,
+                cancel: &AtomicBool::new(false),
+            }
+            .plan(&Request {
+                operation,
+                folder: self.at("src"),
+                names: names.iter().map(OsString::from).collect(),
+                keep_paths: false,
+                destination: Destination::Folder(self.at("dst")),
+                links: Links::Keep,
+            })
+            .unwrap();
+            plan.decide_all(Choice::Overwrite);
+            plan.steps(&StdEnumerator).unwrap()
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ops(hook: impl Fn(&str, &Path) -> io::Result<()> + Send + Sync + 'static) -> Ops {
+        Ops {
+            hook: Box::new(hook),
+            lose: false,
+        }
+    }
+
+    /// Runs to the end, giving `answers` to the failures in turn.
+    fn run_with(steps: Steps, ops: Ops, verify: Verify, answers: &[Answer]) -> Report {
+        let job = Job::start(
+            steps,
+            Arc::new(ops),
+            Options {
+                verify,
+                ..Options::default()
+            },
+            None,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut answers = answers.iter();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(report) = job.report() {
+                assert!(answers.next().is_none(), "fewer failures than expected");
+                return report;
+            }
+            if let Some(failure) = job.question() {
+                let answer = answers.next();
+                job.answer(*answer.unwrap_or_else(|| panic!("unexpected {failure:?}")));
+            }
+            assert!(Instant::now() < deadline, "job hangs");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn run(steps: Steps, ops: Ops, answers: &[Answer]) -> Report {
+        run_with(steps, ops, Verify::Contents, answers)
+    }
+
+    fn named(path: &Path, name: &str) -> bool {
+        path.file_name() == Some(OsStr::new(name))
+    }
+
+    fn denied() -> io::Error {
+        io::ErrorKind::PermissionDenied.into()
+    }
+
+    use Operation::{Copy, Move};
+
+    #[test]
+    fn system_errors_read_like_sentences() {
+        let text = JobError::from(io::Error::from_raw_os_error(5)).to_string();
+        assert!(!text.is_empty() && !text.contains("os error"), "{text}");
+    }
+
+    #[test]
+    fn copies_and_moves_a_tree() {
+        for (operation, renames) in [(Copy, false), (Move, false), (Move, true)] {
+            let t = Temp::new("tree", &[("src/a/x.txt", "xx"), ("src/a/b/y.txt", "yyy")]);
+            let steps = t.steps(operation, &["a"], renames);
+            let expected = steps.totals;
+            let report = run(steps, ops(|_, _| Ok(())), &[]);
+            assert_eq!(report.done, expected);
+            assert_eq!(t.read("dst/a/x.txt").as_deref(), Some("xx"));
+            assert_eq!(t.read("dst/a/b/y.txt").as_deref(), Some("yyy"));
+            assert_eq!(t.at("src/a").exists(), operation == Copy);
+            assert_eq!(t.list("dst/a"), ["b", "x.txt"], "no temporary files");
+            assert!(report.failed.is_empty() && report.kept.is_empty() && report.is_clean());
+        }
+    }
+
+    #[test]
+    fn names_of_one_file_stay_together_when_asked() {
+        // (hard links wanted, linking works) -> files copied
+        for (keep, works, copies) in [(true, true, 1), (true, false, 3), (false, true, 3)] {
+            let t = Temp::new("twins", &[("src/twin1", "x")]);
+            for name in ["src/twin2", "src/twin3"] {
+                fs::hard_link(t.at("src/twin1"), t.at(name)).unwrap();
+            }
+            let count = Arc::new(AtomicU64::new(0));
+            let counted = count.clone();
+            let ops = ops(move |what, _| match what {
+                "copy" => {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+                "link" if !works => Err(denied()),
+                _ => Ok(()),
+            });
+            let options = Options {
+                verify: Verify::Contents,
+                keep: Keep {
+                    hard_links: keep,
+                    ..Keep::default()
+                },
+            };
+            let steps = t.steps(Move, &["twin1", "twin2", "twin3"], false);
+            let job = Job::start(steps, Arc::new(ops), options, None, Arc::new(|| {})).unwrap();
+            let report = loop {
+                if let Some(report) = job.report() {
+                    break report;
+                }
+                assert!(job.question().is_none());
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(count.load(Ordering::Relaxed), copies);
+            assert_eq!(report.lost.len(), if works { 0 } else { 2 }, "{report:?}");
+            assert_eq!(t.list("dst"), ["twin1", "twin2", "twin3"]);
+            assert!(t.list("src").is_empty(), "{report:?}");
+            fs::write(t.at("dst/twin1"), "changed").unwrap();
+            let linked = t.read("dst/twin3").as_deref() == Some("changed");
+            assert_eq!(linked, copies == 1);
+        }
+    }
+
+    #[test]
+    fn the_journal_lasts_as_long_as_the_job() {
+        let t = Temp::new("journal", &[("src/a.txt", "a"), ("src/b.txt", "b")]);
+        let record = Record {
+            dir: t.at("jobs"),
+            task: Copy.into(),
+            from: t.at("src"),
+            to: t.at("dst"),
+        };
+        let steps = t.steps(Copy, &["a.txt", "b.txt"], false);
+        let failing = ops(|_, path| {
+            if named(path, "b.txt") {
+                Err(denied())
+            } else {
+                Ok(())
+            }
+        });
+        let job = Job::start(
+            steps,
+            Arc::new(failing),
+            Options::default(),
+            Some(record.clone()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        while job.question().is_none() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(t.list("jobs").len(), 1);
+        assert!(
+            journal::interrupted(&record.dir).is_empty(),
+            "still running"
+        );
+        job.answer(Answer::Skip);
+        while job.report().is_none() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(t.list("jobs").is_empty());
+    }
+
+    #[test]
+    fn a_failed_copy_can_be_retried_or_skipped_and_never_costs_the_source() {
+        let t = Temp::new(
+            "retry",
+            &[("src/a.txt", "a"), ("src/b.txt", "b"), ("dst/b.txt", "old")],
+        );
+        let steps = t.steps(Move, &["a.txt", "b.txt"], false);
+        let tries = AtomicU64::new(0);
+        let faulty = ops(move |op, path| {
+            let full = op == "halfway"
+                && (named(path, "b.txt") || tries.fetch_add(1, Ordering::Relaxed) == 0);
+            if full {
+                Err(io::ErrorKind::StorageFull.into())
+            } else {
+                Ok(())
+            }
+        });
+        let report = run(steps, faulty, &[Answer::Retry, Answer::Skip]);
+        assert_eq!(t.read("dst/a.txt").as_deref(), Some("a"));
+        assert_eq!(t.read("src/a.txt"), None);
+        assert_eq!(t.read("src/b.txt").as_deref(), Some("b"), "source kept");
+        assert_eq!(t.read("dst/b.txt").as_deref(), Some("old"), "target intact");
+        assert_eq!(t.list("dst"), ["a.txt", "b.txt"], "no temporary files");
+        assert!(matches!(
+            report.failed[0].error,
+            JobError::Io(io::ErrorKind::StorageFull, _)
+        ));
+        assert_eq!(report.done.files, 1);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_made_keeps_its_source_even_when_empty() {
+        let t = Temp::new("unmade", &[("src/a/in/f.txt", "f"), ("src/z.txt", "z")]);
+        fs::create_dir(t.at("src/empty")).unwrap();
+        let steps = t.steps(Move, &["a", "empty", "z.txt"], false);
+        // Files with the wanted names appear after planning.
+        fs::write(t.at("dst/a"), "in the way").unwrap();
+        fs::write(t.at("dst/empty"), "in the way").unwrap();
+        let report = run(steps, ops(|_, _| Ok(())), &[Answer::SkipAll]);
+        assert_eq!(report.failed.len(), 2);
+        assert_eq!(report.failed[0].error, JobError::TargetExists);
+        assert!(t.at("src/empty").is_dir());
+        assert_eq!(t.read("src/a/in/f.txt").as_deref(), Some("f"));
+        assert_eq!(t.read("dst/a").as_deref(), Some("in the way"));
+        assert_eq!(t.read("dst/z.txt").as_deref(), Some("z"));
+        assert!(report.not_run > 0);
+    }
+
+    #[test]
+    fn nothing_unapproved_is_replaced() {
+        let t = Temp::new(
+            "race",
+            &[
+                ("src/new.txt", "n"),
+                ("src/old.txt", "o"),
+                ("dst/old.txt", "1"),
+            ],
+        );
+        for renames in [false, true] {
+            let steps = t.steps(Move, &["new.txt", "old.txt"], renames);
+            fs::write(t.at("dst/new.txt"), "appeared").unwrap();
+            fs::write(t.at("dst/old.txt"), "edited since").unwrap();
+            let report = run(steps, ops(|_, _| Ok(())), &[Answer::Skip, Answer::Skip]);
+            let errors: Vec<_> = report.failed.iter().map(|f| f.error.clone()).collect();
+            assert_eq!(errors, [JobError::TargetExists, JobError::TargetChanged]);
+            assert_eq!(t.read("dst/new.txt").as_deref(), Some("appeared"));
+            assert_eq!(t.read("dst/old.txt").as_deref(), Some("edited since"));
+            assert_eq!(t.list("src"), ["new.txt", "old.txt"]);
+            fs::remove_file(t.at("dst/new.txt")).unwrap();
+            fs::write(t.at("dst/old.txt"), "1").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_target_that_appears_during_the_copy_stays() {
+        let t = Temp::new("late", &[("src/a.txt", "a")]);
+        let steps = t.steps(Move, &["a.txt"], false);
+        let target = t.at("dst/a.txt");
+        let racing = ops(move |op, _| match op {
+            "copied" => fs::write(&target, "late"),
+            _ => Ok(()),
+        });
+        let report = run(steps, racing, &[Answer::Skip]);
+        assert_eq!(report.failed[0].error, JobError::TargetExists);
+        assert_eq!(t.read("dst/a.txt").as_deref(), Some("late"));
+        assert_eq!(t.read("src/a.txt").as_deref(), Some("a"));
+        assert_eq!(t.list("dst"), ["a.txt"]);
+    }
+
+    #[test]
+    fn changed_or_missing_sources_are_noticed() {
+        let t = Temp::new(
+            "stale",
+            &[("src/a.txt", "a"), ("src/b.txt", "b"), ("src/c.txt", "c")],
+        );
+        let steps = t.steps(Move, &["a.txt", "b.txt", "c.txt"], false);
+        fs::write(t.at("src/a.txt"), "longer now").unwrap();
+        fs::remove_file(t.at("src/b.txt")).unwrap();
+        // c grows after its copy is in place, just before the source goes.
+        let source = t.at("src/c.txt");
+        let racing = ops(move |op, path| match op {
+            "rename" if named(path, "c.txt") => fs::write(&source, "newer"),
+            _ => Ok(()),
+        });
+        let report = run(steps, racing, &[Answer::Skip, Answer::Skip]);
+        let errors: Vec<_> = report.failed.iter().map(|f| f.error.clone()).collect();
+        assert_eq!(errors, [JobError::SourceChanged, JobError::SourceGone]);
+        assert_eq!(report.kept, [(t.at("src/c.txt"), Kept::Changed)]);
+        assert_eq!(t.read("src/c.txt").as_deref(), Some("newer"));
+        assert_eq!(t.read("dst/c.txt").as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn verification_catches_a_bad_copy() {
+        // Same size and time, other contents.
+        let damage = |op: &str, path: &Path| {
+            if op == "copied" {
+                let time = fs::metadata(path)?.modified()?;
+                fs::write(path, "bad!")?;
+                File::options().write(true).open(path)?.set_modified(time)?;
+            }
+            Ok(())
+        };
+        let t = Temp::new("verify", &[("src/a.txt", "good")]);
+        let report = run(
+            t.steps(Move, &["a.txt"], false),
+            ops(damage),
+            &[Answer::Skip],
+        );
+        assert_eq!(
+            report.failed[0].error,
+            JobError::Verify("the contents differ")
+        );
+        assert_eq!(t.read("src/a.txt").as_deref(), Some("good"));
+        assert!(t.list("dst").is_empty());
+
+        let truncate = |op: &str, path: &Path| match op {
+            "copied" => fs::write(path, "go"),
+            _ => Ok(()),
+        };
+        let steps = t.steps(Move, &["a.txt"], false);
+        let report = run_with(steps, ops(truncate), Verify::SizeAndTime, &[Answer::Skip]);
+        assert_eq!(report.failed[0].error, JobError::Verify("the size differs"));
+        assert_eq!(t.read("src/a.txt").as_deref(), Some("good"));
+    }
+
+    #[test]
+    fn a_move_keeps_sources_it_cannot_remove_or_whose_data_would_be_lost() {
+        let t = Temp::new("kept", &[("src/d/a.txt", "a")]);
+        let locked = ops(|op, path| {
+            if op == "remove" && named(path, "a.txt") {
+                Err(denied())
+            } else {
+                Ok(())
+            }
+        });
+        let report = run(t.steps(Move, &["d"], false), locked, &[]);
+        assert_eq!(report.kept.len(), 2, "the file and its folder: {report:?}");
+        assert_eq!(t.read("src/d/a.txt").as_deref(), Some("a"));
+        assert_eq!(t.read("dst/d/a.txt").as_deref(), Some("a"));
+
+        let mut lossy = ops(|_, _| Ok(()));
+        lossy.lose = true;
+        let report = run(t.steps(Move, &["d"], false), lossy, &[]);
+        assert_eq!(report.kept[0].1, Kept::WouldLose(vec![":extra".into()]));
+        assert!(!report.is_clean());
+        let text = report.text();
+        assert!(text.starts_with("1 item done."), "{text}");
+        assert!(text.contains("a.txt - the copy lacks :extra"), "{text}");
+        assert_eq!(report.lost.len(), 1);
+        assert_eq!(t.read("src/d/a.txt").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn cancelling_removes_the_partial_copy_and_ends_a_question() {
+        let t = Temp::new("cancel", &[("src/a.txt", "a"), ("src/b.txt", "b")]);
+        let (started, wait) = std::sync::mpsc::channel();
+        let started = Mutex::new(started);
+        let release = Arc::new(AtomicBool::new(false));
+        let gate = release.clone();
+        let slow = ops(move |op, _| {
+            if op == "copy" {
+                let _ = started.lock().unwrap().send(());
+                while !gate.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(())
+        });
+        let finish = |job: &Job| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(report) = job.report() {
+                    return report;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let start = |ops: Ops| {
+            let steps = t.steps(Move, &["a.txt", "b.txt"], false);
+            Job::start(
+                steps,
+                Arc::new(ops),
+                Options::default(),
+                None,
+                Arc::new(|| {}),
+            )
+            .unwrap()
+        };
+        let job = start(slow);
+        wait.recv().unwrap();
+        job.cancel();
+        release.store(true, Ordering::Relaxed);
+        let report = finish(&job);
+        assert!(report.cancelled);
+        assert_eq!(report.not_run, 2);
+        assert!(t.list("dst").is_empty(), "{:?}", t.list("dst"));
+        assert_eq!(t.list("src"), ["a.txt", "b.txt"]);
+
+        let job = start(ops(
+            |op, _| if op == "copy" { Err(denied()) } else { Ok(()) },
+        ));
+        while job.question().is_none() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        job.cancel();
+        let report = finish(&job);
+        assert!(report.cancelled && report.failed.len() == 1 && report.not_run == 1);
+        assert_eq!(job.question(), None);
+    }
+}

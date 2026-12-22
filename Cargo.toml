@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 ferrum-core = { path = "crates/ferrum-core" }
 windows = "0.101.0"
+windows-core = "0.101.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

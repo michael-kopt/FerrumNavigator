@@ -31,11 +31,12 @@ use windows::core::PCWSTR;
 pub struct FindFileEnumerator;
 
 /// Closes a find handle when dropped.
-struct FindHandle(HANDLE);
+#[derive(Debug)]
+pub struct FindHandle(pub HANDLE);
 
 impl Drop for FindHandle {
     fn drop(&mut self) {
-        // SAFETY: the handle came from a successful FindFirstFileExW and is
+        // SAFETY: the handle came from a successful FindFirst call and is
         // closed exactly once, here.
         let _ = unsafe { FindClose(self.0) };
     }

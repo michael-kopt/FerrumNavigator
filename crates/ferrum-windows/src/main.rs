@@ -6,8 +6,13 @@
 #[cfg(windows)]
 mod app;
 mod chrome;
+#[cfg(windows)]
+mod copy_ops;
 mod drives;
 #[cfg(windows)]
+mod drop_target;
+#[cfg(windows)]
+mod fidelity;
 mod find;
 #[cfg(windows)]
 mod format;
@@ -17,6 +22,7 @@ mod fs_enum;
 mod glyphs;
 #[cfg(windows)]
 mod icons;
+mod multi_rename;
 #[cfg(windows)]
 mod panel_view;
 #[cfg(windows)]
@@ -25,6 +31,8 @@ mod shell;
 mod shell_items;
 #[cfg(windows)]
 mod shell_ops;
+#[cfg(windows)]
+mod transfer;
 #[cfg(windows)]
 mod viewer;
 #[cfg(windows)]

@@ -9,8 +9,9 @@
 //! the list has the focus. Esc stops a running search, otherwise closes.
 //! In the list F3 views and F4 edits the selected file.
 //!
-//! Going to a result, and editing one, are done by the main window: this
-//! window posts it the path in a box (`WM_APP_GOTO`, `WM_APP_EDIT`).
+//! Going to a result, editing one, and showing all of them in a panel are
+//! done by the main window: this window posts it the path or the list in a
+//! box (`WM_APP_GOTO`, `WM_APP_EDIT`, `WM_APP_FEED`).
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use ferrum_core::search::{self, Hit, Query, Search, Summary, TextQuery, When};
-use ferrum_core::text;
+use ferrum_core::{Found, text};
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, HBRUSH, HFONT, HGDIOBJ,
@@ -62,6 +63,9 @@ use crate::viewer;
 pub const WM_APP_GOTO: u32 = WM_APP + 30;
 /// To the main window: lParam is a `Box<PathBuf>`; open it in the editor.
 pub const WM_APP_EDIT: u32 = WM_APP + 31;
+/// To the main window: lParam is a `Box<Found>`; list it in the active
+/// panel.
+pub const WM_APP_FEED: u32 = WM_APP + 33;
 /// From the search thread: results or the end are waiting.
 const WM_APP_SEARCH: u32 = WM_APP + 32;
 
@@ -91,6 +95,7 @@ const ID_AFTER: u16 = 113;
 const ID_BEFORE: u16 = 115;
 const ID_STOP: u16 = 120;
 const ID_GOTO: u16 = 121;
+const ID_FEED: u16 = 122;
 const ID_LIST: u16 = 130;
 const ID_STATUS: u16 = 131;
 
@@ -122,7 +127,7 @@ struct Controls {
     /// Every child with its layout slot, for fonts.
     all: Vec<HWND>,
     labels: [HWND; 8],
-    buttons: [HWND; 4],
+    buttons: [HWND; 5],
 }
 
 struct Finder {
@@ -134,6 +139,10 @@ struct Finder {
     font: Cell<HFONT>,
     hits: RefCell<Vec<Hit>>,
     search: RefCell<Option<Search>>,
+    /// The folders of the last search and what it looked for.
+    searched: RefCell<(Vec<PathBuf>, String)>,
+    /// The last search ended by itself and could read everything.
+    complete: Cell<bool>,
     /// The control that had the focus when the window was deactivated.
     last_focus: Cell<Option<HWND>>,
 }
@@ -314,6 +323,7 @@ fn create(palette: Palette, separator: &str, main: HWND) -> Result<HWND> {
         let start = make(button(w!("&Start"), ID_START, true))?;
         let stop = make(button(w!("Sto&p"), ID_STOP, false))?;
         let goto = make(button(w!("&Go to file"), ID_GOTO, false))?;
+        let feed = make(button(w!("&Feed to panel"), ID_FEED, false))?;
         let close = make(button(w!("Close"), ID_CLOSE, false))?;
         let list = make((
             WC_LISTVIEWW,
@@ -377,7 +387,7 @@ fn create(palette: Palette, separator: &str, main: HWND) -> Result<HWND> {
                 labels: [
                     l_root, l_names, l_text, l_min, l_max, l_after, l_before, hint,
                 ],
-                buttons: [start, stop, goto, close],
+                buttons: [start, stop, goto, feed, close],
             },
         )
     };
@@ -391,6 +401,8 @@ fn create(palette: Palette, separator: &str, main: HWND) -> Result<HWND> {
         font: Cell::new(HFONT::default()),
         hits: RefCell::new(Vec::new()),
         search: RefCell::new(None),
+        searched: RefCell::default(),
+        complete: Cell::new(false),
         last_focus: Cell::new(None),
     });
     // SAFETY: the pointer stays valid until WM_NCDESTROY takes it back.
@@ -513,6 +525,7 @@ impl Finder {
                     ID_START => self.start(),
                     ID_STOP => self.stop(),
                     ID_GOTO => self.post_selected(WM_APP_GOTO),
+                    ID_FEED => self.feed(),
                     ID_CLOSE if self.search.borrow().is_some() => self.stop(),
                     ID_CLOSE => {
                         // SAFETY: destroys this thread's window.
@@ -695,7 +708,7 @@ impl Finder {
         place(l_before, field + short + gap, y, small_label, row);
         place(c.before, field + short + gap + small_label, y, short, row);
         y += row + gap + s(4);
-        let button = s(96);
+        let button = s(104);
         for (i, &b) in c.buttons.iter().enumerate() {
             let x = field + i as i32 * (button + gap);
             place(b, x, y, button, s(28));
@@ -805,6 +818,15 @@ impl Finder {
         self.search.borrow_mut().take();
         self.hits.borrow_mut().clear();
         self.set_count(false);
+        let mut label = get_text(self.controls.names).trim().to_owned();
+        if label.is_empty() {
+            label.push('*');
+        }
+        if let Some(text) = &query.text {
+            label.push_str(&format!(" containing \u{201C}{}\u{201D}", text.text()));
+        }
+        *self.searched.borrow_mut() = (query.roots.clone(), label);
+        self.complete.set(false);
         let target = self.hwnd.0 as usize;
         let search = Search::start(
             query,
@@ -876,6 +898,8 @@ impl Finder {
                 }
                 let _ = EnableWindow(self.controls.stop, false);
             }
+            self.complete
+                .set(!summary.cancelled && summary.unreadable == 0);
             self.set_status(&self.summary_text(&summary));
         }
     }
@@ -991,6 +1015,23 @@ impl Finder {
         }
     }
 
+    /// Shows everything found so far in the active panel.
+    fn feed(&self) {
+        if self.hits.borrow().is_empty() {
+            self.set_status("There are no results to show in a panel.");
+            return;
+        }
+        let (searched, label) = self.searched.borrow().clone();
+        let paths: Vec<PathBuf> = self.hits.borrow().iter().map(Hit::path).collect();
+        match Found::new(&searched, paths, label, !self.complete.get()) {
+            Some(found) => self.post(WM_APP_FEED, found),
+            None => self.warn(
+                self.controls.root,
+                "One panel cannot show files from different drives. Search one drive at a time.",
+            ),
+        }
+    }
+
     /// Hands the selected path to the main window.
     fn post_selected(&self, message: u32) {
         let Some(path) = self.selected() else {
@@ -999,7 +1040,12 @@ impl Finder {
         if message == WM_APP_EDIT && path.is_dir() {
             return;
         }
-        let boxed = Box::into_raw(Box::new(path));
+        self.post(message, path);
+    }
+
+    /// Posts `payload` to the main window, in a box.
+    fn post<T>(&self, message: u32, payload: T) {
+        let boxed = Box::into_raw(Box::new(payload));
         // SAFETY: on success the main window takes ownership of the box; on
         // failure it is reclaimed here.
         unsafe {

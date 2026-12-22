@@ -389,7 +389,7 @@ impl IconCache {
             return Some(generic);
         }
         let cache = &mut self.sides[side.index()];
-        let key = (entry.sort_key().to_owned(), entry.modified());
+        let key = (entry.key().into_owned(), entry.modified());
         if let Some(&index) = cache.known.get(&key) {
             return Some(index);
         }
@@ -402,7 +402,7 @@ impl IconCache {
                 side,
                 generation: cache.generation,
                 key,
-                path: location.join(entry.name()),
+                path: location.join(entry.path()),
                 directory: entry.is_dir(),
                 shared_ext: shared_ext.map(str::to_owned),
             });

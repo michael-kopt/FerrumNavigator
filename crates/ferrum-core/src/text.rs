@@ -1,6 +1,7 @@
 //! Display text shared by every frontend. Locale-specific separators are
 //! passed in by the frontend.
 
+use crate::branch::{Listing, Scan};
 use crate::panel::{LoadState, Totals};
 
 /// Groups digits: `group_digits(1234567, ",")` is `1,234,567`.
@@ -38,9 +39,61 @@ fn counted(count: usize, one: &str, many: &str, separator: &str) -> String {
 
 /// Status line for a panel.
 pub fn status_line(totals: &Totals, state: &LoadState, separator: &str) -> String {
+    let text = summary(totals, true, separator);
+    match state {
+        LoadState::Loading => text + " \u{2014} loading\u{2026}",
+        LoadState::Failed(error) => format!("Cannot read folder: {error}"),
+        LoadState::Idle | LoadState::Complete | LoadState::Stopped => text,
+    }
+}
+
+/// Status line for a branch view or search results. Whatever makes the list incomplete comes
+/// first, where a narrow panel still shows it.
+pub fn branch_status(
+    totals: &Totals,
+    state: &LoadState,
+    listing: &Listing,
+    scan: Option<&Scan>,
+    separator: &str,
+) -> String {
+    let mut text = summary(totals, totals.dirs > 0, separator);
+    let found = match listing {
+        Listing::Tree(_) => None,
+        Listing::Found(found) => Some(found),
+    };
+    let lead = match state {
+        LoadState::Failed(error) => return format!("Cannot read folder: {error}"),
+        LoadState::Loading => "INCOMPLETE, scanning (Esc stops)".to_owned(),
+        LoadState::Stopped => "INCOMPLETE, stopped".to_owned(),
+        LoadState::Idle | LoadState::Complete => match scan {
+            Some(scan) if scan.unreadable > 0 => format!(
+                "INCOMPLETE, {} not readable",
+                if found.is_some() {
+                    counted(scan.unreadable, "item", "items", separator)
+                } else {
+                    counted(scan.unreadable, "folder", "folders", separator)
+                }
+            ),
+            _ if found.is_some_and(|f| f.incomplete()) => {
+                "INCOMPLETE, from an unfinished search".to_owned()
+            }
+            _ if found.is_some() => "Search results".to_owned(),
+            _ => "All subfolders".to_owned(),
+        },
+    };
+    if let Some(scan) = scan.filter(|s| s.links > 0) {
+        text.push_str(&format!(
+            ", {} not followed",
+            counted(scan.links, "link", "links", separator)
+        ));
+    }
+    format!("{lead} \u{2014} {text}")
+}
+
+fn summary(totals: &Totals, folders: bool, separator: &str) -> String {
     let count = |n: usize| group_digits(n as u64, separator);
     let marked = totals.marked_files + totals.marked_dirs;
-    let mut text = if marked > 0 {
+    if marked > 0 {
         let mut parts = format!(
             "{} of {} marked",
             human_bytes(totals.marked_bytes),
@@ -61,18 +114,15 @@ pub fn status_line(totals: &Totals, state: &LoadState, separator: &str) -> Strin
         parts
     } else {
         format!(
-            "{} in {}, {}",
+            "{} in {}",
             human_bytes(totals.bytes),
-            counted(totals.files, "file", "files", separator),
-            counted(totals.dirs, "folder", "folders", separator)
-        )
-    };
-    match state {
-        LoadState::Loading => text.push_str(" \u{2014} loading\u{2026}"),
-        LoadState::Failed(error) => text = format!("Cannot read folder: {error}"),
-        LoadState::Idle | LoadState::Complete => {}
+            counted(totals.files, "file", "files", separator)
+        ) + &if folders {
+            format!(", {}", counted(totals.dirs, "folder", "folders", separator))
+        } else {
+            String::new()
+        }
     }
-    text
 }
 
 #[cfg(test)]
@@ -116,6 +166,31 @@ mod tests {
         assert_eq!(
             status_line(&unmarked, &LoadState::Complete, ","),
             "2.0 KB in 1,200 files, 1 folder"
+        );
+    }
+
+    #[test]
+    fn a_branch_view_says_first_what_is_missing() {
+        let mut scan = Scan::default();
+        fn line(state: LoadState, scan: Option<&Scan>) -> String {
+            let totals = Totals {
+                files: 3,
+                bytes: 10,
+                ..Totals::default()
+            };
+            let listing = Listing::Tree(crate::BranchOptions::default());
+            branch_status(&totals, &state, &listing, scan, ",")
+        }
+        assert_eq!(
+            line(LoadState::Complete, Some(&scan)),
+            "All subfolders \u{2014} 10 B in 3 files"
+        );
+        assert!(line(LoadState::Loading, None).starts_with("INCOMPLETE, scanning"));
+        assert!(line(LoadState::Stopped, None).starts_with("INCOMPLETE, stopped"));
+        (scan.unreadable, scan.links) = (2, 1);
+        assert_eq!(
+            line(LoadState::Complete, Some(&scan)),
+            "INCOMPLETE, 2 folders not readable \u{2014} 10 B in 3 files, 1 link not followed"
         );
     }
 }

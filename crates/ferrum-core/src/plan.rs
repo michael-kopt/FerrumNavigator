@@ -1,0 +1,1676 @@
+//! Planning a copy or move before anything is written.
+//!
+//! [`Planner::plan`] only reads: it walks the sources, compares them with
+//! what is at the destination, and returns a [`Plan`]. The plan lists what
+//! was refused (copies onto or into themselves, sources that are gone,
+//! folders that cannot be read) and every conflict that needs a decision.
+//! Only when all conflicts are decided does [`Plan::steps`] turn it into
+//! the ordered [`Step`]s a job runs.
+//!
+//! Rules:
+//! - Two folders with the same name merge. A file over a file is a conflict.
+//!   Anything else of a different kind can only be skipped or kept beside
+//!   the existing item, so a file never replaces a folder or a link.
+//! - Junctions and symbolic links are items of their own. They are never
+//!   followed, neither in the source nor at the destination; only the
+//!   destination folder the user chose may itself be reached through one.
+//! - A move within a volume is one rename per item, whatever a folder
+//!   holds. Folders are walked only to merge, or to cross volumes.
+//! - Files carry a [`Stamp`] of the source, and of the target they may
+//!   replace, so the job can tell when either changed after planning.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::ops::ControlFlow;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+use crate::entry::Entry;
+use crate::fileops::name_problem;
+use crate::loader::Enumerator;
+use crate::location::resolve_input;
+
+/// Folders nested deeper than this are refused; real trees stay far below.
+const MAX_DEPTH: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Copy,
+    Move,
+}
+
+/// What to do with junctions and symbolic links found in the sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Links {
+    /// Make the same link at the destination.
+    #[default]
+    Keep,
+    /// Leave them out. Links inside a folder that moves by a single rename
+    /// still move with it.
+    Skip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Destination {
+    /// Into this folder, under the same names.
+    Folder(PathBuf),
+    /// To exactly this path; one source only.
+    As(PathBuf),
+}
+
+/// Reads a typed destination, relative to `folder` where the sources are.
+/// An existing folder, a trailing separator, or several sources mean "into
+/// this folder"; otherwise a single source gets the typed name.
+pub fn destination(folder: &Path, names: &[OsString], typed: &str) -> Result<Destination, String> {
+    let path = resolve_input(Some(folder), typed)
+        .ok_or_else(|| "Type where to copy or move to.".to_owned())?;
+    let into = typed.trim().trim_matches('"').trim().ends_with(['\\', '/']);
+    let single = match names {
+        [one] if !into => Some(folder.join(one)),
+        _ => None,
+    };
+    let result = match (&single, kind_at(&path)?) {
+        // The source itself, perhaps in other case: a rename, not "into".
+        (Some(source), _) if folded(source) == folded(&path) => Destination::As(path),
+        (_, Some(NodeKind::Folder)) => Destination::Folder(path),
+        (Some(_), _) => Destination::As(path),
+        (None, None) => Destination::Folder(path),
+        (None, Some(_)) => return Err(format!("{} is not a folder.", path.display())),
+    };
+    let (parent, name) = match &result {
+        Destination::Folder(path) => (path.as_path(), None),
+        Destination::As(path) => match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => (parent, Some(name)),
+            _ => return Err(format!("{} is not available.", path.display())),
+        },
+    };
+    if let Some(problem) = name.and_then(|n| name_problem(&n.to_string_lossy())) {
+        return Err(problem);
+    }
+    missing_folders(parent)?;
+    Ok(result)
+}
+
+/// The deepest folder that holds all of `paths`, and their paths below it.
+/// `None` for whole drives and items of different drives.
+pub fn common_folder(paths: &[PathBuf]) -> Option<(PathBuf, Vec<OsString>)> {
+    let mut folder = paths.first()?.parent()?;
+    while !paths.iter().all(|p| p != folder && p.starts_with(folder)) {
+        folder = folder.parent()?;
+    }
+    let names = paths
+        .iter()
+        .filter_map(|p| Some(p.strip_prefix(folder).ok()?.as_os_str().to_owned()))
+        .collect();
+    Some((folder.to_path_buf(), names))
+}
+
+/// Folder or file at `path`, following links.
+fn kind_at(path: &Path) -> Result<Option<NodeKind>, String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some(NodeKind::Folder)),
+        Ok(_) => Ok(Some(NodeKind::File)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::InvalidFilename
+                    | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+/// The folders that must be made for `folder` to exist, outermost first.
+fn missing_folders(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut missing = Vec::new();
+    for ancestor in folder.ancestors() {
+        match kind_at(ancestor)? {
+            Some(NodeKind::Folder) => {
+                missing.reverse();
+                return Ok(missing);
+            }
+            Some(_) => return Err(format!("{} is not a folder.", ancestor.display())),
+            None => {
+                if let Some(problem) = ancestor
+                    .file_name()
+                    .and_then(|name| name_problem(&name.to_string_lossy()))
+                {
+                    return Err(problem);
+                }
+                missing.push(ancestor.to_path_buf());
+            }
+        }
+    }
+    Err(format!("{} is not available.", folder.display()))
+}
+
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub operation: Operation,
+    /// The folder the sources are in.
+    pub folder: PathBuf,
+    /// Names in that folder, or paths below it (from a branch view).
+    pub names: Vec<OsString>,
+    /// Items from below the folder keep their paths at the destination.
+    /// Otherwise all go directly into it.
+    pub keep_paths: bool,
+    pub destination: Destination,
+    pub links: Links,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    File,
+    Folder,
+    /// A junction, mounted folder or symbolic link.
+    Link,
+}
+
+/// Size and time of a file, to notice that it changed after planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    pub fn of(entry: &Entry) -> Self {
+        Self {
+            size: entry.size(),
+            modified: entry.modified(),
+        }
+    }
+}
+
+/// The decision on one conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// Replace the existing file. Files only.
+    Overwrite,
+    /// Replace it when the source is newer, otherwise skip. Files only.
+    OverwriteOlder,
+    Skip,
+    /// Give the incoming item a free name such as `report (2).pdf`.
+    KeepBoth,
+}
+
+/// Something with the wanted name is already there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    /// For [`Plan::decide`].
+    pub id: usize,
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub incoming: (NodeKind, Stamp),
+    pub existing: (NodeKind, Stamp),
+}
+
+impl Conflict {
+    /// Only a file may replace a file.
+    pub fn can_overwrite(&self) -> bool {
+        self.incoming.0 == NodeKind::File && self.existing.0 == NodeKind::File
+    }
+}
+
+/// An item the plan leaves out, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub path: PathBuf,
+    pub reason: Reason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reason {
+    /// Not a plain name inside the source folder.
+    BadName,
+    /// The source is no longer there.
+    Gone,
+    /// Source and target are the same item.
+    OntoItself,
+    /// The destination is inside the folder being copied or moved.
+    IntoItself,
+    /// The target is a folder that contains the source.
+    OverItsParent,
+    /// Two sources would get the same name.
+    SameTarget,
+    TooDeep,
+    Unreadable(String),
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Reason::BadName => "the name cannot be used",
+            Reason::Gone => "it no longer exists",
+            Reason::OntoItself => "source and destination are the same",
+            Reason::IntoItself => "a folder cannot go into itself",
+            Reason::OverItsParent => "it would replace the folder it is in",
+            Reason::SameTarget => "another item gets the same name",
+            Reason::TooDeep => "its folders are nested too deeply",
+            Reason::Unreadable(error) => return write!(f, "cannot be read: {error}"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanError {
+    Cancelled,
+    /// The destination cannot be used at all.
+    Destination(String),
+}
+
+/// One thing for a job to do. A job runs them in order; when one fails, the
+/// steps for other items stay valid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    MakeFolder {
+        /// The folder it copies; `None` for a missing destination folder.
+        source: Option<PathBuf>,
+        target: PathBuf,
+    },
+    CopyFile {
+        source: PathBuf,
+        target: PathBuf,
+        stamp: Stamp,
+        /// The file the user agreed to replace. `None`: nothing may be there.
+        replace: Option<Stamp>,
+        /// For a move: remove the source once the copy is safely in place.
+        remove_source: bool,
+    },
+    CopyLink {
+        source: PathBuf,
+        target: PathBuf,
+        remove_source: bool,
+    },
+    /// Moves within the volume, a folder with everything in it.
+    Rename {
+        source: PathBuf,
+        target: PathBuf,
+        kind: NodeKind,
+        /// `None` for folders and links.
+        stamp: Option<Stamp>,
+        replace: Option<Stamp>,
+    },
+    /// The contents are in: copy the folder's times and attributes.
+    FinishFolder { source: PathBuf, target: PathBuf },
+    /// Remove a moved folder, only if it is empty by now.
+    RemoveFolder { source: PathBuf },
+}
+
+/// What a job is about to do, for progress and the summary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub files: u64,
+    pub folders: u64,
+    pub links: u64,
+    /// Items moved by a rename; a folder counts once.
+    pub renames: u64,
+    /// Bytes to copy; also the free space needed at the destination.
+    pub bytes: u64,
+    /// Conflicts resolved by leaving the item out.
+    pub skipped: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Steps {
+    pub steps: Vec<Step>,
+    pub totals: Totals,
+}
+
+#[derive(Debug)]
+struct Node {
+    parent: Option<usize>,
+    name: OsString,
+    target_name: OsString,
+    kind: NodeKind,
+    stamp: Stamp,
+    existing: Option<(NodeKind, Stamp)>,
+    choice: Option<Choice>,
+    /// Moves by one rename; its contents were not looked at.
+    whole: bool,
+    /// Something inside was refused, so a move must leave the folder.
+    incomplete: bool,
+    /// The folder itself was refused after it was added.
+    left_out: bool,
+    children: Vec<usize>,
+}
+
+impl Node {
+    fn merges(&self) -> bool {
+        self.kind == NodeKind::Folder
+            && self
+                .existing
+                .is_some_and(|(kind, _)| kind == NodeKind::Folder)
+    }
+
+    fn conflicts(&self) -> bool {
+        self.existing.is_some() && !self.merges() && !self.left_out
+    }
+
+    fn can_overwrite(&self) -> bool {
+        self.kind == NodeKind::File
+            && self
+                .existing
+                .is_some_and(|(kind, _)| kind == NodeKind::File)
+    }
+}
+
+/// A checked copy or move. See the module documentation.
+#[derive(Debug)]
+pub struct Plan {
+    operation: Operation,
+    folder: PathBuf,
+    target: PathBuf,
+    missing: Vec<PathBuf>,
+    nodes: Vec<Node>,
+    roots: Vec<usize>,
+    refused: Vec<Refusal>,
+}
+
+/// Case-folded components, for comparing paths the way Windows does.
+fn folded(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| fold_name(c.as_os_str()))
+        .collect()
+}
+
+fn fold_name(name: &OsStr) -> String {
+    name.to_string_lossy().to_lowercase()
+}
+
+/// The path with links, short names and substituted drives resolved, as far
+/// as it exists.
+fn real_path(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(ancestor) {
+            return match path.strip_prefix(ancestor) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
+fn kind_of(dir: &Path, entry: &Entry) -> io::Result<NodeKind> {
+    // Not every reparse point is a link: cloud and deduplicated files have
+    // one too, and read like ordinary files.
+    if entry.attributes().reparse_point
+        && std::fs::symlink_metadata(dir.join(entry.name()))?
+            .file_type()
+            .is_symlink()
+    {
+        Ok(NodeKind::Link)
+    } else if entry.is_dir() {
+        Ok(NodeKind::Folder)
+    } else {
+        Ok(NodeKind::File)
+    }
+}
+
+/// Reads the disk for a plan. Runs on a worker thread: listing can be slow.
+pub struct Planner<'a> {
+    pub enumerator: &'a dyn Enumerator,
+    /// Whether two existing folders are on one volume, so that a rename can
+    /// move between them.
+    pub same_volume: &'a dyn Fn(&Path, &Path) -> bool,
+    pub cancel: &'a AtomicBool,
+}
+
+impl std::fmt::Debug for Planner<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Planner").finish_non_exhaustive()
+    }
+}
+
+/// What stays the same for the walk of one source.
+#[derive(Clone, Copy)]
+struct Walk {
+    links: Links,
+    /// Items that need no merging move by a rename.
+    rename: bool,
+}
+
+/// Where one of the chosen items comes from and goes to.
+struct Root<'a> {
+    /// Below the plan's folder.
+    name: &'a Path,
+    /// Below the plan's target.
+    target: PathBuf,
+    /// The folder node it goes under, when it keeps its path.
+    parent: Option<usize>,
+    /// Whether the target's folder is there, so that something can be in
+    /// the way.
+    look: bool,
+}
+
+impl Planner<'_> {
+    pub fn plan(&self, request: &Request) -> Result<Plan, PlanError> {
+        let (target, new_name) = match &request.destination {
+            Destination::Folder(path) => (path.clone(), None),
+            Destination::As(path) => match (path.parent(), path.file_name(), &request.names[..]) {
+                (Some(parent), Some(name), [_]) => (parent.to_path_buf(), Some(name.to_owned())),
+                _ => {
+                    return Err(PlanError::Destination(format!(
+                        "{} cannot be the destination.",
+                        path.display()
+                    )));
+                }
+            },
+        };
+        let missing = missing_folders(&target).map_err(PlanError::Destination)?;
+        let existing_part = missing
+            .first()
+            .and_then(|first| first.parent())
+            .unwrap_or(&target)
+            .to_path_buf();
+        let real_folder = folded(&real_path(&request.folder));
+        let real_target = folded(&real_path(&target));
+        let mut plan = Plan {
+            operation: request.operation,
+            folder: request.folder.clone(),
+            target,
+            missing,
+            nodes: Vec::new(),
+            roots: Vec::new(),
+            refused: Vec::new(),
+        };
+        let mut taken = HashSet::new();
+        // By source folder: one below may be another volume, mounted there.
+        let mut renames: HashMap<PathBuf, bool> = HashMap::new();
+        let mut passages = HashMap::new();
+        for name in &request.names {
+            self.check_cancel()?;
+            let source = request.folder.join(name);
+            let name = Path::new(name);
+            let from = name.parent().unwrap_or(Path::new(""));
+            let walk = Walk {
+                links: request.links,
+                rename: request.operation == Operation::Move
+                    && *renames.entry(from.to_path_buf()).or_insert_with(|| {
+                        (self.same_volume)(&request.folder.join(from), &existing_part)
+                    }),
+            };
+            let plain = |path: &Path| {
+                let mut parts = path.components();
+                parts.next().is_some()
+                    && path.components().all(|c| matches!(c, Component::Normal(_)))
+            };
+            let place = if !plain(name) {
+                Err(Reason::BadName)
+            } else if request.keep_paths && new_name.is_none() {
+                self.passage(&mut plan, &mut passages, from)
+                    .map(|(parent, look)| Root {
+                        name,
+                        target: name.to_path_buf(),
+                        parent,
+                        look,
+                    })
+            } else {
+                Ok(Root {
+                    name,
+                    target: new_name
+                        .as_deref()
+                        .or(name.file_name())
+                        .map(PathBuf::from)
+                        .unwrap_or_default(),
+                    parent: None,
+                    look: plan.missing.is_empty(),
+                })
+            };
+            let target_name = place.as_ref().map(|p| p.target.clone()).unwrap_or_default();
+            let parent = place.as_ref().ok().and_then(|p| p.parent);
+            let added = place
+                .and_then(|place| self.check_root(&plan, &walk, &place, &real_folder, &real_target))
+                .and_then(|node| {
+                    if taken.insert(folded(&target_name)) {
+                        Ok(node)
+                    } else {
+                        Err(Reason::SameTarget)
+                    }
+                });
+            match added {
+                Ok(Some(node)) => {
+                    let id = plan.nodes.len();
+                    plan.nodes.push(node);
+                    match parent {
+                        Some(parent) => plan.nodes[parent].children.push(id),
+                        None => plan.roots.push(id),
+                    }
+                    let target = plan.target.join(&target_name);
+                    self.walk(&mut plan, &walk, id, &source, &target, 1)?;
+                }
+                Ok(None) => {}
+                Err(reason) => plan.refused.push(Refusal {
+                    path: source,
+                    reason,
+                }),
+            }
+        }
+        // Folders on the way to items that were then refused.
+        let unused: HashSet<usize> = passages.values().filter_map(|&(id, _)| id).collect();
+        let unused: HashSet<usize> = unused
+            .iter()
+            .copied()
+            .filter(|&id| !plan.leads_somewhere(id, &unused))
+            .collect();
+        plan.roots.retain(|id| !unused.contains(id));
+        for node in &mut plan.nodes {
+            node.children.retain(|id| !unused.contains(id));
+        }
+        for &id in &unused {
+            // Its own conflict no longer matters either.
+            plan.nodes[id].left_out = true;
+        }
+        Ok(plan)
+    }
+
+    /// The node for folder `path` below the plan's folder, which is not
+    /// itself an item but on the way to one; made, with those above it, when
+    /// needed. Also whether something may already be inside its target.
+    /// A move leaves such a folder where it is.
+    fn passage(
+        &self,
+        plan: &mut Plan,
+        known: &mut Passages,
+        path: &Path,
+    ) -> Result<(Option<usize>, bool), Reason> {
+        let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
+            return Ok((None, plan.missing.is_empty()));
+        };
+        if let Some(&found) = known.get(path) {
+            return Ok(found);
+        }
+        let (parent, look) = self.passage(plan, known, above)?;
+        let unreadable = |error: io::Error| Reason::Unreadable(error.to_string());
+        let source_dir = plan.folder.join(above);
+        let entry = self
+            .enumerator
+            .stat(&source_dir, name)
+            .map_err(unreadable)?
+            .ok_or(Reason::Gone)?;
+        if kind_of(&source_dir, &entry).map_err(unreadable)? != NodeKind::Folder {
+            return Err(Reason::Gone);
+        }
+        let target_dir = plan.target.join(above);
+        let mut existing = None;
+        if look
+            && let Some(there) = self
+                .enumerator
+                .stat(&target_dir, name)
+                .map_err(unreadable)?
+        {
+            let kind = kind_of(&target_dir, &there).map_err(unreadable)?;
+            existing = Some((kind, Stamp::of(&there)));
+        }
+        let mut node = self.node(None, parent, &entry, NodeKind::Folder, name, name, existing);
+        node.incomplete = true;
+        let look = node.merges();
+        let id = plan.nodes.len();
+        plan.nodes.push(node);
+        match parent {
+            Some(parent) => plan.nodes[parent].children.push(id),
+            None => plan.roots.push(id),
+        }
+        known.insert(path.to_path_buf(), (Some(id), look));
+        Ok((Some(id), look))
+    }
+
+    fn check_cancel(&self) -> Result<(), PlanError> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Err(PlanError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Checks one of the chosen items. `None`: a link that is left out.
+    fn check_root(
+        &self,
+        plan: &Plan,
+        walk: &Walk,
+        place: &Root,
+        real_folder: &[String],
+        real_target: &[String],
+    ) -> Result<Option<Node>, Reason> {
+        let parts = |path: &Path| {
+            let name = path.file_name().ok_or(Reason::BadName)?.to_owned();
+            Ok((path.parent().unwrap_or(Path::new("")).to_path_buf(), name))
+        };
+        let (from, name) = parts(place.name)?;
+        let (into, target_name) = parts(&place.target)?;
+        let (from, into) = (plan.folder.join(from), plan.target.join(into));
+        let unreadable = |error: io::Error| Reason::Unreadable(error.to_string());
+        let entry = self
+            .enumerator
+            .stat(&from, &name)
+            .map_err(unreadable)?
+            .ok_or(Reason::Gone)?;
+        let kind = kind_of(&from, &entry).map_err(unreadable)?;
+
+        let within = |folder: &[String], path: &Path| [folder, &folded(path)].concat();
+        let source = within(real_folder, place.name);
+        let target = within(real_target, &place.target);
+        let same = source == target;
+        // Changing only the case of a name is a rename like any other.
+        let recase = same && plan.operation == Operation::Move && name != target_name;
+        if same && !recase {
+            return Err(Reason::OntoItself);
+        }
+        if kind == NodeKind::Folder && real_target.starts_with(&source) {
+            return Err(Reason::IntoItself);
+        }
+        if !same && source.starts_with(&target) {
+            return Err(Reason::OverItsParent);
+        }
+        if kind == NodeKind::Link && walk.links == Links::Skip {
+            return Ok(None);
+        }
+        let mut existing = None;
+        if !recase
+            && place.look
+            && let Some(there) = self
+                .enumerator
+                .stat(&into, &target_name)
+                .map_err(unreadable)?
+        {
+            let there_kind = kind_of(&into, &there).map_err(unreadable)?;
+            // Also when one of them was reached by a short (8.3) name.
+            if kind != NodeKind::Link
+                && there_kind != NodeKind::Link
+                && folded(&real_path(&from.join(&name)))
+                    == folded(&real_path(&into.join(&target_name)))
+            {
+                return Err(Reason::OntoItself);
+            }
+            existing = Some((there_kind, Stamp::of(&there)));
+        }
+        Ok(Some(self.node(
+            Some(walk),
+            place.parent,
+            &entry,
+            kind,
+            // Under a folder node the path is there already.
+            if place.parent.is_some() {
+                &name
+            } else {
+                place.name.as_os_str()
+            },
+            &target_name,
+            existing,
+        )))
+    }
+
+    /// Without `walk` a folder that itself never moves.
+    #[expect(clippy::too_many_arguments, reason = "all of them describe the node")]
+    fn node(
+        &self,
+        walk: Option<&Walk>,
+        parent: Option<usize>,
+        entry: &Entry,
+        kind: NodeKind,
+        name: &OsStr,
+        target_name: &OsStr,
+        existing: Option<(NodeKind, Stamp)>,
+    ) -> Node {
+        let mut node = Node {
+            parent,
+            name: name.to_owned(),
+            target_name: target_name.to_owned(),
+            kind,
+            stamp: Stamp::of(entry),
+            existing,
+            choice: None,
+            whole: false,
+            incomplete: false,
+            left_out: false,
+            children: Vec::new(),
+        };
+        node.whole = walk.is_some_and(|w| w.rename) && !node.merges();
+        node
+    }
+
+    fn list(&self, dir: &Path) -> Result<io::Result<Vec<Entry>>, PlanError> {
+        let mut entries = Vec::new();
+        let listed = self.enumerator.enumerate(dir, &mut |entry| {
+            entries.push(entry);
+            if self.cancel.load(Ordering::Relaxed) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        self.check_cancel()?;
+        Ok(listed.map(|()| entries))
+    }
+
+    /// Adds what is inside folder `id`.
+    fn walk(
+        &self,
+        plan: &mut Plan,
+        walk: &Walk,
+        id: usize,
+        source: &Path,
+        target: &Path,
+        depth: usize,
+    ) -> Result<(), PlanError> {
+        if plan.nodes[id].kind != NodeKind::Folder || plan.nodes[id].whole {
+            return Ok(());
+        }
+        self.check_cancel()?;
+        let refuse = |plan: &mut Plan, path: PathBuf, reason: Reason| {
+            plan.nodes[id].incomplete = true;
+            plan.refused.push(Refusal { path, reason });
+        };
+        if depth > MAX_DEPTH {
+            plan.nodes[id].left_out = true;
+            refuse(plan, source.to_path_buf(), Reason::TooDeep);
+            return Ok(());
+        }
+        let entries = match self.list(source)? {
+            Ok(entries) => entries,
+            Err(error) => {
+                plan.nodes[id].left_out = true;
+                let reason = Reason::Unreadable(error.to_string());
+                refuse(plan, source.to_path_buf(), reason);
+                return Ok(());
+            }
+        };
+        // One listing instead of a lookup per file.
+        let mut there: HashMap<String, Entry> = HashMap::new();
+        if plan.nodes[id].merges() {
+            match self.list(target)? {
+                Ok(entries) => {
+                    there.extend(entries.into_iter().map(|e| (fold_name(e.name()), e)));
+                }
+                Err(error) => {
+                    // Conflicts would go unseen: leave the folder alone.
+                    plan.nodes[id].left_out = true;
+                    let reason = Reason::Unreadable(error.to_string());
+                    refuse(plan, target.to_path_buf(), reason);
+                    return Ok(());
+                }
+            }
+        }
+        let mut taken = HashSet::new();
+        for entry in entries {
+            let name = entry.name();
+            let path = source.join(name);
+            // Possible in folders with case-sensitive names.
+            if !taken.insert(fold_name(name)) {
+                refuse(plan, path, Reason::SameTarget);
+                continue;
+            }
+            let kinds = kind_of(source, &entry).and_then(|kind| {
+                let existing = match there.get(&fold_name(name)) {
+                    Some(e) => Some((kind_of(target, e)?, Stamp::of(e))),
+                    None => None,
+                };
+                Ok((kind, existing))
+            });
+            let (kind, existing) = match kinds {
+                Ok(kinds) => kinds,
+                Err(error) => {
+                    refuse(plan, path, Reason::Unreadable(error.to_string()));
+                    continue;
+                }
+            };
+            if kind == NodeKind::Link && walk.links == Links::Skip {
+                plan.nodes[id].incomplete = true;
+                continue;
+            }
+            let child = plan.nodes.len();
+            plan.nodes
+                .push(self.node(Some(walk), Some(id), &entry, kind, name, name, existing));
+            plan.nodes[id].children.push(child);
+            self.walk(plan, walk, child, &path, &target.join(name), depth + 1)?;
+        }
+        Ok(())
+    }
+}
+
+/// Folder nodes by path, and whether to look into their targets.
+type Passages = HashMap<PathBuf, (Option<usize>, bool)>;
+
+impl Plan {
+    /// Whether folder node `id`, one of `passages`, leads to an item.
+    fn leads_somewhere(&self, id: usize, passages: &HashSet<usize>) -> bool {
+        self.nodes[id]
+            .children
+            .iter()
+            .any(|&child| !passages.contains(&child) || self.leads_somewhere(child, passages))
+    }
+
+    /// Whether items were refused because others get the same name.
+    pub fn has_same_names(&self) -> bool {
+        self.refused.iter().any(|r| r.reason == Reason::SameTarget)
+    }
+
+    pub fn operation(&self) -> Operation {
+        self.operation
+    }
+
+    /// The folder the items go into; it may not exist yet.
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// What is left out, to show before starting.
+    pub fn refused(&self) -> &[Refusal] {
+        &self.refused
+    }
+
+    /// Whether there is nothing to do.
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    fn path_of(&self, id: usize, base: &Path, name: impl Fn(&Node) -> &OsStr) -> PathBuf {
+        let mut names = Vec::new();
+        let mut next = Some(id);
+        while let Some(id) = next {
+            names.push(name(&self.nodes[id]));
+            next = self.nodes[id].parent;
+        }
+        let mut path = base.to_path_buf();
+        path.extend(names.into_iter().rev());
+        path
+    }
+
+    /// Conflicts still waiting for a decision, in the order they were found.
+    pub fn conflicts(&self) -> impl Iterator<Item = Conflict> + '_ {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.conflicts() && node.choice.is_none())
+            .filter_map(|(id, node)| {
+                Some(Conflict {
+                    id,
+                    source: self.path_of(id, &self.folder, |n| &n.name),
+                    target: self.path_of(id, &self.target, |n| &n.target_name),
+                    incoming: (node.kind, node.stamp),
+                    existing: node.existing?,
+                })
+            })
+    }
+
+    /// Decides one conflict. `false` when the choice is not possible there:
+    /// only a file can replace a file.
+    pub fn decide(&mut self, id: usize, choice: Choice) -> bool {
+        let Some(node) = self.nodes.get_mut(id).filter(|n| n.conflicts()) else {
+            return false;
+        };
+        if matches!(choice, Choice::Overwrite | Choice::OverwriteOlder) && !node.can_overwrite() {
+            return false;
+        }
+        node.choice = Some(choice);
+        true
+    }
+
+    /// Applies `choice` to every open conflict that allows it; returns how
+    /// many are still open.
+    pub fn decide_all(&mut self, choice: Choice) -> usize {
+        for id in 0..self.nodes.len() {
+            if self.nodes[id].choice.is_none() {
+                self.decide(id, choice);
+            }
+        }
+        self.conflicts().count()
+    }
+
+    /// The steps, in order. Fails when a conflict is undecided, or when a
+    /// free name for "keep both" cannot be looked up.
+    pub fn steps(&self, enumerator: &dyn Enumerator) -> io::Result<Steps> {
+        let open = self.conflicts().count();
+        if open > 0 {
+            return Err(io::Error::other(format!("{open} conflicts are undecided")));
+        }
+        let mut out = Steps::default();
+        if self.roots.is_empty() {
+            return Ok(out);
+        }
+        for folder in &self.missing {
+            out.totals.folders += 1;
+            out.steps.push(Step::MakeFolder {
+                source: None,
+                target: folder.clone(),
+            });
+        }
+        self.emit(
+            &self.roots,
+            &self.folder,
+            &self.target,
+            enumerator,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    /// Adds the steps for siblings; returns whether all of them, with their
+    /// contents, are dealt with.
+    fn emit(
+        &self,
+        ids: &[usize],
+        source_dir: &Path,
+        target_dir: &Path,
+        enumerator: &dyn Enumerator,
+        out: &mut Steps,
+    ) -> io::Result<bool> {
+        let mut taken: HashSet<String> = ids
+            .iter()
+            .map(|&id| fold_name(&self.nodes[id].target_name))
+            .collect();
+        let moving = self.operation == Operation::Move;
+        let mut complete = true;
+        for &id in ids {
+            let node = &self.nodes[id];
+            if node.left_out {
+                complete = false;
+                continue;
+            }
+            let source = source_dir.join(&node.name);
+            let mut target = target_dir.join(&node.target_name);
+            let mut replace = None;
+            if let (true, Some((_, there))) = (node.conflicts(), node.existing) {
+                let newer = matches!(
+                    (node.stamp.modified, there.modified),
+                    (Some(ours), Some(theirs)) if ours > theirs
+                );
+                match node.choice {
+                    Some(Choice::Overwrite) => replace = Some(there),
+                    Some(Choice::OverwriteOlder) if newer => replace = Some(there),
+                    Some(Choice::KeepBoth) => {
+                        let name = free_name(node, target_dir, &mut taken, enumerator)?;
+                        target = target_dir.join(name);
+                    }
+                    _ => {
+                        out.totals.skipped += 1;
+                        complete = false;
+                        continue;
+                    }
+                }
+            }
+            if node.whole {
+                out.totals.renames += 1;
+                out.steps.push(Step::Rename {
+                    source,
+                    target,
+                    kind: node.kind,
+                    stamp: (node.kind == NodeKind::File).then_some(node.stamp),
+                    replace,
+                });
+                continue;
+            }
+            match node.kind {
+                NodeKind::File => {
+                    out.totals.files += 1;
+                    out.totals.bytes += node.stamp.size;
+                    out.steps.push(Step::CopyFile {
+                        source,
+                        target,
+                        stamp: node.stamp,
+                        replace,
+                        remove_source: moving,
+                    });
+                }
+                NodeKind::Link => {
+                    out.totals.links += 1;
+                    out.steps.push(Step::CopyLink {
+                        source,
+                        target,
+                        remove_source: moving,
+                    });
+                }
+                NodeKind::Folder => {
+                    let merges = node.merges();
+                    if !merges {
+                        out.totals.folders += 1;
+                        out.steps.push(Step::MakeFolder {
+                            source: Some(source.clone()),
+                            target: target.clone(),
+                        });
+                    }
+                    let all = self.emit(&node.children, &source, &target, enumerator, out)?;
+                    // An existing folder keeps its own times and attributes.
+                    if !merges {
+                        out.steps.push(Step::FinishFolder {
+                            source: source.clone(),
+                            target,
+                        });
+                    }
+                    if !all || node.incomplete {
+                        complete = false;
+                    } else if moving {
+                        out.steps.push(Step::RemoveFolder { source });
+                    }
+                }
+            }
+        }
+        Ok(complete)
+    }
+}
+
+/// `report (2).pdf`, or the next number that neither the folder nor another
+/// planned item uses.
+fn free_name(
+    node: &Node,
+    dir: &Path,
+    taken: &mut HashSet<String>,
+    enumerator: &dyn Enumerator,
+) -> io::Result<OsString> {
+    let whole = Path::new(&node.target_name);
+    let (stem, extension) = match (node.kind, whole.file_stem(), whole.extension()) {
+        (NodeKind::File, Some(stem), Some(extension)) => (stem, Some(extension)),
+        _ => (node.target_name.as_os_str(), None),
+    };
+    let mut number = 2u32;
+    loop {
+        let mut name = stem.to_owned();
+        name.push(format!(" ({number})"));
+        if let Some(extension) = extension {
+            name.push(".");
+            name.push(extension);
+        }
+        if !taken.contains(&fold_name(&name)) && enumerator.stat(dir, &name)?.is_none() {
+            taken.insert(fold_name(&name));
+            return Ok(name);
+        }
+        number += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::StdEnumerator;
+    use std::fs;
+    use std::time::Duration;
+
+    /// A folder for one test, removed afterwards.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir = crate::testing::temp_root()
+                .join(format!("ferrum-plan-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::create_dir_all(dir.join("dst")).unwrap();
+            Self(dir)
+        }
+
+        /// Makes files (`a\b.txt`, holding their own path) and folders (`a\`).
+        fn make(&self, items: &[&str]) -> &Self {
+            for item in items {
+                let path = self.0.join(item);
+                if item.ends_with('\\') {
+                    fs::create_dir_all(path).unwrap();
+                } else {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, item).unwrap();
+                }
+            }
+            self
+        }
+
+        fn at(&self, path: &str) -> PathBuf {
+            self.0.join(path)
+        }
+
+        /// Steps as text, with paths relative to the test folder.
+        fn show(&self, steps: &Steps) -> Vec<String> {
+            let rel = |p: &Path| p.strip_prefix(&self.0).unwrap().display().to_string();
+            steps
+                .steps
+                .iter()
+                .map(|step| match step {
+                    Step::MakeFolder { target, .. } => format!("make {}", rel(target)),
+                    Step::CopyFile {
+                        source,
+                        target,
+                        replace,
+                        remove_source,
+                        ..
+                    } => format!(
+                        "copy {} > {}{}{}",
+                        rel(source),
+                        rel(target),
+                        if replace.is_some() { " replace" } else { "" },
+                        if *remove_source { " remove" } else { "" }
+                    ),
+                    Step::CopyLink { source, target, .. } => {
+                        format!("link {} > {}", rel(source), rel(target))
+                    }
+                    Step::Rename {
+                        source,
+                        target,
+                        replace,
+                        ..
+                    } => format!(
+                        "rename {} > {}{}",
+                        rel(source),
+                        rel(target),
+                        if replace.is_some() { " replace" } else { "" }
+                    ),
+                    Step::FinishFolder { target, .. } => format!("finish {}", rel(target)),
+                    Step::RemoveFolder { source } => format!("rmdir {}", rel(source)),
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn request(operation: Operation, folder: PathBuf, names: &[&str], to: Destination) -> Request {
+        Request {
+            operation,
+            folder,
+            names: names.iter().map(OsString::from).collect(),
+            keep_paths: false,
+            destination: to,
+            links: Links::Keep,
+        }
+    }
+
+    fn plan_on(same_volume: bool, request: &Request) -> Plan {
+        Planner {
+            enumerator: &StdEnumerator,
+            same_volume: &|_, _| same_volume,
+            cancel: &AtomicBool::new(false),
+        }
+        .plan(request)
+        .unwrap()
+    }
+
+    fn reasons(plan: &Plan) -> Vec<Reason> {
+        plan.refused().iter().map(|r| r.reason.clone()).collect()
+    }
+
+    use Destination::{As, Folder};
+    use Operation::{Copy, Move};
+
+    #[test]
+    fn copies_a_tree_with_folders_before_and_after_their_contents() {
+        let t = Temp::new("tree");
+        t.make(&["src\\a\\one.txt", "src\\a\\sub\\two.txt", "src\\b.txt"]);
+        let plan = plan_on(
+            true,
+            &request(
+                Copy,
+                t.at("src"),
+                &["a", "b.txt"],
+                Folder(t.at("new\\deep")),
+            ),
+        );
+        assert!(plan.refused().is_empty());
+        let steps = plan.steps(&StdEnumerator).unwrap();
+        assert_eq!(
+            t.show(&steps),
+            [
+                "make new",
+                "make new\\deep",
+                "make new\\deep\\a",
+                "copy src\\a\\one.txt > new\\deep\\a\\one.txt",
+                "make new\\deep\\a\\sub",
+                "copy src\\a\\sub\\two.txt > new\\deep\\a\\sub\\two.txt",
+                "finish new\\deep\\a\\sub",
+                "finish new\\deep\\a",
+                "copy src\\b.txt > new\\deep\\b.txt",
+            ]
+        );
+        assert_eq!((steps.totals.files, steps.totals.folders), (3, 4));
+        assert_eq!(steps.totals.bytes, 13 + 17 + 9);
+        assert!(!t.at("new").exists(), "planning must not write");
+    }
+
+    #[test]
+    fn items_of_several_folders_go_flat_or_keep_their_paths() {
+        let t = Temp::new("branch");
+        t.make(&[
+            "src\\f.txt",
+            "src\\a\\f.txt",
+            "src\\a\\b\\f.txt",
+            "src\\a\\b\\only.txt",
+            "dst\\a\\f.txt",
+        ]);
+        let names = [
+            "f.txt",
+            "a\\f.txt",
+            "a\\b\\f.txt",
+            "a\\b\\only.txt",
+            "a\\gone\\x",
+        ];
+        let mut request = request(Copy, t.at("src"), &names, Folder(t.at("dst")));
+        let plan = plan_on(true, &request);
+        assert!(plan.has_same_names());
+        assert_eq!(
+            reasons(&plan),
+            [Reason::SameTarget, Reason::SameTarget, Reason::Gone]
+        );
+        assert_eq!(
+            t.show(&plan.steps(&StdEnumerator).unwrap()),
+            [
+                "copy src\\f.txt > dst\\f.txt",
+                "copy src\\a\\b\\only.txt > dst\\only.txt"
+            ]
+        );
+
+        request.keep_paths = true;
+        let mut plan = plan_on(true, &request);
+        assert_eq!(reasons(&plan), [Reason::Gone]);
+        let conflicts: Vec<_> = plan.conflicts().map(|c| c.target).collect();
+        assert_eq!(conflicts, [t.at("dst\\a\\f.txt")]);
+        assert_eq!(plan.decide_all(Choice::Skip), 0);
+        assert_eq!(
+            t.show(&plan.steps(&StdEnumerator).unwrap()),
+            [
+                "copy src\\f.txt > dst\\f.txt",
+                "make dst\\a\\b",
+                "copy src\\a\\b\\f.txt > dst\\a\\b\\f.txt",
+                "copy src\\a\\b\\only.txt > dst\\a\\b\\only.txt",
+                "finish dst\\a\\b",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_move_that_keeps_paths_leaves_the_folders() {
+        let t = Temp::new("branch-move");
+        t.make(&["src\\a\\b\\f.txt", "src\\a\\rest.txt", "src\\c\\gone.txt"]);
+        let mut request = request(
+            Move,
+            t.at("src"),
+            &["a\\b\\f.txt", "c\\d\\x.txt", "..\\src\\a\\rest.txt"],
+            Folder(t.at("new")),
+        );
+        request.keep_paths = true;
+        let plan = plan_on(true, &request);
+        assert_eq!(reasons(&plan), [Reason::Gone, Reason::BadName]);
+        assert_eq!(
+            t.show(&plan.steps(&StdEnumerator).unwrap()),
+            [
+                "make new",
+                "make new\\a",
+                "make new\\a\\b",
+                "rename src\\a\\b\\f.txt > new\\a\\b\\f.txt",
+                "finish new\\a\\b",
+                "finish new\\a",
+            ]
+        );
+    }
+
+    #[test]
+    fn dropped_files_share_a_folder() {
+        let common = |paths: &[&str]| {
+            common_folder(&paths.iter().map(PathBuf::from).collect::<Vec<_>>())
+                .map(|(folder, names)| (folder.display().to_string(), names))
+        };
+        let names = |names: &[&str]| names.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            common(&["D:\\a\\x", "D:\\a\\y"]),
+            Some(("D:\\a".into(), names(&["x", "y"])))
+        );
+        assert_eq!(
+            common(&["D:\\a\\b\\x", "D:\\a\\y"]),
+            Some(("D:\\a".into(), names(&["b\\x", "y"])))
+        );
+        assert_eq!(common(&["D:\\a\\x", "E:\\a\\y"]), None);
+        assert_eq!(common(&["D:\\"]), None);
+    }
+
+    #[test]
+    fn moves_by_rename_on_one_volume_and_by_copy_across() {
+        let t = Temp::new("move");
+        t.make(&["src\\a\\one.txt"]);
+        let req = request(Move, t.at("src"), &["a"], Folder(t.at("dst")));
+        let steps = plan_on(true, &req).steps(&StdEnumerator).unwrap();
+        assert_eq!(t.show(&steps), ["rename src\\a > dst\\a"]);
+        let steps = plan_on(false, &req).steps(&StdEnumerator).unwrap();
+        assert_eq!(
+            t.show(&steps),
+            [
+                "make dst\\a",
+                "copy src\\a\\one.txt > dst\\a\\one.txt remove",
+                "finish dst\\a",
+                "rmdir src\\a",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_merging_move_keeps_the_source_folder_when_something_stays() {
+        let t = Temp::new("merge");
+        t.make(&["src\\a\\new.txt", "src\\a\\same.txt", "dst\\A\\same.txt"]);
+        let req = request(Move, t.at("src"), &["a"], Folder(t.at("dst")));
+        let mut plan = plan_on(true, &req);
+        assert!(plan.steps(&StdEnumerator).is_err(), "undecided");
+        let conflicts: Vec<_> = plan.conflicts().collect();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].source, t.at("src\\a\\same.txt"));
+        assert_eq!(conflicts[0].target, t.at("dst\\a\\same.txt"));
+
+        assert!(plan.decide(conflicts[0].id, Choice::Skip));
+        let steps = plan.steps(&StdEnumerator).unwrap();
+        assert_eq!(t.show(&steps), ["rename src\\a\\new.txt > dst\\a\\new.txt"]);
+        assert_eq!(steps.totals.skipped, 1);
+
+        assert!(plan.decide(conflicts[0].id, Choice::Overwrite));
+        assert_eq!(
+            t.show(&plan.steps(&StdEnumerator).unwrap()),
+            [
+                "rename src\\a\\new.txt > dst\\a\\new.txt",
+                "rename src\\a\\same.txt > dst\\a\\same.txt replace",
+                "rmdir src\\a",
+            ]
+        );
+    }
+
+    #[test]
+    fn files_never_replace_folders_nor_folders_files() {
+        let t = Temp::new("kinds");
+        t.make(&["src\\x", "src\\y\\in.txt", "dst\\x\\", "dst\\y"]);
+        let mut plan = plan_on(
+            true,
+            &request(Copy, t.at("src"), &["x", "y"], Folder(t.at("dst"))),
+        );
+        assert!(plan.conflicts().all(|c| !c.can_overwrite()));
+        assert_eq!(plan.decide_all(Choice::Overwrite), 2, "both stay open");
+        assert_eq!(plan.decide_all(Choice::KeepBoth), 0);
+        assert_eq!(
+            t.show(&plan.steps(&StdEnumerator).unwrap()),
+            [
+                "copy src\\x > dst\\x (2)",
+                "make dst\\y (2)",
+                "copy src\\y\\in.txt > dst\\y (2)\\in.txt",
+                "finish dst\\y (2)",
+            ]
+        );
+    }
+
+    #[test]
+    fn keep_both_finds_a_name_nobody_uses() {
+        let t = Temp::new("both");
+        t.make(&[
+            "src\\r.tar.gz",
+            "src\\r.tar (3).gz",
+            "dst\\r.tar.gz",
+            "dst\\R.tar (2).gz",
+        ]);
+        let names = ["r.tar.gz", "r.tar (3).gz"];
+        let mut plan = plan_on(
+            true,
+            &request(Copy, t.at("src"), &names, Folder(t.at("dst"))),
+        );
+        assert_eq!(plan.decide_all(Choice::KeepBoth), 0);
+        assert_eq!(
+            t.show(&plan.steps(&StdEnumerator).unwrap()),
+            [
+                "copy src\\r.tar.gz > dst\\r.tar (4).gz",
+                "copy src\\r.tar (3).gz > dst\\r.tar (3).gz",
+            ]
+        );
+    }
+
+    #[test]
+    fn overwrite_older_compares_times() {
+        let t = Temp::new("older");
+        t.make(&[
+            "src\\new.txt",
+            "src\\old.txt",
+            "dst\\new.txt",
+            "dst\\old.txt",
+        ]);
+        let past = SystemTime::now() - Duration::from_secs(3600);
+        for path in ["dst\\new.txt", "src\\old.txt"] {
+            let file = fs::File::options().write(true).open(t.at(path)).unwrap();
+            file.set_modified(past).unwrap();
+        }
+        let names = ["new.txt", "old.txt"];
+        let mut plan = plan_on(
+            true,
+            &request(Copy, t.at("src"), &names, Folder(t.at("dst"))),
+        );
+        assert_eq!(plan.decide_all(Choice::OverwriteOlder), 0);
+        assert_eq!(
+            t.show(&plan.steps(&StdEnumerator).unwrap()),
+            ["copy src\\new.txt > dst\\new.txt replace"]
+        );
+    }
+
+    #[test]
+    fn refuses_copies_onto_and_into_themselves_and_missing_sources() {
+        let t = Temp::new("self");
+        t.make(&["src\\a\\inner\\", "src\\f.txt", "src\\a\\a\\deep.txt"]);
+        let refused = |req: Request| reasons(&plan_on(true, &req));
+        let src = t.at("src");
+        for op in [Copy, Move] {
+            assert_eq!(
+                refused(request(
+                    op,
+                    src.clone(),
+                    &["f.txt", "a"],
+                    Folder(t.at("SRC"))
+                )),
+                [Reason::OntoItself, Reason::OntoItself]
+            );
+            for inside in ["src\\a", "src\\A\\inner", "src\\a\\not\\yet"] {
+                assert_eq!(
+                    refused(request(op, src.clone(), &["a"], Folder(t.at(inside)))),
+                    [Reason::IntoItself],
+                    "{inside}"
+                );
+            }
+            // src\a\a onto src\a, which holds it.
+            assert_eq!(
+                refused(request(op, t.at("src\\a"), &["a"], Folder(src.clone()))),
+                [Reason::OverItsParent]
+            );
+        }
+        assert_eq!(
+            refused(request(
+                Copy,
+                src.clone(),
+                &["gone", "..", "a\\..\\a", ""],
+                Folder(t.at("dst"))
+            )),
+            [
+                Reason::Gone,
+                Reason::BadName,
+                Reason::BadName,
+                Reason::BadName
+            ]
+        );
+        // A name that merely starts the same is a different folder.
+        t.make(&["src\\ab\\"]);
+        assert!(refused(request(Copy, src, &["a"], Folder(t.at("src\\ab")))).is_empty());
+    }
+
+    #[test]
+    fn renames_in_place_even_when_only_the_case_changes() {
+        let t = Temp::new("recase");
+        t.make(&["src\\a\\", "src\\f.txt"]);
+        let src = t.at("src");
+        let to = |typed: &str, name: &str| destination(&src, &[name.into()], typed).unwrap();
+        assert_eq!(to("A", "a"), As(src.join("A")));
+        let steps = |op, name: &str, typed: &str| {
+            let plan = plan_on(true, &request(op, src.clone(), &[name], to(typed, name)));
+            (reasons(&plan), t.show(&plan.steps(&StdEnumerator).unwrap()))
+        };
+        assert_eq!(
+            steps(Move, "a", "A"),
+            (vec![], vec!["rename src\\a > src\\A".to_owned()])
+        );
+        assert_eq!(
+            steps(Move, "f.txt", "g.txt").1,
+            ["rename src\\f.txt > src\\g.txt"]
+        );
+        assert_eq!(steps(Copy, "f.txt", "F.TXT").0, [Reason::OntoItself]);
+        assert_eq!(steps(Move, "f.txt", "f.txt").0, [Reason::OntoItself]);
+    }
+
+    #[test]
+    fn reads_typed_destinations() {
+        let t = Temp::new("typed");
+        t.make(&["src\\f.txt", "dst\\file"]);
+        let src = t.at("src");
+        let one = [OsString::from("f.txt")];
+        let two = [OsString::from("f.txt"), OsString::from("g.txt")];
+        let at = |p: &str| t.at(p);
+        assert_eq!(destination(&src, &one, "..\\dst"), Ok(Folder(at("dst"))));
+        assert_eq!(
+            destination(&src, &one, "..\\dst\\n.txt"),
+            Ok(As(at("dst\\n.txt")))
+        );
+        assert_eq!(
+            destination(&src, &one, "..\\dst\\n\\"),
+            Ok(Folder(at("dst\\n")))
+        );
+        assert_eq!(
+            destination(&src, &two, "..\\dst\\n"),
+            Ok(Folder(at("dst\\n")))
+        );
+        assert_eq!(
+            destination(&src, &one, "..\\dst\\file"),
+            Ok(As(at("dst\\file")))
+        );
+        for (names, bad) in [
+            (&two[..], "..\\dst\\file"),
+            (&one[..], "..\\dst\\file\\x"),
+            (&one[..], "..\\dst\\a*b"),
+            (&one[..], "..\\dst\\nul\\x"),
+            (&one[..], " "),
+        ] {
+            assert!(destination(&src, names, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_plan_returns_nothing() {
+        let t = Temp::new("cancel");
+        t.make(&["src\\a\\one.txt"]);
+        let result = Planner {
+            enumerator: &StdEnumerator,
+            same_volume: &|_, _| true,
+            cancel: &AtomicBool::new(true),
+        }
+        .plan(&request(Copy, t.at("src"), &["a"], Folder(t.at("dst"))));
+        assert_eq!(result.unwrap_err(), PlanError::Cancelled);
+    }
+
+    /// Lists like the real one, but fails for folders named `locked`.
+    struct Locked;
+
+    impl Enumerator for Locked {
+        fn enumerate(
+            &self,
+            dir: &Path,
+            sink: &mut dyn FnMut(Entry) -> ControlFlow<()>,
+        ) -> io::Result<()> {
+            if dir.ends_with("locked") {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            StdEnumerator.enumerate(dir, sink)
+        }
+
+        fn stat(&self, dir: &Path, name: &OsStr) -> io::Result<Option<Entry>> {
+            StdEnumerator.stat(dir, name)
+        }
+    }
+
+    #[test]
+    fn an_unreadable_folder_is_reported_and_its_parent_stays() {
+        let t = Temp::new("locked");
+        t.make(&["src\\a\\locked\\x.txt", "src\\a\\ok.txt"]);
+        let plan = Planner {
+            enumerator: &Locked,
+            same_volume: &|_, _| false,
+            cancel: &AtomicBool::new(false),
+        }
+        .plan(&request(Move, t.at("src"), &["a"], Folder(t.at("dst"))))
+        .unwrap();
+        assert_eq!(plan.refused().len(), 1);
+        assert_eq!(plan.refused()[0].path, t.at("src\\a\\locked"));
+        assert_eq!(
+            t.show(&plan.steps(&Locked).unwrap()),
+            [
+                "make dst\\a",
+                "copy src\\a\\ok.txt > dst\\a\\ok.txt remove",
+                "finish dst\\a",
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    fn junction(link: &Path, to: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink: {made:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junctions_are_kept_or_skipped_but_never_followed() {
+        let t = Temp::new("links");
+        t.make(&["src\\a\\f.txt", "outside\\precious.txt"]);
+        junction(&t.at("src\\a\\out"), &t.at("outside"));
+        junction(&t.at("src\\a\\loop"), &t.at("src"));
+        let mut req = request(Move, t.at("src"), &["a"], Folder(t.at("dst")));
+        let shown = t.show(&plan_on(false, &req).steps(&StdEnumerator).unwrap());
+        assert!(
+            shown.contains(&"link src\\a\\out > dst\\a\\out".to_owned()),
+            "{shown:?}"
+        );
+        assert!(shown.contains(&"link src\\a\\loop > dst\\a\\loop".to_owned()));
+        assert!(!shown.iter().any(|s| s.contains("precious")), "{shown:?}");
+        assert_eq!(shown.last().unwrap(), "rmdir src\\a");
+
+        req.links = Links::Skip;
+        let shown = t.show(&plan_on(false, &req).steps(&StdEnumerator).unwrap());
+        assert!(
+            !shown
+                .iter()
+                .any(|s| s.starts_with("link") || s.starts_with("rmdir"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sees_through_junctions_to_the_same_place() {
+        let t = Temp::new("alias");
+        t.make(&["src\\a\\f.txt", "src\\g.txt"]);
+        junction(&t.at("alias"), &t.at("src"));
+        let refused = |to: &str, name: &str| {
+            reasons(&plan_on(
+                true,
+                &request(Copy, t.at("src"), &[name], Folder(t.at(to))),
+            ))
+        };
+        assert_eq!(refused("alias", "g.txt"), [Reason::OntoItself]);
+        assert_eq!(refused("alias\\a", "a"), [Reason::IntoItself]);
+
+        // A junction at the target is not merged into.
+        junction(&t.at("dst\\a"), &t.at("src\\a"));
+        let plan = plan_on(
+            true,
+            &request(Copy, t.at("src"), &["a"], Folder(t.at("dst"))),
+        );
+        let conflicts: Vec<_> = plan.conflicts().collect();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].existing.0, NodeKind::Link);
+        assert!(!conflicts[0].can_overwrite());
+    }
+}

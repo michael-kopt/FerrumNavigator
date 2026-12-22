@@ -1,6 +1,9 @@
 //! Directory entries as enumerated from a location.
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
+use std::path::{MAIN_SEPARATOR, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// What an entry is. Reparse points that act as directories (junctions,
@@ -20,6 +23,21 @@ pub struct Attributes {
     pub reparse_point: bool,
 }
 
+/// The folder of a branch view entry, relative to the view's root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    path: PathBuf,
+    /// Case-folded.
+    key: String,
+}
+
+impl Folder {
+    pub fn new(path: PathBuf) -> Self {
+        let key = path.to_string_lossy().to_lowercase();
+        Self { path, key }
+    }
+}
+
 /// One item in a directory snapshot.
 ///
 /// The name is kept as the original OS string. Display strings are derived
@@ -35,6 +53,8 @@ pub struct Entry {
     sort_key: Box<str>,
     /// Byte offset of the extension in `sort_key` (after the dot), if any.
     ext_start: Option<usize>,
+    /// Set in a branch view for files below its root.
+    folder: Option<Arc<Folder>>,
 }
 
 impl Entry {
@@ -62,6 +82,43 @@ impl Entry {
             attributes,
             sort_key,
             ext_start,
+            folder: None,
+        }
+    }
+
+    /// The same entry as part of a branch view.
+    pub fn in_folder(mut self, folder: Arc<Folder>) -> Self {
+        self.folder = Some(folder);
+        self
+    }
+
+    /// Where the entry is, from the panel's location. Use this, not the
+    /// name, to reach the file.
+    pub fn path(&self) -> PathBuf {
+        match &self.folder {
+            Some(folder) => folder.path.join(&self.name),
+            None => PathBuf::from(&self.name),
+        }
+    }
+
+    /// The entry's folder below the panel's location; empty when it is
+    /// directly in it.
+    pub fn folder(&self) -> Cow<'_, str> {
+        self.folder
+            .as_ref()
+            .map_or(Cow::Borrowed(""), |f| f.path.to_string_lossy())
+    }
+
+    /// Case-folded [`Entry::folder`], for sorting.
+    pub fn folder_key(&self) -> &str {
+        self.folder.as_ref().map_or("", |f| &f.key)
+    }
+
+    /// Case-folded [`Entry::path`]: tells entries of one panel apart.
+    pub fn key(&self) -> Cow<'_, str> {
+        match &self.folder {
+            Some(folder) => Cow::Owned(format!("{}{MAIN_SEPARATOR}{}", folder.key, self.sort_key)),
+            None => Cow::Borrowed(&self.sort_key),
         }
     }
 
@@ -90,7 +147,7 @@ impl Entry {
         self.attributes
     }
 
-    /// Case-folded name used for sorting and identity comparisons in views.
+    /// Case-folded name used for sorting.
     pub fn sort_key(&self) -> &str {
         &self.sort_key
     }

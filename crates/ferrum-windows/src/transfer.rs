@@ -1,0 +1,1496 @@
+//! F5 copy and F6 move: one window per operation that goes from the
+//! question to the report.
+//!
+//! 1. Ask where to, with the options.
+//! 2. Plan on a worker thread. Nothing is written yet.
+//! 3. Review, only when something is already there or was refused: one row
+//!    per conflict, each with a decision.
+//! 4. Run the job: progress, and a question for each failure.
+//! 5. Report, only when something did not go as planned.
+//!
+//! Until the job runs the main window is disabled, as under a dialog; after
+//! that the panels can be used. Short jobs never show progress. A rename
+//! starts at step 2 without a window, which appears only when needed.
+//!
+//! Threading contract: everything here runs on the UI thread. Workers leave
+//! a message in the mailbox and post `WM_APP_MAIL`; jobs post `WM_APP_JOB`.
+//! No `RefCell` borrow is held while messages are sent to controls.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use ferrum_core::job::{Answer, Failure, Job, Keep, Options, Report, Verify};
+use ferrum_core::journal::{self, Interrupted, Record};
+use ferrum_core::plan::{
+    self, Choice, Conflict, Destination, Links, NodeKind, Operation, Plan, PlanError, Planner,
+    Refusal, Request, Steps,
+};
+use ferrum_core::text::{group_digits, human_bytes};
+use ferrum_core::{Waker, fileops};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, CreateFontIndirectW, DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK,
+    DeleteObject, DrawTextW, GetDC, HBRUSH, HFONT, HGDIOBJ, ReleaseDC, SelectObject,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    EM_SETSEL, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_TEXT,
+    LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMCOUNT, LVN_GETDISPINFOW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, NMHDR, NMLVDISPINFOW, PBM_SETPOS, PBM_SETRANGE32,
+    WC_BUTTONW, WC_EDITW, WC_LISTVIEWW, WC_STATICW,
+};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_READONLY, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GWL_STYLE,
+    GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW,
+    IsChild, IsDialogMessageW, IsWindowVisible, LoadCursorW, MB_ICONWARNING, MB_OK, MSG,
+    MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW, RegisterClassExW,
+    SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_DPICHANGED, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VSCROLL,
+};
+use windows::core::{HSTRING, PCWSTR, Result, w};
+
+use crate::copy_ops::{WindowsOps, same_volume};
+use crate::format;
+
+/// To the main window: lParam is a `Box<Finished>`.
+pub const WM_APP_TRANSFERRED: u32 = WM_APP + 40;
+/// From a worker: the mailbox has something.
+const WM_APP_MAIL: u32 = WM_APP + 41;
+/// From the job thread: a question or the end.
+const WM_APP_JOB: u32 = WM_APP + 42;
+/// To the main window: lParam is a `Box<Vec<Interrupted>>`.
+pub const WM_APP_INTERRUPTED: u32 = WM_APP + 44;
+/// To itself: destroy the window, outside any of its own methods.
+const WM_APP_GONE: u32 = WM_APP + 43;
+
+const CLASS: PCWSTR = w!("FerrumTransfer");
+const PROGRESS_CLASS: PCWSTR = w!("msctls_progress32");
+const BM_GETCHECK: u32 = 0x00F0;
+const BS_DEFPUSHBUTTON: u32 = 0x0001;
+const BS_AUTOCHECKBOX: u32 = 0x0003;
+const SS_NOPREFIX: u32 = 0x0080;
+const SS_EDITCONTROL: u32 = 0x2000;
+
+const TICK: usize = 1;
+const TICK_MS: u32 = 100;
+/// Work shorter than this never shows progress.
+const QUIET: Duration = Duration::from_millis(400);
+/// After a question takes the focus, keys meant for the panels are ignored
+/// for this long.
+const GUARD: Duration = Duration::from_millis(600);
+/// Steps of the progress bar.
+const BAR: u64 = 1000;
+
+const ID_OK: u16 = 1;
+const ID_CANCEL: u16 = 2;
+const ID_LABEL: u16 = 100;
+const ID_TARGET: u16 = 101;
+const ID_VERIFY: u16 = 102;
+const ID_LINKS: u16 = 103;
+const ID_PERMISSIONS: u16 = 105;
+const ID_STORAGE: u16 = 106;
+const ID_HARD_LINKS: u16 = 107;
+const ID_LIST: u16 = 104;
+const ID_PATHS: u16 = 108;
+const ID_USE_PATHS: u16 = 114;
+const ID_OVERWRITE: u16 = 110;
+const ID_OLDER: u16 = 111;
+const ID_SKIP: u16 = 112;
+const ID_BOTH: u16 = 113;
+const ID_BAR: u16 = 120;
+const ID_DETAIL: u16 = 121;
+const ID_REPORT: u16 = 122;
+const ID_RETRY: u16 = 130;
+const ID_PASS: u16 = 131;
+const ID_PASS_ALL: u16 = 132;
+
+const COLUMNS: [(&str, i32); 4] = [
+    ("Already there", 250),
+    ("New", 165),
+    ("Existing", 165),
+    ("What to do", 110),
+];
+
+/// Tells the main window which panels to refresh after a job.
+#[derive(Debug)]
+pub struct Finished {
+    pub folder: PathBuf,
+    pub target: PathBuf,
+    /// All sources, which may be gone now.
+    pub names: Vec<OsString>,
+    /// Sources that were dealt with completely.
+    pub done: Vec<OsString>,
+    /// The new name, when a single item was renamed in its folder.
+    pub renamed: Option<OsString>,
+}
+
+/// The sources of a transfer.
+#[derive(Debug, Clone)]
+pub struct Sources {
+    pub operation: Operation,
+    pub folder: PathBuf,
+    /// Names in the folder, or paths below it.
+    pub names: Vec<OsString>,
+    /// They come from a list that does not have every file.
+    pub incomplete: bool,
+}
+
+impl Sources {
+    fn has_paths(&self) -> bool {
+        self.names
+            .iter()
+            .any(|n| Path::new(n).components().count() > 1)
+    }
+}
+
+/// Added to questions about files from an unfinished branch view or search.
+pub const INCOMPLETE: &str = "\n\nThis list is incomplete. Only the files listed at this \
+                              moment are included.";
+
+/// Where running jobs keep their records.
+static JOURNALS: OnceLock<PathBuf> = OnceLock::new();
+
+thread_local! {
+    static OPEN: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+enum Mail {
+    Planned(std::result::Result<Plan, PlanError>),
+    Ready(std::result::Result<Steps, String>),
+}
+
+struct Review {
+    plan: Plan,
+    conflicts: Vec<Conflict>,
+    choices: Vec<Option<Choice>>,
+}
+
+enum Phase {
+    Ask,
+    /// Planning, or turning the plan into steps.
+    Working,
+    Review(Review),
+    Running(Job),
+    Report,
+}
+
+/// What the window shows. Follows the phase, but waits for `QUIET`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    None,
+    Ask,
+    Progress,
+    Question,
+    Review,
+    Report,
+}
+
+struct Transfer {
+    hwnd: HWND,
+    main: HWND,
+    separator: String,
+    sources: Sources,
+    /// Where the items go, for refreshing and the progress text.
+    target: RefCell<PathBuf>,
+    renamed: RefCell<Option<OsString>>,
+    phase: RefCell<Phase>,
+    page: Cell<Page>,
+    options: Cell<Options>,
+    /// What was planned last, to plan it again with paths kept.
+    request: RefCell<Option<Request>>,
+    /// The review offers to keep paths.
+    same_names: Cell<bool>,
+    mailbox: Arc<Mutex<Option<Mail>>>,
+    cancel: Arc<AtomicBool>,
+    /// When the work began that may show progress.
+    since: Cell<Instant>,
+    guard: Cell<Option<Instant>>,
+    /// This window disabled the main window.
+    modal: Cell<bool>,
+    font: Cell<HFONT>,
+    last_focus: Cell<Option<HWND>>,
+    controls: Vec<(u16, HWND)>,
+}
+
+pub fn register_class() -> Result<()> {
+    // SAFETY: a null module name returns the running executable's handle.
+    let instance = unsafe { GetModuleHandleW(None)? };
+    let class = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(window_proc),
+        hInstance: instance.into(),
+        // SAFETY: loads a predefined system cursor.
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+        hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _),
+        lpszClassName: CLASS,
+        ..Default::default()
+    };
+    // SAFETY: `class` and the static class name outlive the call.
+    if unsafe { RegisterClassExW(&class) } == 0 {
+        return Err(windows::core::Error::from_thread());
+    }
+    Ok(())
+}
+
+/// Sets where jobs keep their records, and looks there, on a thread, for
+/// jobs that a crash cut short. Any are posted to `main`.
+pub fn find_interrupted(main: HWND, dir: PathBuf) {
+    let _ = JOURNALS.set(dir.clone());
+    let target = main.0 as usize;
+    // Without the thread the records stay for the next start.
+    let _ = std::thread::Builder::new()
+        .name("interrupted-jobs".to_owned())
+        .spawn(move || {
+            let found = journal::interrupted(&dir);
+            if found.is_empty() {
+                return;
+            }
+            let raw = Box::into_raw(Box::new(found));
+            // SAFETY: on success the main window takes ownership of the box;
+            // on failure it is reclaimed here.
+            unsafe {
+                let sent = PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    WM_APP_INTERRUPTED,
+                    WPARAM(0),
+                    LPARAM(raw as isize),
+                );
+                if sent.is_err() {
+                    drop(Box::from_raw(raw));
+                }
+            }
+        });
+}
+
+/// Where running jobs keep their records.
+pub fn records() -> Option<PathBuf> {
+    JOURNALS.get().cloned()
+}
+
+/// The question about an interrupted job's temporary files; empty when it
+/// left none.
+pub fn temporary_question(job: &Interrupted) -> String {
+    if job.temporary.is_empty() {
+        return String::new();
+    }
+    let mut text = "\n\nDelete the unfinished copy it left?".to_owned();
+    for path in &job.temporary {
+        text.push_str(&format!("\n{}", path.display()));
+    }
+    text
+}
+
+/// Asks where to copy or move `sources`, offering `suggested`.
+pub fn ask(main: HWND, separator: &str, sources: Sources, suggested: &str) -> Result<()> {
+    let transfer = create(main, separator, sources)?;
+    set_text(transfer.control(ID_TARGET), suggested);
+    transfer.set_modal(true);
+    transfer.show(Page::Ask);
+    Ok(())
+}
+
+/// Starts without asking, for a rename.
+pub fn start(main: HWND, separator: &str, sources: Sources, to: Destination) -> Result<()> {
+    create(main, separator, sources)?.begin(to, Links::Keep);
+    Ok(())
+}
+
+/// Gives these windows their dialog keys; `true` means the message was
+/// handled. Call for every message before translating it.
+pub fn translate(msg: &MSG) -> bool {
+    let open = OPEN.with_borrow(Clone::clone);
+    // SAFETY: `msg` came from GetMessageW; only messages for a visible live
+    // window of this thread, or its children, are taken.
+    open.into_iter().any(|hwnd| unsafe {
+        IsWindowVisible(hwnd).as_bool()
+            && (hwnd == msg.hwnd || IsChild(hwnd, msg.hwnd).as_bool())
+            && IsDialogMessageW(hwnd, msg).as_bool()
+    })
+}
+
+/// Whether a job is running (or about to).
+pub fn running() -> bool {
+    each(|t| matches!(*t.phase.borrow(), Phase::Running(_) | Phase::Working))
+        .into_iter()
+        .any(|busy| busy)
+}
+
+/// Stops every job. They end soon after, and say so to the main window.
+pub fn cancel_all() {
+    each(Transfer::stop);
+}
+
+/// Stops every job and waits, but not for long: Windows is shutting down.
+pub fn cancel_and_wait(limit: Duration) {
+    cancel_all();
+    let until = Instant::now() + limit;
+    let busy = || {
+        each(|t| matches!(&*t.phase.borrow(), Phase::Running(job) if job.report().is_none()))
+            .into_iter()
+            .any(|busy| busy)
+    };
+    while busy() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn each<T>(call: impl Fn(&Transfer) -> T) -> Vec<T> {
+    let open = OPEN.with_borrow(Clone::clone);
+    open.into_iter().filter_map(transfer_of).map(call).collect()
+}
+
+fn create<'a>(main: HWND, separator: &str, sources: Sources) -> Result<&'a Transfer> {
+    // SAFETY: a null module name returns the running executable's handle.
+    let instance = unsafe { GetModuleHandleW(None)? };
+    let title = match sources.operation {
+        Operation::Copy => w!("Copy"),
+        Operation::Move => w!("Move"),
+    };
+    // SAFETY: the class is registered; strings outlive the calls; children
+    // are created on the window made here.
+    let (hwnd, controls) = unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            CLASS,
+            title,
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            0,
+            0,
+            0,
+            0,
+            Some(main),
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        let text = SS_NOPREFIX | SS_EDITCONTROL;
+        let tab = WS_TABSTOP.0;
+        let check = tab | BS_AUTOCHECKBOX;
+        let report = tab | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32;
+        let list = tab | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS;
+        let ok = tab | BS_DEFPUSHBUTTON;
+        let edit = tab | ES_AUTOHSCROLL as u32;
+        // In tab order.
+        let specs: [(u16, PCWSTR, PCWSTR, u32); 23] = [
+            (ID_LABEL, WC_STATICW, w!(""), text),
+            (ID_TARGET, WC_EDITW, w!(""), edit),
+            (ID_PATHS, WC_BUTTONW, w!("Keep relative &folders"), check),
+            (
+                ID_VERIFY,
+                WC_BUTTONW,
+                w!("&Compare contents after copying"),
+                check,
+            ),
+            (
+                ID_LINKS,
+                WC_BUTTONW,
+                w!("&Leave out junctions and symbolic links"),
+                check,
+            ),
+            (
+                ID_PERMISSIONS,
+                WC_BUTTONW,
+                w!("Keep &permissions set on the items themselves"),
+                check,
+            ),
+            (
+                ID_STORAGE,
+                WC_BUTTONW,
+                w!("Keep &sparse and compressed files so"),
+                check,
+            ),
+            (
+                ID_HARD_LINKS,
+                WC_BUTTONW,
+                w!("Keep &hard links between copied files"),
+                check,
+            ),
+            (ID_LIST, WC_LISTVIEWW, w!(""), list),
+            (ID_OVERWRITE, WC_BUTTONW, w!("&Overwrite"), tab),
+            (ID_OLDER, WC_BUTTONW, w!("Overwrite ol&der"), tab),
+            (ID_SKIP, WC_BUTTONW, w!("&Skip"), tab),
+            (ID_BOTH, WC_BUTTONW, w!("&Keep both"), tab),
+            (ID_USE_PATHS, WC_BUTTONW, w!("Keep &folders"), tab),
+            (ID_BAR, PROGRESS_CLASS, w!(""), 0),
+            (ID_DETAIL, WC_STATICW, w!(""), text),
+            (ID_REPORT, WC_EDITW, w!(""), report),
+            (ID_RETRY, WC_BUTTONW, w!("&Retry"), tab),
+            (ID_PASS, WC_BUTTONW, w!("&Skip"), tab),
+            (ID_PASS_ALL, WC_BUTTONW, w!("Skip &all"), tab),
+            (ID_OK, WC_BUTTONW, w!("OK"), ok),
+            (ID_CANCEL, WC_BUTTONW, w!("Cancel"), tab),
+            (0, WC_STATICW, w!(""), 0),
+        ];
+        let mut controls = Vec::new();
+        for (id, class, caption, style) in specs {
+            let edge = matches!(id, ID_TARGET | ID_LIST | ID_REPORT);
+            let control = CreateWindowExW(
+                if edge {
+                    WS_EX_CLIENTEDGE
+                } else {
+                    WINDOW_EX_STYLE::default()
+                },
+                class,
+                caption,
+                WS_CHILD | WINDOW_STYLE(style),
+                0,
+                0,
+                0,
+                0,
+                Some(hwnd),
+                Some(HMENU(usize::from(id) as *mut _)),
+                Some(instance.into()),
+                None,
+            )?;
+            controls.push((id, control));
+        }
+        (hwnd, controls)
+    };
+    let transfer = Box::new(Transfer {
+        hwnd,
+        main,
+        separator: separator.to_owned(),
+        target: RefCell::new(sources.folder.clone()),
+        sources,
+        renamed: RefCell::new(None),
+        phase: RefCell::new(Phase::Ask),
+        page: Cell::new(Page::None),
+        options: Cell::new(Options::default()),
+        request: RefCell::new(None),
+        same_names: Cell::new(false),
+        mailbox: Arc::default(),
+        cancel: Arc::default(),
+        since: Cell::new(Instant::now()),
+        guard: Cell::new(None),
+        modal: Cell::new(false),
+        font: Cell::new(HFONT::default()),
+        last_focus: Cell::new(None),
+        controls,
+    });
+    // SAFETY: the pointer stays valid until WM_NCDESTROY takes it back,
+    // which only happens from the message loop (WM_APP_GONE), never while a
+    // caller of this function uses the reference.
+    let transfer = unsafe {
+        let raw = Box::into_raw(transfer);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        &*raw
+    };
+    OPEN.with_borrow_mut(|open| open.push(hwnd));
+    transfer.fill_columns();
+    transfer.update_font();
+    Ok(transfer)
+}
+
+fn transfer_of<'a>(hwnd: HWND) -> Option<&'a Transfer> {
+    // SAFETY: zero, or the pointer stored by `create`, valid until
+    // WM_NCDESTROY clears it.
+    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Transfer).as_ref() }
+}
+
+extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_APP_GONE => {
+            // SAFETY: destroys this thread's window.
+            let _ = unsafe { DestroyWindow(hwnd) };
+            return LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            OPEN.with_borrow_mut(|open| open.retain(|&h| h != hwnd));
+            // SAFETY: takes back the box stored by `create`; nothing else
+            // refers to it once the userdata is cleared. Dropping it stops
+            // the planner and the job.
+            unsafe {
+                let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Transfer;
+                if !ptr.is_null() {
+                    let transfer = Box::from_raw(ptr);
+                    transfer.cancel.store(true, Ordering::Relaxed);
+                    let _ = DeleteObject(HGDIOBJ(transfer.font.get().0));
+                }
+            }
+        }
+        _ => {}
+    }
+    let handled = transfer_of(hwnd).and_then(|t| t.handle(msg, wparam, lparam));
+    // SAFETY: forwards unhandled messages to the default procedure.
+    handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+}
+
+fn set_text(hwnd: HWND, text: &str) {
+    // SAFETY: sets the text of a live window; the string outlives the call.
+    let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(text)) };
+}
+
+fn enable(hwnd: HWND, on: bool) {
+    // SAFETY: enables or disables a live window of this thread.
+    let _ = unsafe { EnableWindow(hwnd, on) };
+}
+
+fn focus(hwnd: HWND) {
+    // SAFETY: focuses a live window of this thread.
+    let _ = unsafe { SetFocus(Some(hwnd)) };
+}
+
+/// Lets a waiting thread put `mail` where the window finds it.
+fn deliver(target: usize, mailbox: &Mutex<Option<Mail>>, mail: Mail) {
+    *mailbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(mail);
+    post(target, WM_APP_MAIL);
+}
+
+fn post(target: usize, message: u32) {
+    // SAFETY: posting to a destroyed window fails harmlessly.
+    let _ = unsafe { PostMessageW(Some(HWND(target as *mut _)), message, WPARAM(0), LPARAM(0)) };
+}
+
+fn describe(kind: NodeKind, stamp: plan::Stamp) -> String {
+    let what = match kind {
+        NodeKind::File => human_bytes(stamp.size),
+        NodeKind::Folder => "folder".to_owned(),
+        NodeKind::Link => "link".to_owned(),
+    };
+    match stamp.modified {
+        Some(time) => format!("{}  {what}", format::date_time(time)),
+        None => what,
+    }
+}
+
+fn refusals(refused: &[Refusal]) -> String {
+    const SHOWN: usize = 8;
+    let mut text = String::new();
+    for refusal in refused.iter().take(SHOWN) {
+        text.push_str(&format!("\n{}: {}", refusal.path.display(), refusal.reason));
+    }
+    if refused.len() > SHOWN {
+        text.push_str(&format!("\nand {} more", refused.len() - SHOWN));
+    }
+    text
+}
+
+impl Transfer {
+    fn handle(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_COMMAND if wparam.0 >> 16 == 0 => {
+                if self
+                    .guard
+                    .get()
+                    .is_none_or(|since| since.elapsed() >= GUARD)
+                {
+                    self.command((wparam.0 & 0xFFFF) as u16);
+                }
+            }
+            WM_CLOSE => self.command(ID_CANCEL),
+            WM_APP_MAIL => {
+                let mail = self
+                    .mailbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                match mail {
+                    Some(Mail::Planned(result)) => self.planned(result),
+                    Some(Mail::Ready(result)) => self.ready(result),
+                    None => {}
+                }
+            }
+            WM_APP_JOB => self.on_job(),
+            WM_TIMER if wparam.0 == TICK => self.tick(),
+            // Like a dialog: the focus comes back to the control that had it.
+            WM_ACTIVATE => {
+                // SAFETY: focus calls on this thread's windows.
+                unsafe {
+                    if wparam.0 & 0xFFFF == 0 {
+                        let focused = GetFocus();
+                        if IsChild(self.hwnd, focused).as_bool() {
+                            self.last_focus.set(Some(focused));
+                        }
+                    } else if let Some(target) = self.last_focus.get()
+                        && IsWindowVisible(target).as_bool()
+                    {
+                        let _ = SetFocus(Some(target));
+                    }
+                }
+            }
+            WM_NOTIFY => {
+                // SAFETY: WM_NOTIFY's lParam points to an NMHDR.
+                let header = unsafe { &*(lparam.0 as *const NMHDR) };
+                if header.code != LVN_GETDISPINFOW {
+                    return None;
+                }
+                // SAFETY: for LVN_GETDISPINFOW lParam is an NMLVDISPINFOW
+                // that the list owns for this call.
+                self.fill_row(unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) });
+            }
+            WM_DPICHANGED => {
+                self.update_font();
+                self.layout(self.page.get());
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    fn command(&self, id: u16) {
+        match (self.page.get(), id) {
+            (Page::Ask, ID_OK) => self.accept(),
+            // Accepted already; the plan is on its way.
+            (Page::Review, ID_OK) => self.proceed(),
+            (Page::Review, ID_OVERWRITE) => self.choose(Choice::Overwrite),
+            (Page::Review, ID_OLDER) => self.choose(Choice::OverwriteOlder),
+            (Page::Review, ID_SKIP) => self.choose(Choice::Skip),
+            (Page::Review, ID_USE_PATHS) => self.use_paths(),
+            (Page::Review, ID_BOTH) => self.choose(Choice::KeepBoth),
+            // Enter: Retry is the default.
+            (Page::Question, ID_RETRY | ID_OK) => self.answer(Answer::Retry),
+            (Page::Question, ID_PASS) => self.answer(Answer::Skip),
+            (Page::Question, ID_PASS_ALL) => self.answer(Answer::SkipAll),
+            (Page::Report, ID_OK | ID_CANCEL) => self.close(),
+            (_, ID_CANCEL) => {
+                self.stop();
+                let running = matches!(*self.phase.borrow(), Phase::Running(_));
+                if running {
+                    set_text(self.control(ID_LABEL), "Stopping...");
+                    enable(self.control(ID_CANCEL), false);
+                } else {
+                    self.close();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn stop(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Phase::Running(job) = &*self.phase.borrow() {
+            job.cancel();
+        }
+    }
+
+    /// Hides the window, gives the main window back and destroys this one
+    /// from the message loop.
+    fn close(&self) {
+        // Enabled first, or Windows would activate another program.
+        self.set_modal(false);
+        self.page.set(Page::None);
+        // SAFETY: calls on live windows of this thread.
+        unsafe {
+            if GetForegroundWindow() == self.hwnd {
+                let _ = SetForegroundWindow(self.main);
+            }
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        post(self.hwnd.0 as usize, WM_APP_GONE);
+    }
+
+    fn set_modal(&self, on: bool) {
+        if self.modal.replace(on) != on {
+            enable(self.main, !on);
+        }
+    }
+
+    fn accept(&self) {
+        if !matches!(*self.phase.borrow(), Phase::Ask) {
+            return;
+        }
+        let edit = self.control(ID_TARGET);
+        let typed = crate::app::expand_environment(&crate::panel_view::window_text(edit));
+        match plan::destination(&self.sources.folder, &self.sources.names, &typed) {
+            Ok(to) => {
+                let verify = if self.checked(ID_VERIFY) {
+                    Verify::Contents
+                } else {
+                    Verify::SizeAndTime
+                };
+                let keep = Keep {
+                    permissions: self.checked(ID_PERMISSIONS),
+                    storage: self.checked(ID_STORAGE),
+                    hard_links: self.checked(ID_HARD_LINKS),
+                };
+                self.options.set(Options { verify, keep });
+                let links = if self.checked(ID_LINKS) {
+                    Links::Skip
+                } else {
+                    Links::Keep
+                };
+                self.begin(to, links);
+            }
+            Err(message) => {
+                self.warn(&message);
+                focus(edit);
+            }
+        }
+    }
+
+    fn warn(&self, message: &str) {
+        // SAFETY: owner and strings are valid for the call.
+        unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                &HSTRING::from(message),
+                &HSTRING::from(ferrum_core::APP_NAME),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+
+    /// Plans on a worker thread.
+    fn begin(&self, to: Destination, links: Links) {
+        match &to {
+            Destination::Folder(folder) => *self.target.borrow_mut() = folder.clone(),
+            Destination::As(path) => {
+                if let Some(folder) = path.parent() {
+                    *self.target.borrow_mut() = folder.to_path_buf();
+                    if folder == self.sources.folder {
+                        *self.renamed.borrow_mut() = path.file_name().map(OsString::from);
+                    }
+                }
+            }
+        }
+        let request = Request {
+            operation: self.sources.operation,
+            folder: self.sources.folder.clone(),
+            names: self.sources.names.clone(),
+            keep_paths: self.checked(ID_PATHS),
+            destination: to,
+            links,
+        };
+        self.plan(request);
+    }
+
+    /// Plans again so that files with the same name do not collide.
+    fn use_paths(&self) {
+        let Some(mut request) = self.request.take() else {
+            return;
+        };
+        request.keep_paths = true;
+        self.plan(request);
+    }
+
+    fn plan(&self, request: Request) {
+        *self.request.borrow_mut() = Some(request.clone());
+        let cancel = self.cancel.clone();
+        self.work(move || {
+            let planner = Planner {
+                enumerator: &WindowsOps,
+                same_volume: &same_volume,
+                cancel: &cancel,
+            };
+            Mail::Planned(planner.plan(&request))
+        });
+    }
+
+    fn work(&self, call: impl FnOnce() -> Mail + Send + 'static) {
+        *self.phase.borrow_mut() = Phase::Working;
+        self.since.set(Instant::now());
+        enable(self.control(ID_OK), false);
+        // SAFETY: a timer of this live window; it ends with the window.
+        unsafe { SetTimer(Some(self.hwnd), TICK, TICK_MS, None) };
+        let (target, mailbox) = (self.hwnd.0 as usize, self.mailbox.clone());
+        let spawned = std::thread::Builder::new()
+            .name("transfer-plan".to_owned())
+            .spawn(move || deliver(target, &mailbox, call()));
+        if let Err(error) = spawned {
+            self.report(&format!("Could not start: {error}"));
+        }
+    }
+
+    fn planned(&self, result: std::result::Result<Plan, PlanError>) {
+        let plan = match result {
+            Ok(plan) => plan,
+            Err(PlanError::Cancelled) => return self.close(),
+            Err(PlanError::Destination(message)) => return self.report(&message),
+        };
+        let refused = refusals(plan.refused());
+        self.same_names.set(
+            plan.has_same_names()
+                && self.sources.has_paths()
+                && self.request.borrow().as_ref().is_some_and(|r| {
+                    !r.keep_paths && matches!(r.destination, Destination::Folder(_))
+                }),
+        );
+        if plan.is_empty() {
+            return self.report(&format!("Nothing was done.\n{refused}"));
+        }
+        let conflicts: Vec<Conflict> = plan.conflicts().collect();
+        if conflicts.is_empty() && refused.is_empty() {
+            return self.prepare(plan);
+        }
+        let mut text = String::new();
+        if !refused.is_empty() {
+            text.push_str(&format!("These items will be left out:{refused}"));
+            if self.same_names.get() {
+                text.push_str(
+                    "\n\nFiles from different folders have the same name. \
+                     \"Keep folders\" copies them with their folders instead.",
+                );
+            }
+        }
+        if !conflicts.is_empty() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            let count = group_digits(conflicts.len() as u64, &self.separator);
+            let items = if conflicts.len() == 1 {
+                "item"
+            } else {
+                "items"
+            };
+            text.push_str(&format!(
+                "{count} {items} already in {}\nDecide for the selected rows, or for all when \
+                 none is selected.",
+                plan.target().display()
+            ));
+        }
+        set_text(self.control(ID_LABEL), &text);
+        let count = conflicts.len();
+        let overwrite = conflicts.iter().any(Conflict::can_overwrite);
+        *self.phase.borrow_mut() = Phase::Review(Review {
+            plan,
+            choices: vec![None; count],
+            conflicts,
+        });
+        self.send(ID_LIST, LVM_SETITEMCOUNT, count, 0);
+        for id in [ID_OVERWRITE, ID_OLDER] {
+            enable(self.control(id), overwrite);
+        }
+        enable(self.control(ID_OK), count == 0);
+        self.set_modal(true);
+        self.show(Page::Review);
+    }
+
+    /// Applies a decision to the selected rows, or to all.
+    fn choose(&self, choice: Choice) {
+        let mut rows = Vec::new();
+        let mut row = -1isize;
+        loop {
+            row = self.send(
+                ID_LIST,
+                LVM_GETNEXTITEM,
+                row as usize,
+                LVNI_SELECTED as isize,
+            );
+            match usize::try_from(row) {
+                Ok(index) => rows.push(index),
+                Err(_) => break,
+            }
+        }
+        let done = {
+            let mut phase = self.phase.borrow_mut();
+            let Phase::Review(review) = &mut *phase else {
+                return;
+            };
+            if rows.is_empty() {
+                rows = (0..review.conflicts.len()).collect();
+            }
+            for row in rows {
+                if let Some(conflict) = review.conflicts.get(row)
+                    && review.plan.decide(conflict.id, choice)
+                {
+                    review.choices[row] = Some(choice);
+                }
+            }
+            review.choices.iter().all(Option::is_some)
+        };
+        // SAFETY: repaints the live list.
+        let _ = unsafe {
+            windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.control(ID_LIST)), None, false)
+        };
+        enable(self.control(ID_OK), done);
+        if done {
+            focus(self.control(ID_OK));
+        }
+    }
+
+    fn proceed(&self) {
+        // SAFETY: reads the state of a live button.
+        if !unsafe { IsWindowEnabled(self.control(ID_OK)) }.as_bool() {
+            return;
+        }
+        let phase = self.phase.replace(Phase::Working);
+        match phase {
+            Phase::Review(review) => self.prepare(review.plan),
+            other => {
+                *self.phase.borrow_mut() = other;
+            }
+        }
+    }
+
+    /// Turns the decided plan into steps; looks up free names on the disk.
+    fn prepare(&self, plan: Plan) {
+        self.work(move || Mail::Ready(plan.steps(&WindowsOps).map_err(|e| e.to_string())));
+    }
+
+    fn ready(&self, result: std::result::Result<Steps, String>) {
+        if self.cancel.load(Ordering::Relaxed) {
+            return self.close();
+        }
+        let started = result.and_then(|steps| {
+            if steps.steps.is_empty() {
+                return Ok(None);
+            }
+            let target = self.hwnd.0 as usize;
+            let waker: Waker = Arc::new(move || post(target, WM_APP_JOB));
+            let record = JOURNALS.get().map(|dir| Record {
+                dir: dir.clone(),
+                task: self.sources.operation.into(),
+                from: self.sources.folder.clone(),
+                to: self.target.borrow().clone(),
+            });
+            Job::start(
+                steps,
+                Arc::new(WindowsOps),
+                self.options.get(),
+                record,
+                waker,
+            )
+            .map(Some)
+            .map_err(|e| e.to_string())
+        });
+        match started {
+            Ok(Some(job)) => {
+                *self.phase.borrow_mut() = Phase::Running(job);
+                self.since.set(Instant::now());
+                self.set_modal(false);
+            }
+            // Everything was skipped.
+            Ok(None) => self.close(),
+            Err(error) => self.report(&format!("Could not start: {error}")),
+        }
+    }
+
+    fn on_job(&self) {
+        let (question, report) = match &*self.phase.borrow() {
+            Phase::Running(job) => (job.question(), job.report()),
+            _ => return,
+        };
+        if let Some(report) = report {
+            self.finished(&report);
+        } else if let Some(failure) = question {
+            self.question(&failure);
+        }
+    }
+
+    fn question(&self, failure: &Failure) {
+        let path = failure.source.as_ref().unwrap_or(&failure.target);
+        set_text(
+            self.control(ID_LABEL),
+            &format!("{}\n\n{}", path.display(), failure.error),
+        );
+        self.guard.set(None);
+        // SAFETY: reads which window has the input.
+        if unsafe { GetForegroundWindow() } == self.main {
+            self.guard.set(Some(Instant::now()));
+        }
+        self.show(Page::Question);
+    }
+
+    fn answer(&self, answer: Answer) {
+        if let Phase::Running(job) = &*self.phase.borrow() {
+            job.answer(answer);
+        }
+        self.since.set(Instant::now());
+        self.show(Page::Progress);
+    }
+
+    fn finished(&self, report: &Report) {
+        let clean = report.failed.is_empty() && report.kept.is_empty() && !report.cancelled;
+        let finished = Box::new(Finished {
+            folder: self.sources.folder.clone(),
+            target: self.target.borrow().clone(),
+            names: self.sources.names.clone(),
+            done: if clean {
+                self.sources.names.clone()
+            } else {
+                Vec::new()
+            },
+            renamed: self.renamed.borrow_mut().take().filter(|_| clean),
+        });
+        let nothing = report.done == Default::default();
+        if report.is_clean() || (report.cancelled && nothing && report.leftovers.is_empty()) {
+            self.phase.replace(Phase::Report);
+            self.close();
+        } else {
+            self.report(&report.text());
+        }
+        let raw = Box::into_raw(finished);
+        // SAFETY: on success the main window takes ownership of the box; on
+        // failure it is reclaimed here.
+        unsafe {
+            let sent = PostMessageW(
+                Some(self.main),
+                WM_APP_TRANSFERRED,
+                WPARAM(0),
+                LPARAM(raw as isize),
+            );
+            if sent.is_err() {
+                drop(Box::from_raw(raw));
+            }
+        }
+    }
+
+    fn report(&self, text: &str) {
+        self.phase.replace(Phase::Report);
+        set_text(self.control(ID_REPORT), &text.replace('\n', "\r\n"));
+        enable(self.control(ID_OK), true);
+        self.show(Page::Report);
+    }
+
+    fn tick(&self) {
+        let working = match &*self.phase.borrow() {
+            Phase::Working => true,
+            Phase::Running(job) if job.report().is_none() && job.question().is_none() => false,
+            _ => return,
+        };
+        if self.page.get() != Page::Progress {
+            if self.since.get().elapsed() < QUIET {
+                return;
+            }
+            self.show(Page::Progress);
+        }
+        if working {
+            set_text(self.control(ID_LABEL), "Looking at the files...");
+            return;
+        }
+        self.show_progress();
+    }
+
+    fn show_progress(&self) {
+        let (progress, totals, steps) = match &*self.phase.borrow() {
+            Phase::Running(job) => (job.progress(), job.totals(), job.step_count()),
+            _ => return,
+        };
+        let bytes = progress.bytes + progress.current_bytes;
+        let share = (bytes * BAR)
+            .checked_div(totals.bytes)
+            .unwrap_or_else(|| progress.steps as u64 * BAR / steps.max(1) as u64);
+        self.send(ID_BAR, PBM_SETPOS, share.min(BAR) as usize, 0);
+        let detail = if totals.bytes > 0 {
+            let rate = bytes as f64 / self.since.get().elapsed().as_secs_f64().max(0.001);
+            format!(
+                "{} of {}, {}/s",
+                human_bytes(bytes),
+                human_bytes(totals.bytes),
+                human_bytes(rate as u64)
+            )
+        } else {
+            format!(
+                "{} of {}",
+                group_digits(progress.steps as u64, &self.separator),
+                group_digits(steps as u64, &self.separator)
+            )
+        };
+        set_text(self.control(ID_DETAIL), &detail);
+        if !self.cancel.load(Ordering::Relaxed) {
+            let name = progress.current.file_name().unwrap_or_default();
+            set_text(
+                self.control(ID_LABEL),
+                &format!(
+                    "To {}\n{}",
+                    self.target.borrow().display(),
+                    name.to_string_lossy()
+                ),
+            );
+        }
+    }
+
+    // ----- Window ----------------------------------------------------------
+
+    /// Switches to a page, sizes the window for it and focuses its first
+    /// field.
+    fn show(&self, page: Page) {
+        // SAFETY: reads window state of this thread.
+        let (visible, front) =
+            unsafe { (IsWindowVisible(self.hwnd).as_bool(), GetForegroundWindow()) };
+        self.page.set(page);
+        let verb = match self.sources.operation {
+            Operation::Copy => "Copy",
+            Operation::Move => "Move",
+        };
+        let ok = match page {
+            Page::Ask => {
+                let what = fileops::describe(&self.sources.names);
+                let note = if self.sources.incomplete {
+                    INCOMPLETE
+                } else {
+                    ""
+                };
+                set_text(self.control(ID_LABEL), &format!("{verb} {what}{note}\nto:"));
+                verb
+            }
+            Page::Review => "Continue",
+            _ => "Close",
+        };
+        set_text(self.control(ID_OK), ok);
+        let stop = matches!(page, Page::Question | Page::Progress);
+        set_text(
+            self.control(ID_CANCEL),
+            if stop { "Stop" } else { "Cancel" },
+        );
+        enable(self.control(ID_CANCEL), true);
+        self.layout(page);
+        if !visible {
+            self.center();
+        }
+        let first = match page {
+            Page::Ask => ID_TARGET,
+            Page::Review if self.send(ID_LIST, LVM_GETITEMCOUNT, 0, 0) == 0 => ID_OK,
+            Page::Review => ID_LIST,
+            Page::Question => ID_RETRY,
+            Page::Report => ID_OK,
+            Page::Progress | Page::None => ID_CANCEL,
+        };
+        let first = self.control(first);
+        self.last_focus.set(Some(first));
+        // Progress must not take the keyboard from whoever has it.
+        let take = page != Page::Progress && (front == self.main || front == self.hwnd);
+        // SAFETY: shows, raises and focuses this thread's live windows.
+        unsafe {
+            if take || page == Page::Ask {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(self.hwnd);
+                let _ = SetFocus(Some(first));
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+                if front == self.hwnd {
+                    let _ = SetFocus(Some(first));
+                } else if page != Page::Progress {
+                    // Working elsewhere: ask for attention instead.
+                    let _ = FlashWindowEx(&FLASHWINFO {
+                        cbSize: size_of::<FLASHWINFO>() as u32,
+                        hwnd: self.main,
+                        dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                        uCount: 3,
+                        dwTimeout: 0,
+                    });
+                }
+            }
+        }
+        if page == Page::Ask {
+            self.send(ID_TARGET, EM_SETSEL, 0, -1);
+        }
+    }
+
+    fn control(&self, id: u16) -> HWND {
+        self.controls
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map_or(HWND::default(), |(_, control)| *control)
+    }
+
+    fn send(&self, id: u16, msg: u32, wparam: usize, lparam: isize) -> isize {
+        // SAFETY: sends to a live control; messages used here carry plain
+        // values, or pointers that are valid for the call.
+        unsafe {
+            SendMessageW(
+                self.control(id),
+                msg,
+                Some(WPARAM(wparam)),
+                Some(LPARAM(lparam)),
+            )
+        }
+        .0
+    }
+
+    fn checked(&self, id: u16) -> bool {
+        self.send(id, BM_GETCHECK, 0, 0) == 1
+    }
+
+    fn scale(&self, value: i32) -> i32 {
+        // SAFETY: reads the DPI of this live window.
+        value * unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32 / 96
+    }
+
+    fn fill_columns(&self) {
+        let extended = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as usize;
+        self.send(
+            ID_LIST,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            extended,
+            extended as isize,
+        );
+        for (index, (title, width)) in COLUMNS.iter().enumerate() {
+            let mut title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+            let column = LVCOLUMNW {
+                mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
+                fmt: LVCFMT_LEFT,
+                cx: self.scale(*width),
+                pszText: windows::core::PWSTR(title.as_mut_ptr()),
+                iSubItem: index as i32,
+                ..Default::default()
+            };
+            self.send(
+                ID_LIST,
+                LVM_INSERTCOLUMNW,
+                index,
+                (&raw const column) as isize,
+            );
+        }
+        self.send(ID_BAR, PBM_SETRANGE32, 0, BAR as isize);
+    }
+
+    fn fill_row(&self, info: &mut NMLVDISPINFOW) {
+        if (info.item.mask & LVIF_TEXT).0 == 0 || info.item.cchTextMax <= 0 {
+            return;
+        }
+        let Ok(phase) = self.phase.try_borrow() else {
+            return;
+        };
+        let Phase::Review(review) = &*phase else {
+            return;
+        };
+        let row = usize::try_from(info.item.iItem).unwrap_or(usize::MAX);
+        let Some(conflict) = review.conflicts.get(row) else {
+            return;
+        };
+        let text = match info.item.iSubItem {
+            0 => conflict
+                .target
+                .strip_prefix(review.plan.target())
+                .unwrap_or(&conflict.target)
+                .display()
+                .to_string(),
+            1 => describe(conflict.incoming.0, conflict.incoming.1),
+            2 => describe(conflict.existing.0, conflict.existing.1),
+            _ => match review.choices[row] {
+                Some(Choice::Overwrite) => "Overwrite",
+                Some(Choice::OverwriteOlder) => "Overwrite older",
+                Some(Choice::Skip) => "Skip",
+                Some(Choice::KeepBoth) => "Keep both",
+                None => "?",
+            }
+            .to_owned(),
+        };
+        let room = info.item.cchTextMax as usize - 1;
+        let wide: Vec<u16> = text.encode_utf16().take(room).chain([0]).collect();
+        // SAFETY: the list supplies a buffer of `cchTextMax` characters and
+        // at most that many are written.
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), info.item.pszText.0, wide.len());
+        }
+    }
+
+    fn update_font(&self) {
+        let mut metrics = NONCLIENTMETRICSW {
+            cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `metrics` is a correctly sized out-parameter; the font is
+        // owned here and deleted when replaced or when the window goes.
+        unsafe {
+            let _ = SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS.0,
+                metrics.cbSize,
+                Some((&raw mut metrics).cast()),
+                0,
+                GetDpiForWindow(self.hwnd).max(96),
+            );
+            let font = CreateFontIndirectW(&metrics.lfMessageFont);
+            for (id, _) in &self.controls {
+                self.send(*id, WM_SETFONT, font.0 as usize, 1);
+            }
+            let old = self.font.replace(font);
+            if !old.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(old.0));
+            }
+        }
+    }
+
+    /// The height the label needs for its text at `width`.
+    fn label_height(&self, width: i32) -> i32 {
+        let text = crate::panel_view::window_text(self.control(ID_LABEL));
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut rect = RECT {
+            right: width,
+            ..Default::default()
+        };
+        // SAFETY: measures with this window's DC, which is released again
+        // with its old font selected.
+        unsafe {
+            let dc = GetDC(Some(self.hwnd));
+            let old = SelectObject(dc, HGDIOBJ(self.font.get().0));
+            DrawTextW(
+                dc,
+                &mut wide,
+                &mut rect,
+                DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
+            );
+            SelectObject(dc, old);
+            ReleaseDC(Some(self.hwnd), dc);
+        }
+        rect.bottom
+    }
+
+    /// Places the page's controls, hides the others and fits the window.
+    fn layout(&self, page: Page) {
+        let s = |v| self.scale(v);
+        let width = s(if page == Page::Review { 740 } else { 540 });
+        let (margin, gap, row) = (s(12), s(8), s(25));
+        let inner = width - 2 * margin;
+        let mut placed: Vec<(u16, [i32; 4])> = Vec::new();
+        let mut y = margin;
+        let mut full = |id: u16, height: i32, y: &mut i32| {
+            placed.push((id, [margin, *y, inner, height]));
+            *y += height + gap;
+        };
+        if page != Page::Report {
+            // Progress keeps its size while the names change.
+            let height = match page {
+                Page::Progress => s(36),
+                _ => self.label_height(inner).clamp(s(16), s(360)),
+            };
+            full(ID_LABEL, height, &mut y);
+        }
+        match page {
+            Page::Ask => {
+                full(ID_TARGET, row, &mut y);
+                if self.sources.has_paths() {
+                    full(ID_PATHS, s(20), &mut y);
+                }
+                full(ID_VERIFY, s(20), &mut y);
+                full(ID_LINKS, s(20), &mut y);
+                full(ID_PERMISSIONS, s(20), &mut y);
+                full(ID_STORAGE, s(20), &mut y);
+                full(ID_HARD_LINKS, s(20), &mut y);
+            }
+            Page::Review if self.send(ID_LIST, LVM_GETITEMCOUNT, 0, 0) > 0 => {
+                full(ID_LIST, s(260), &mut y);
+                let mut x = margin;
+                for id in [ID_OVERWRITE, ID_OLDER, ID_SKIP, ID_BOTH] {
+                    placed.push((id, [x, y, s(120), row]));
+                    x += s(120) + gap;
+                }
+                y += row + gap;
+            }
+            Page::Progress => {
+                full(ID_BAR, s(16), &mut y);
+                full(ID_DETAIL, s(18), &mut y);
+            }
+            Page::Report => full(ID_REPORT, s(240), &mut y),
+            _ => {}
+        }
+        y += gap;
+        let buttons: &[u16] = match page {
+            Page::Review if self.same_names.get() => &[ID_CANCEL, ID_OK, ID_USE_PATHS],
+            Page::Ask | Page::Review => &[ID_CANCEL, ID_OK],
+            Page::Question => &[ID_CANCEL, ID_PASS_ALL, ID_PASS, ID_RETRY],
+            Page::Progress => &[ID_CANCEL],
+            Page::Report => &[ID_OK],
+            Page::None => &[],
+        };
+        let mut x = width - margin;
+        for &id in buttons {
+            x -= s(90);
+            placed.push((id, [x, y, s(90), row]));
+            x -= gap;
+        }
+        y += row + margin;
+        for &(id, control) in &self.controls {
+            let place = placed.iter().find(|(i, _)| *i == id);
+            // SAFETY: moves, shows or hides live children.
+            unsafe {
+                if let Some((_, [x, y, w, h])) = place {
+                    let _ = MoveWindow(control, *x, *y, *w, *h, true);
+                }
+                let _ = ShowWindow(control, if place.is_some() { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+        let mut frame = RECT {
+            right: width,
+            bottom: y,
+            ..Default::default()
+        };
+        // SAFETY: sizes this live window for the client area above.
+        unsafe {
+            let _ = AdjustWindowRectExForDpi(
+                &mut frame,
+                WINDOW_STYLE(GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32),
+                false,
+                WINDOW_EX_STYLE(GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32),
+                GetDpiForWindow(self.hwnd).max(96),
+            );
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                frame.right - frame.left,
+                frame.bottom - frame.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Over the middle of the main window.
+    fn center(&self) {
+        let (mut near, mut own) = (RECT::default(), RECT::default());
+        // SAFETY: out-parameters for live windows of this thread.
+        unsafe {
+            let _ = GetWindowRect(self.main, &mut near);
+            let _ = GetWindowRect(self.hwnd, &mut own);
+            let x = near.left + (near.right - near.left - (own.right - own.left)) / 2;
+            let y = near.top + (near.bottom - near.top - (own.bottom - own.top)) / 3;
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                x.max(near.left),
+                y.max(near.top),
+                own.right - own.left,
+                own.bottom - own.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+/// Where F5 and F6 suggest to go: the other panel's folder, or a new name
+/// when that is the same folder.
+pub fn suggestion(sources: &Sources, other: Option<&Path>) -> String {
+    let same = |other: &Path| {
+        other.to_string_lossy().to_lowercase() == sources.folder.to_string_lossy().to_lowercase()
+    };
+    match (other, &sources.names[..]) {
+        (Some(other), _) if !same(other) => into_folder(other),
+        (_, [name]) => sources.folder.join(name).display().to_string(),
+        _ => into_folder(&sources.folder),
+    }
+}
+
+/// The path with a trailing separator, which means "into this folder".
+pub fn into_folder(folder: &Path) -> String {
+    folder.join("").display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggests_the_other_panel_or_a_new_name() {
+        let sources = |names: &[&str]| Sources {
+            operation: Operation::Copy,
+            folder: PathBuf::from(r"D:\a"),
+            names: names.iter().map(OsString::from).collect(),
+            incomplete: false,
+        };
+        let (one, two) = (sources(&["x.txt"]), sources(&["x.txt", "y.txt"]));
+        let other = |path: &'static str| Some(Path::new(path));
+        assert_eq!(suggestion(&two, other(r"D:\b")), r"D:\b\");
+        assert_eq!(suggestion(&one, other(r"E:\")), r"E:\");
+        assert_eq!(suggestion(&one, other(r"d:\A")), r"D:\a\x.txt");
+        assert_eq!(suggestion(&two, other(r"D:\a")), r"D:\a\");
+        assert_eq!(suggestion(&one, None), r"D:\a\x.txt");
+    }
+}

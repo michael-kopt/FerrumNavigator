@@ -5,12 +5,10 @@ use ferrum_core::keymap::{Action, Keymap};
 use ferrum_core::settings::ThemeChoice;
 use windows::Win32::Foundation::{HINSTANCE, HWND};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BS_PUSHBUTTON, CreateMenu, CreatePopupMenu, CreateWindowExW, HMENU,
-    MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MoveWindow, SW_HIDE,
-    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
-    WS_CHILD,
+    MENU_ITEM_FLAGS, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MoveWindow, SW_HIDE, SW_SHOW,
+    SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD,
 };
 use windows::core::{HSTRING, Result, w};
 
@@ -85,6 +83,8 @@ pub fn build_menu(keymap: &Keymap, theme: ThemeChoice, function_keys: bool) -> R
                 Do(A::Edit),
                 Do(A::Copy),
                 Do(A::Move),
+                Do(A::Rename),
+                Do(A::MultiRename),
                 Do(A::NewFolder),
                 Do(A::Delete),
                 Do(A::DeletePermanently),
@@ -133,6 +133,9 @@ pub fn build_menu(keymap: &Keymap, theme: ThemeChoice, function_keys: bool) -> R
                 Do(A::SortByModified),
                 Do(A::SortBySize),
                 Separator,
+                Do(A::BranchView),
+                Do(A::BranchOptions),
+                Separator,
                 Choice(THEME_SYSTEM, "&System colors", theme == ThemeChoice::System),
                 Choice(
                     THEME_NAVIGATOR,
@@ -164,13 +167,9 @@ pub fn build_menu(keymap: &Keymap, theme: ThemeChoice, function_keys: bool) -> R
                             Some(keys) => format!("{}\t{keys}", action.label()),
                             None => action.label().to_owned(),
                         };
-                        let mut flags = MF_STRING;
-                        if !action.available() {
-                            flags |= MF_GRAYED;
-                        }
                         AppendMenuW(
                             popup,
-                            flags,
+                            MF_STRING,
                             usize::from(action_id(action)),
                             &HSTRING::from(text),
                         )?;
@@ -235,8 +234,6 @@ impl FunctionStrip {
                     None,
                 )?
             };
-            // SAFETY: enables or disables a live button.
-            let _ = unsafe { EnableWindow(button, action.available()) };
             buttons.push((button, action));
         }
         Ok(Self { buttons })

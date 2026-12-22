@@ -24,21 +24,33 @@ pub fn thousands_separator() -> String {
     }
 }
 
-/// Short date and time in the user's locale and time zone, e.g. `22/12/2026 14:05`.
-pub fn date_time(time: SystemTime) -> String {
-    let Some(filetime) = system_to_filetime(time) else {
-        return String::new();
-    };
+/// Year, month and day in the user's time zone.
+pub fn local_day(time: SystemTime) -> Option<(i32, u32, u32)> {
+    let local = local_time(time)?;
+    Some((
+        i32::from(local.wYear),
+        u32::from(local.wMonth),
+        u32::from(local.wDay),
+    ))
+}
+
+fn local_time(time: SystemTime) -> Option<SYSTEMTIME> {
+    let filetime = system_to_filetime(time)?;
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
     // SAFETY: all pointers refer to live locals of the right types.
-    let converted = unsafe {
-        FileTimeToSystemTime(&filetime, &mut utc)
-            .and_then(|()| SystemTimeToTzSpecificLocalTime(None, &utc, &mut local))
-    };
-    if converted.is_err() {
-        return String::new();
+    unsafe {
+        FileTimeToSystemTime(&filetime, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
     }
+    Some(local)
+}
+
+/// Short date and time in the user's locale and time zone, e.g. `22/12/2026 14:05`.
+pub fn date_time(time: SystemTime) -> String {
+    let Some(local) = local_time(time) else {
+        return String::new();
+    };
 
     let mut date = [0u16; 64];
     let mut clock = [0u16; 32];

@@ -14,7 +14,6 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::Path;
 
 use ferrum_core::{Entry, Panel, Row, Side, SortKey, ViewChange, text};
 
@@ -35,14 +34,14 @@ use windows::Win32::UI::Controls::{
     HEADER_CONTROL_FORMAT_FLAGS, HIMAGELIST, I_IMAGENONE, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT,
     LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO,
     LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_CUT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
-    LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETITEMRECT,
-    LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETBKCOLOR, LVM_SETCALLBACKMASK, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
-    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVM_SUBITEMHITTEST, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
-    LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW, NMLVDISPINFOW, TCIF_TEXT, TCITEMW,
-    TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCS_FOCUSNEVER, WC_EDITW,
-    WC_LISTVIEWW, WC_STATICW, WC_TABCONTROLW,
+    LVM_DELETECOLUMN, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER,
+    LVM_GETITEMRECT, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETBKCOLOR, LVM_SETCALLBACKMASK,
+    LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
+    LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVM_SUBITEMHITTEST,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS,
+    LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW, NMLVDISPINFOW, TCIF_TEXT,
+    TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCS_FOCUSNEVER,
+    WC_EDITW, WC_LISTVIEWW, WC_STATICW, WC_TABCONTROLW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -54,12 +53,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PWSTR, Result};
 
 /// Column titles, widths at 96 DPI, alignment and sort key.
-const COLUMNS: [(&str, i32, bool, SortKey); 4] = [
+/// The last one is there only in a branch view.
+const COLUMNS: [(&str, i32, bool, SortKey); 5] = [
     ("Name", 280, false, SortKey::Name),
     ("Ext", 60, false, SortKey::Extension),
     ("Size", 110, true, SortKey::Size),
     ("Modified", 150, false, SortKey::Modified),
+    ("Folder", 0, false, SortKey::Folder),
 ];
+const FOLDER: usize = COLUMNS.len() - 1;
 
 pub fn column_sort_key(column: i32) -> Option<SortKey> {
     usize::try_from(column)
@@ -199,6 +201,8 @@ pub struct PanelView {
     /// through the model.
     pub tabs: HWND,
     tabs_shown: Cell<bool>,
+    /// The folder column is there.
+    branch: Cell<bool>,
 }
 
 impl PanelView {
@@ -277,17 +281,8 @@ impl PanelView {
             extended as usize,
             extended as isize,
         );
-        for (index, (title, width, right, _)) in COLUMNS.iter().enumerate() {
-            let mut title: Vec<u16> = title.encode_utf16().chain([0]).collect();
-            let column = LVCOLUMNW {
-                mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
-                fmt: if *right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
-                cx: width * dpi as i32 / 96,
-                pszText: PWSTR(title.as_mut_ptr()),
-                iSubItem: index as i32,
-                ..Default::default()
-            };
-            send(list, LVM_INSERTCOLUMNW, index, (&raw const column) as isize);
+        for (index, column) in COLUMNS.iter().enumerate().take(FOLDER) {
+            insert_column(list, index, column.1 * dpi as i32 / 96);
         }
         Ok(Self {
             side,
@@ -299,6 +294,7 @@ impl PanelView {
             path_edit,
             tabs,
             tabs_shown: Cell::new(false),
+            branch: Cell::new(false),
         })
     }
 
@@ -343,6 +339,36 @@ impl PanelView {
         self.fit_name_column();
     }
 
+    fn columns(&self) -> usize {
+        if self.branch.get() {
+            COLUMNS.len()
+        } else {
+            FOLDER
+        }
+    }
+
+    /// Adds or removes the folder column.
+    fn set_branch(&self, on: bool) {
+        if self.branch.replace(on) == on {
+            return;
+        }
+        if on {
+            // Half of what the name had, shown right after it.
+            let width = send(self.list, LVM_GETCOLUMNWIDTH, 0, 0).0 as i32 / 2;
+            insert_column(self.list, FOLDER, width);
+            let order = [0, FOLDER as i32, 1, 2, 3];
+            send(
+                self.list,
+                LVM_SETCOLUMNORDERARRAY,
+                order.len(),
+                order.as_ptr() as isize,
+            );
+        } else {
+            send(self.list, LVM_DELETECOLUMN, FOLDER, 0);
+        }
+        self.fit_name_column();
+    }
+
     /// Gives the name column whatever width the other columns leave, so the
     /// list never needs a horizontal scroll bar at its default widths.
     fn fit_name_column(&self) {
@@ -351,7 +377,7 @@ impl PanelView {
         if unsafe { GetClientRect(self.list, &mut client) }.is_err() {
             return;
         }
-        let others: i32 = (1..COLUMNS.len())
+        let others: i32 = (1..self.columns())
             .map(|column| send(self.list, LVM_GETCOLUMNWIDTH, column, 0).0 as i32)
             .sum();
         // SAFETY: reads the DPI of a live window.
@@ -408,7 +434,7 @@ impl PanelView {
 
     /// Widths of the fixed columns (all but the name), at 96 DPI.
     pub fn column_widths(&self, dpi: u32) -> Vec<i32> {
-        (1..COLUMNS.len())
+        (1..FOLDER)
             .map(|column| {
                 let width = send(self.list, LVM_GETCOLUMNWIDTH, column, 0).0 as i32;
                 width * 96 / dpi.max(1) as i32
@@ -419,7 +445,7 @@ impl PanelView {
     /// Restores saved fixed-column widths (at 96 DPI); a list of the wrong
     /// length is ignored.
     pub fn set_column_widths(&self, widths: &[i32], dpi: u32) {
-        if widths.len() != COLUMNS.len() - 1 {
+        if widths.len() != FOLDER - 1 {
             return;
         }
         for (column, width) in (1..).zip(widths) {
@@ -432,7 +458,7 @@ impl PanelView {
     /// Scales the fixed columns when the window moves to a monitor with
     /// another DPI; the name column is refitted on the next layout.
     pub fn rescale_columns(&self, old_dpi: u32, new_dpi: u32) {
-        for column in 1..COLUMNS.len() {
+        for column in 1..self.columns() {
             let width = send(self.list, LVM_GETCOLUMNWIDTH, column, 0).0 as i32;
             let scaled = width * new_dpi as i32 / old_dpi.max(1) as i32;
             send(self.list, LVM_SETCOLUMNWIDTH, column, scaled as isize);
@@ -508,8 +534,12 @@ impl PanelView {
             return;
         }
         if change.location {
+            self.set_branch(panel.branch().is_some());
             // A leading space keeps the text off the control's edge.
-            let path = panel.location().map(Path::display).map(|p| format!(" {p}"));
+            let path = panel.location().map(|p| match panel.branch() {
+                Some(listing) => format!(" {} \u{2014} {}", p.display(), listing.title()),
+                None => format!(" {}", p.display()),
+            });
             // SAFETY: `self.path` is a live static control.
             let _ = unsafe { SetWindowTextW(self.path, &HSTRING::from(path.unwrap_or_default())) };
         }
@@ -547,7 +577,13 @@ impl PanelView {
             self.redraw(cursor);
         }
         if change.status || change.layout {
-            let status = text::status_line(&panel.totals(), panel.state(), separator);
+            let (totals, state) = (panel.totals(), panel.state());
+            let status = match panel.branch() {
+                Some(listing) => {
+                    text::branch_status(&totals, state, listing, panel.scan(), separator)
+                }
+                None => text::status_line(&totals, state, separator),
+            };
             let line = match panel.filter() {
                 Some(filter) => format!(" Filter \u{201C}{filter}\u{201D} \u{2014} {status}"),
                 None => format!(" {status}"),
@@ -567,7 +603,7 @@ impl PanelView {
     fn update_sort_arrows(&self, panel: &Panel) {
         let header = HWND(send(self.list, LVM_GETHEADER, 0, 0).0 as *mut _);
         let sort = panel.sort();
-        for (index, column) in COLUMNS.iter().enumerate() {
+        for (index, column) in COLUMNS.iter().enumerate().take(self.columns()) {
             let mut item = HDITEMW {
                 mask: HDI_FORMAT,
                 ..Default::default()
@@ -615,6 +651,11 @@ impl PanelView {
             let _ = SetFocus(Some(self.prompt));
         }
         send(self.prompt, EM_SETSEL, 0, -1);
+    }
+
+    /// Selects the first `length` UTF-16 units of the prompt's text.
+    pub fn select_prompt(&self, length: usize) {
+        send(self.prompt, EM_SETSEL, 0, length as isize);
     }
 
     /// Closes the prompt and shows the status line again. Focus is the
@@ -767,6 +808,20 @@ impl PanelView {
     }
 }
 
+fn insert_column(list: HWND, index: usize, width: i32) {
+    let (title, _, right, _) = COLUMNS[index];
+    let mut title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let column = LVCOLUMNW {
+        mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
+        fmt: if right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
+        cx: width,
+        pszText: PWSTR(title.as_mut_ptr()),
+        iSubItem: index as i32,
+        ..Default::default()
+    };
+    send(list, LVM_INSERTCOLUMNW, index, (&raw const column) as isize);
+}
+
 fn cell_text(panel: &Panel, row: usize, column: i32, separator: &str) -> String {
     match panel.row(row) {
         None => String::new(),
@@ -785,12 +840,13 @@ fn cell_text(panel: &Panel, row: usize, column: i32, separator: &str) -> String 
                 .modified()
                 .map(crate::format::date_time)
                 .unwrap_or_default(),
+            4 => entry.folder().into_owned(),
             _ => String::new(),
         },
     }
 }
 
-fn window_text(hwnd: HWND) -> String {
+pub fn window_text(hwnd: HWND) -> String {
     // SAFETY: reads the text of a live window into a sized buffer.
     unsafe {
         let length = GetWindowTextLengthW(hwnd).max(0) as usize;

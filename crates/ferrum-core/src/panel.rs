@@ -10,9 +10,11 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::branch::{BranchOptions, Found, Listing, Scan};
 use crate::entry::Entry;
 use crate::mask::{Filter, Mask};
 use crate::metrics;
+use crate::rename;
 use crate::sort::{Sort, SortKey};
 
 /// A tab's view of a panel, kept while another tab is shown and saved
@@ -24,6 +26,26 @@ pub struct TabState {
     pub marks: HashSet<String>,
     pub filter: Option<String>,
     pub sort: Sort,
+    /// Set while the panel shows a branch view or search results.
+    pub branch: Option<Branch>,
+}
+
+impl TabState {
+    /// The state without a branch view: the one it was opened from.
+    pub fn settled(self) -> TabState {
+        match self.branch {
+            Some(branch) => *branch.origin,
+            None => self,
+        }
+    }
+}
+
+/// An open branch view, or search results shown like one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    pub listing: Listing,
+    /// The panel as it was before, to return to.
+    origin: Box<TabState>,
 }
 
 /// Identifies one directory load. Results tagged with an older request are
@@ -35,6 +57,8 @@ pub enum LoadState {
     Idle,
     Loading,
     Complete,
+    /// A branch view's scan that the user stopped.
+    Stopped,
     Failed(String),
 }
 
@@ -85,6 +109,8 @@ pub enum OpenAction {
         path: PathBuf,
         focus: Option<OsString>,
     },
+    /// Go back from the branch view.
+    LeaveBranch,
     /// Hand this file to the shell.
     Launch(PathBuf),
 }
@@ -109,6 +135,8 @@ pub struct Update {
     pub upserts: Vec<Entry>,
     /// Names that no longer exist.
     pub removes: Vec<OsString>,
+    /// Puts the cursor on this entry instead of where it was.
+    pub focus: Option<OsString>,
 }
 
 #[derive(Debug)]
@@ -143,6 +171,8 @@ pub struct Panel {
     state: LoadState,
     totals: Totals,
     timing: Option<LoadTiming>,
+    branch: Option<Branch>,
+    scan: Option<Scan>,
 }
 
 impl Default for Panel {
@@ -169,6 +199,8 @@ impl Panel {
             state: LoadState::Idle,
             totals: Totals::default(),
             timing: None,
+            branch: None,
+            scan: None,
         }
     }
 
@@ -202,6 +234,56 @@ impl Panel {
         self.filter.as_ref().map(Filter::text)
     }
 
+    /// A branch view that does not have every file (yet).
+    pub fn incomplete(&self) -> bool {
+        self.branch.is_some()
+            && (matches!(self.state, LoadState::Loading | LoadState::Stopped)
+                || self.scan.as_ref().is_some_and(|s| s.unreadable > 0)
+                || matches!(self.branch(), Some(Listing::Found(found)) if found.incomplete()))
+    }
+
+    pub fn branch(&self) -> Option<&Listing> {
+        self.branch.as_ref().map(|b| &b.listing)
+    }
+
+    /// The listed paths that are one of `paths` (case-folded) or below one.
+    /// For search results also those that are not there now.
+    pub(crate) fn listed_below(&self, paths: &HashSet<String>) -> Vec<PathBuf> {
+        let affected = |path: &Path| {
+            let key = path.to_string_lossy().to_lowercase();
+            Path::new(&key)
+                .ancestors()
+                .any(|a| a.to_str().is_some_and(|a| paths.contains(a)))
+        };
+        match self.branch() {
+            Some(Listing::Found(found)) => {
+                let names = found.names().iter();
+                names.filter(|name| affected(name)).cloned().collect()
+            }
+            _ => {
+                let paths = self.entries.iter().map(Entry::path);
+                paths.filter(|path| affected(path)).collect()
+            }
+        }
+    }
+
+    /// Search results keep listing items that got new names. `new_path`
+    /// gives them; all change at once, since names may have been swapped.
+    pub(crate) fn follow_renames(&mut self, new_path: &dyn Fn(&Path) -> Option<PathBuf>) {
+        if let Some(Branch {
+            listing: Listing::Found(found),
+            ..
+        }) = &mut self.branch
+        {
+            std::sync::Arc::make_mut(found).rename(new_path);
+        }
+    }
+
+    /// How the branch view's scan went, once it is complete.
+    pub fn scan(&self) -> Option<&Scan> {
+        self.scan.as_ref()
+    }
+
     fn visible(&self, index: usize) -> bool {
         self.filter
             .as_ref()
@@ -209,7 +291,7 @@ impl Panel {
     }
 
     fn has_parent_row(&self) -> bool {
-        self.location.as_deref().and_then(Path::parent).is_some()
+        self.branch.is_some() || self.location.as_deref().and_then(Path::parent).is_some()
     }
 
     fn row_offset(&self) -> usize {
@@ -289,6 +371,7 @@ impl Panel {
             self.marked_keys()
         } else {
             self.filter = None;
+            self.branch = None;
             HashSet::new()
         };
         self.start_load(path, focus, marks)
@@ -300,7 +383,7 @@ impl Panel {
             .iter()
             .zip(&self.marked)
             .filter(|(_, marked)| **marked)
-            .map(|(entry, _)| entry.sort_key().to_owned())
+            .map(|(entry, _)| entry.key().into_owned())
             .collect()
     }
 
@@ -312,7 +395,72 @@ impl Panel {
             marks: self.marked_keys(),
             filter: self.filter().map(str::to_owned),
             sort: self.sort,
+            branch: self.branch.clone(),
         }
+    }
+
+    /// Shows every file below the location. In a branch view already, lists
+    /// again with the new options.
+    pub fn show_branch(&mut self, options: BranchOptions) -> Option<(RequestId, ViewChange)> {
+        let listing = Listing::Tree(options);
+        let mut location = self.location.clone()?;
+        let mut focus = self.cursor_name();
+        let mut marks = HashSet::new();
+        match &mut self.branch {
+            Some(branch) if matches!(branch.listing, Listing::Tree(_)) => {
+                branch.listing = listing;
+                marks = self.marked_keys();
+            }
+            // Of the folder the results were opened from.
+            Some(branch) => {
+                branch.listing = listing;
+                location = branch.origin.location.clone()?;
+                focus = branch.origin.focus.clone();
+                self.filter = None;
+            }
+            None => {
+                let origin = Box::new(self.snapshot());
+                self.branch = Some(Branch { listing, origin });
+                self.filter = None;
+            }
+        }
+        Some(self.start_load(location, focus, marks))
+    }
+
+    /// Shows search results until [`Panel::leave_branch`].
+    pub fn show_found(&mut self, found: Found) -> (RequestId, ViewChange) {
+        let root = found.root().to_path_buf();
+        let mut origin = Box::new(self.snapshot().settled());
+        origin.location.get_or_insert_with(|| root.clone());
+        self.branch = Some(Branch {
+            listing: Listing::Found(std::sync::Arc::new(found)),
+            origin,
+        });
+        self.filter = None;
+        self.start_load(root, None, HashSet::new())
+    }
+
+    /// Returns to the folder as it was, with its cursor, marks and filter.
+    pub fn leave_branch(&mut self) -> Option<(RequestId, ViewChange)> {
+        let branch = self.branch.take()?;
+        self.restore(*branch.origin)
+    }
+
+    /// The folder shown and the entry to come back to in it. For a branch
+    /// view or search results, of the folder they were opened from.
+    pub fn place(&self) -> Option<(PathBuf, Option<OsString>)> {
+        match &self.branch {
+            Some(branch) => Some((branch.origin.location.clone()?, branch.origin.focus.clone())),
+            None => Some((self.location.clone()?, self.cursor_name())),
+        }
+    }
+
+    /// Ends a branch view's scan where it is. `None` when none is running.
+    pub fn stop_scan(&mut self) -> Option<ViewChange> {
+        if self.branch.is_none() || self.state != LoadState::Loading {
+            return None;
+        }
+        Some(self.end_load(LoadState::Stopped))
     }
 
     /// Shows a tab again: its sort and filter at once, its location re-listed
@@ -322,6 +470,7 @@ impl Panel {
         let location = state.location?;
         self.sort = state.sort;
         self.filter = state.filter.as_deref().and_then(Filter::new);
+        self.branch = state.branch;
         Some(self.start_load(location, state.focus, state.marks))
     }
 
@@ -341,6 +490,7 @@ impl Panel {
         self.cursor_at_top = true;
         self.pending_focus = focus.map(|name| name.to_string_lossy().to_lowercase());
         self.deferred.clear();
+        self.scan = None;
         self.state = LoadState::Loading;
         self.totals = Totals::default();
         self.timing = Some(LoadTiming {
@@ -373,7 +523,7 @@ impl Panel {
 
         let start = self.entries.len();
         for entry in batch {
-            let marked = self.pending_marks.remove(entry.sort_key());
+            let marked = !self.pending_marks.is_empty() && self.pending_marks.remove(&*entry.key());
             if self.filter.as_ref().is_none_or(|f| f.matches(&entry)) {
                 add_totals(&mut self.totals, &entry, marked);
             }
@@ -386,7 +536,7 @@ impl Panel {
         // Resolve the cursor: requested focus first, then identity, then top.
         let mut focused = None;
         if let Some(wanted) = &self.pending_focus
-            && let Some(index) = (start..end).find(|&i| self.entries[i].sort_key() == wanted)
+            && let Some(index) = (start..end).find(|&i| self.entries[i].key() == *wanted)
         {
             focused = Some(index);
         }
@@ -414,14 +564,24 @@ impl Panel {
     }
 
     /// Ends a load. `error` describes why enumeration stopped early.
-    pub fn finish_load(&mut self, request: RequestId, error: Option<String>) -> Option<ViewChange> {
+    pub fn finish_load(
+        &mut self,
+        request: RequestId,
+        error: Option<String>,
+        scan: Option<Scan>,
+    ) -> Option<ViewChange> {
         if request != self.request || self.state != LoadState::Loading {
             return None;
         }
-        self.state = match error {
+        self.scan = scan;
+        Some(self.end_load(match error {
             Some(message) => LoadState::Failed(message),
             None => LoadState::Complete,
-        };
+        }))
+    }
+
+    fn end_load(&mut self, state: LoadState) -> ViewChange {
+        self.state = state;
         self.pending_focus = None;
         self.pending_marks.clear();
         if let (Some(timing), Some(path)) = (self.timing.take(), &self.location) {
@@ -443,7 +603,7 @@ impl Panel {
         for update in std::mem::take(&mut self.deferred) {
             change.merge(self.reconcile(update));
         }
-        Some(change)
+        change
     }
 
     /// Applies changes reported for the current location. Updates that
@@ -457,7 +617,7 @@ impl Panel {
                 self.deferred.push(update);
                 None
             }
-            LoadState::Complete | LoadState::Failed(_) => {
+            LoadState::Complete | LoadState::Stopped | LoadState::Failed(_) => {
                 if update.full {
                     // A complete re-listing succeeded: the location is readable again.
                     self.state = LoadState::Complete;
@@ -489,15 +649,19 @@ impl Panel {
         let started = Instant::now();
         let before = self.cursor;
         let cursor_key = match self.row(self.cursor) {
-            Some(Row::Entry { entry, .. }) => Some(entry.sort_key().to_owned()),
+            Some(Row::Entry { entry, .. }) => Some(entry.key().into_owned()),
             _ => None,
+        };
+        let cursor_key = match &update.focus {
+            Some(focus) => Some(focus.to_string_lossy().to_lowercase()),
+            None => cursor_key,
         };
 
         let mut index_of: std::collections::HashMap<String, usize> = self
             .entries
             .iter()
             .enumerate()
-            .map(|(i, e)| (e.sort_key().to_owned(), i))
+            .map(|(i, e)| (e.key().into_owned(), i))
             .collect();
         let mut keep = vec![!update.full; self.entries.len()];
         for name in &update.removes {
@@ -507,7 +671,7 @@ impl Panel {
         }
         let (mut added, mut changed) = (0usize, 0usize);
         for entry in update.upserts {
-            match index_of.get(entry.sort_key()) {
+            match index_of.get(&*entry.key()) {
                 Some(&i) => {
                     // Present again (full update) or modified: keep its mark.
                     keep[i] = true;
@@ -515,7 +679,7 @@ impl Panel {
                     changed += 1;
                 }
                 None => {
-                    index_of.insert(entry.sort_key().to_owned(), self.entries.len());
+                    index_of.insert(entry.key().into_owned(), self.entries.len());
                     self.entries.push(entry);
                     self.marked.push(false);
                     keep.push(true);
@@ -544,7 +708,7 @@ impl Panel {
 
         let last = self.row_count().saturating_sub(1);
         self.cursor = cursor_key
-            .and_then(|key| self.entries.iter().position(|e| e.sort_key() == key))
+            .and_then(|key| self.entries.iter().position(|e| e.key() == *key))
             .and_then(|index| self.row_of_entry(index))
             .unwrap_or(before.min(last));
 
@@ -740,6 +904,20 @@ impl Panel {
         self.bulk_mark_change(changed)
     }
 
+    /// Takes the marks off the named entries and those listed below them.
+    pub fn unmark(&mut self, names: &[OsString]) -> ViewChange {
+        let names: HashSet<&Path> = names.iter().map(Path::new).collect();
+        let mut changed = false;
+        for (i, entry) in self.entries.iter().enumerate() {
+            if self.marked[i] && entry.path().ancestors().any(|p| names.contains(p)) {
+                self.marked[i] = false;
+                adjust_mark_totals(&mut self.totals, entry, false);
+                changed = true;
+            }
+        }
+        self.bulk_mark_change(changed)
+    }
+
     /// Inverts the marks of visible files, and of folders too when
     /// `include_folders` is set (unmarking folders otherwise left marked).
     pub fn invert_marks(&mut self, include_folders: bool) -> ViewChange {
@@ -791,17 +969,49 @@ impl Panel {
         }
     }
 
-    /// The cursor entry's name, used to come back to it later.
+    /// The cursor entry's name (its path in a branch view), used to come back to it later.
     pub fn cursor_name(&self) -> Option<OsString> {
         self.entry_index_at(self.cursor)
-            .map(|i| self.entries[i].name().to_os_string())
+            .map(|i| self.entries[i].path().into_os_string())
     }
 
-    /// Names of the action targets (see [`Panel::targets`]).
+    /// Names of the action targets (see [`Panel::targets`]), or their paths
+    /// below the location in a branch view. Search results may list a
+    /// folder and items inside it; those go along with the folder and are
+    /// left out here, so that nothing is acted on twice.
     pub fn target_names(&self) -> Vec<OsString> {
-        self.targets()
-            .into_iter()
-            .map(|e| e.name().to_os_string())
+        let entries = self.target_entries().into_iter();
+        entries.map(|e| e.path().into_os_string()).collect()
+    }
+
+    fn target_entries(&self) -> Vec<&Entry> {
+        let mut targets = self.targets();
+        let folders: HashSet<PathBuf> = match self.branch {
+            Some(_) => targets
+                .iter()
+                .filter(|e| e.is_dir())
+                .map(|e| e.path())
+                .collect(),
+            None => HashSet::new(),
+        };
+        if !folders.is_empty() {
+            targets.retain(|e| !e.path().ancestors().skip(1).any(|p| folders.contains(p)));
+        }
+        targets
+    }
+
+    /// The action targets for multi-rename, in the order shown.
+    pub fn rename_items(&self) -> Vec<rename::Item> {
+        let Some(location) = &self.location else {
+            return Vec::new();
+        };
+        let entries = self.target_entries().into_iter();
+        entries
+            .map(|e| rename::Item {
+                path: location.join(e.path()),
+                is_folder: e.is_dir(),
+                modified: e.modified(),
+            })
             .collect()
     }
 
@@ -810,7 +1020,7 @@ impl Panel {
     pub fn drag_names(&self, row: usize) -> Vec<OsString> {
         match self.row(row) {
             Some(Row::Entry { marked: true, .. }) => self.target_names(),
-            Some(Row::Entry { entry, .. }) => vec![entry.name().to_os_string()],
+            Some(Row::Entry { entry, .. }) => vec![entry.path().into_os_string()],
             _ => Vec::new(),
         }
     }
@@ -819,7 +1029,7 @@ impl Panel {
     pub fn cursor_file(&self) -> Option<PathBuf> {
         let location = self.location.as_ref()?;
         match self.row(self.cursor) {
-            Some(Row::Entry { entry, .. }) if !entry.is_dir() => Some(location.join(entry.name())),
+            Some(Row::Entry { entry, .. }) if !entry.is_dir() => Some(location.join(entry.path())),
             _ => None,
         }
     }
@@ -832,16 +1042,20 @@ impl Panel {
         match self.row(self.cursor) {
             Some(Row::Parent) => self.parent_action(),
             Some(Row::Entry { entry, .. }) if entry.is_dir() => OpenAction::Navigate {
-                path: location.join(entry.name()),
+                path: location.join(entry.path()),
                 focus: None,
             },
-            Some(Row::Entry { entry, .. }) => OpenAction::Launch(location.join(entry.name())),
+            Some(Row::Entry { entry, .. }) => OpenAction::Launch(location.join(entry.path())),
             None => OpenAction::None,
         }
     }
 
     /// What Backspace does: go to the parent and focus the folder we left.
+    /// A branch view goes back to its folder first.
     pub fn parent_action(&self) -> OpenAction {
+        if self.branch.is_some() {
+            return OpenAction::LeaveBranch;
+        }
         let Some(location) = &self.location else {
             return OpenAction::None;
         };
@@ -857,10 +1071,7 @@ impl Panel {
     /// Reload the same location, keeping the cursor entry and marks.
     pub fn refresh_action(&self) -> Option<(PathBuf, Option<OsString>)> {
         let location = self.location.clone()?;
-        let focus = self
-            .entry_index_at(self.cursor)
-            .map(|i| self.entries[i].name().to_os_string());
-        Some((location, focus))
+        Some((location, self.cursor_name()))
     }
 }
 
@@ -939,7 +1150,7 @@ mod tests {
         if !entries.is_empty() {
             panel.apply_batch(request, entries).unwrap();
         }
-        panel.finish_load(request, None).unwrap();
+        panel.finish_load(request, None, None).unwrap();
         panel
     }
 
@@ -1006,7 +1217,7 @@ mod tests {
         panel
             .apply_batch(request, vec![file("readme.md", 1), file("main.rs", 1)])
             .unwrap();
-        panel.finish_load(request, None).unwrap();
+        panel.finish_load(request, None, None).unwrap();
         assert_eq!(names(&panel), ["..", "readme.md"]);
         assert_eq!(panel.totals().files, 1);
 
@@ -1089,7 +1300,7 @@ mod tests {
         let (old, _) = panel.begin_load("/one".into(), None, false);
         let (new, _) = panel.begin_load("/two".into(), None, false);
         assert!(panel.apply_batch(old, vec![file("late", 1)]).is_none());
-        assert!(panel.finish_load(old, None).is_none());
+        assert!(panel.finish_load(old, None, None).is_none());
         panel.apply_batch(new, vec![file("current", 1)]).unwrap();
         assert_eq!(names(&panel), ["..", "current"]);
         assert_eq!(panel.location(), Some(Path::new("/two")));
@@ -1197,7 +1408,49 @@ mod tests {
             full: false,
             upserts,
             removes: removes.iter().map(OsString::from).collect(),
+            ..Update::default()
         }
+    }
+
+    #[test]
+    fn files_with_one_name_stay_apart_while_sorting_during_a_scan() {
+        use crate::entry::Folder;
+        let within = |folder: &str, name: &str, size| {
+            file(name, size).in_folder(std::sync::Arc::new(Folder::new(folder.into())))
+        };
+        let mut panel = loaded("/", vec![file("x", 1)]);
+        let (request, _) = panel.show_branch(BranchOptions::default()).unwrap();
+        panel.apply_batch(
+            request,
+            vec![within("B", "same", 5), within("a", "same", 9)],
+        );
+        panel.cursor_down(1);
+        panel.toggle_mark_and_advance(); // a/same: folders decide a tie
+        let first = panel.target_names();
+        assert_eq!(first, [Path::new("a").join("same").into_os_string()]);
+        panel.set_sort(SortKey::Size);
+        panel.apply_batch(request, vec![within("c", "same", 1), file("x", 1)]);
+        assert_eq!(panel.target_names(), first, "arrivals do not join");
+        panel.set_sort(SortKey::Folder);
+        assert_eq!(names(&panel), ["..", "x", "same", "same", "same"]);
+        panel.finish_load(request, None, Some(Scan::default()));
+        // A refresh finds the marked one of the three again.
+        let (path, focus) = panel.refresh_action().unwrap();
+        let (request, _) = panel.begin_load(path, focus, true);
+        panel.apply_batch(
+            request,
+            vec![within("B", "same", 5), within("a", "same", 9)],
+        );
+        assert_eq!(panel.target_names(), first);
+        panel.apply_update(request, Update::default());
+        panel.finish_load(request, None, None);
+        let gone = update(vec![], &[&first[0].to_string_lossy()]);
+        panel.apply_update(request, gone).unwrap();
+        assert_eq!(panel.totals().files, 1);
+        assert_eq!(
+            panel.target_names(),
+            [Path::new("B").join("same").into_os_string()]
+        );
     }
 
     #[test]
@@ -1249,6 +1502,7 @@ mod tests {
             full: true,
             upserts: vec![file("b", 1), file("z", 1)],
             removes: vec![],
+            ..Update::default()
         };
         panel.apply_update(request, full).unwrap();
         assert_eq!(names(&panel), ["b", "z"]);
@@ -1267,7 +1521,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(names(&panel), ["a"]);
-        let change = panel.finish_load(request, None).unwrap();
+        let change = panel.finish_load(request, None, None).unwrap();
         assert!(change.layout);
         assert_eq!(names(&panel), ["b"]);
     }
@@ -1299,6 +1553,7 @@ mod tests {
             full: true,
             upserts: vec![file("a", 1)],
             removes: vec![],
+            ..Update::default()
         };
         panel.apply_update(request, full).unwrap();
         assert_eq!(*panel.state(), LoadState::Complete);

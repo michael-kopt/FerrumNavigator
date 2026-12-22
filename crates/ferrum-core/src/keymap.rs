@@ -40,7 +40,11 @@ pub enum Action {
     ContextMenu,
     FindFiles,
     DeletePermanently,
-    // Planned for later milestones; shown, but not yet available.
+    Rename,
+    /// Every file below the folder in one list, and back.
+    BranchView,
+    BranchOptions,
+    MultiRename,
     View,
     Edit,
     Copy,
@@ -50,7 +54,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 34] = [
+    pub const ALL: [Action; 38] = [
         Action::Open,
         Action::GoParent,
         Action::SwitchPanel,
@@ -86,6 +90,10 @@ impl Action {
         Action::ContextMenu,
         Action::FindFiles,
         Action::DeletePermanently,
+        Action::Rename,
+        Action::BranchView,
+        Action::BranchOptions,
+        Action::MultiRename,
     ];
 
     /// The name used in the settings file (`key.<id>=…`).
@@ -96,11 +104,6 @@ impl Action {
     /// The name shown in menus and on function-key buttons.
     pub fn label(self) -> &'static str {
         self.info().1
-    }
-
-    /// False for actions planned for later milestones.
-    pub fn available(self) -> bool {
-        !matches!(self, Action::Copy | Action::Move)
     }
 
     pub fn from_id(id: &str) -> Option<Action> {
@@ -137,6 +140,10 @@ impl Action {
             Action::ContextMenu => ("context_menu", "Context menu"),
             Action::FindFiles => ("find_files", "Find files"),
             Action::DeletePermanently => ("delete_permanently", "Delete permanently"),
+            Action::Rename => ("rename", "Rename"),
+            Action::BranchView => ("branch_view", "Branch view"),
+            Action::BranchOptions => ("branch_options", "Branch view options"),
+            Action::MultiRename => ("multi_rename", "Multi-rename"),
             Action::View => ("view", "View"),
             Action::Edit => ("edit", "Edit"),
             Action::Copy => ("copy", "Copy"),
@@ -352,9 +359,13 @@ impl Default for Keymap {
             (Chord::shift(0x79), A::ContextMenu),
             (Chord::new(0x5D), A::ContextMenu),
             (Chord::alt(0x76), A::FindFiles),
+            (Chord::ctrl(0x42), A::BranchView),
+            (Chord::ctrl_shift(0x42), A::BranchOptions),
+            (Chord::ctrl(0x4D), A::MultiRename),
             (Chord::new(0x73), A::Edit),
             (Chord::new(0x74), A::Copy),
             (Chord::new(0x75), A::Move),
+            (Chord::shift(0x75), A::Rename),
             (Chord::new(0x76), A::NewFolder),
             (Chord::new(0x77), A::Delete),
             (Chord::new(0x2E), A::Delete),

@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::branch::{self, Listing, Lookup, Scan};
 use crate::entry::{Attributes, Entry, EntryKind};
 use crate::metrics;
 use crate::panel::{RequestId, Update};
@@ -177,6 +178,8 @@ pub enum LoadEvent {
         side: Side,
         request: RequestId,
         error: Option<String>,
+        /// For a branch view.
+        scan: Option<Scan>,
     },
     /// Changes after the listing completed.
     Update {
@@ -232,8 +235,9 @@ impl Loader {
     }
 
     /// Starts listing and watching `path` for `side`, cancelling that side's
-    /// previous worker.
-    pub fn start(&self, side: Side, request: RequestId, path: PathBuf) {
+    /// previous worker. With `listing` it lists that instead, without
+    /// watching: a whole tree changes too often.
+    pub fn start(&self, side: Side, request: RequestId, path: PathBuf, listing: Option<Listing>) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Some(previous) = self.cancel[side.index()]
             .lock()
@@ -255,16 +259,81 @@ impl Loader {
         let watcher = self.watcher.clone();
         let spawned = thread::Builder::new()
             .name(format!("load-{side:?}-{request}"))
-            .spawn(move || worker.run(&*enumerator, watcher.as_deref(), &path));
+            .spawn(move || match listing {
+                Some(listing) => worker.run_listing(&*enumerator, &path, &listing),
+                None => worker.run(&*enumerator, watcher.as_deref(), &path),
+            });
+
         if let Err(error) = spawned {
             // Report through the normal path so the panel leaves "loading".
             let _ = self.sender.try_send(LoadEvent::Done {
                 side,
                 request,
                 error: Some(format!("could not start worker: {error}")),
+                scan: None,
             });
             (self.waker)();
         }
+    }
+
+    /// Stops that side's worker. What it already sent may still arrive.
+    pub fn stop(&self, side: Side) {
+        if let Some(cancel) = &*self.cancel[side.index()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Looks `paths` below `root` up again, on a thread, and reports them as
+    /// an update of `request`: how a branch view follows a finished job.
+    /// Folders are left alone unless the view has some.
+    pub fn recheck(
+        &self,
+        side: Side,
+        request: RequestId,
+        root: PathBuf,
+        paths: Vec<PathBuf>,
+        with_folders: bool,
+        focus: Option<OsString>,
+    ) {
+        let worker = Worker {
+            side,
+            request,
+            cancel: Arc::default(),
+            sender: self.sender.clone(),
+            waker: self.waker.clone(),
+            pending: self.pending.clone(),
+        };
+        let enumerator = self.enumerator.clone();
+        // Without the thread the view stays as it is until refreshed.
+        let _ = thread::Builder::new()
+            .name(format!("recheck-{side:?}-{request}"))
+            .spawn(move || {
+                let mut update = Update {
+                    focus,
+                    ..Update::default()
+                };
+                let mut lookup = Lookup {
+                    enumerator: &*enumerator,
+                    root: &root,
+                    folder: None,
+                };
+                for path in paths {
+                    match lookup.get(&path) {
+                        Ok(Some(entry)) if entry.is_dir() && !with_folders => {}
+                        Ok(Some(entry)) => update.upserts.push(entry),
+                        Ok(None) => update.removes.push(path.into_os_string()),
+                        Err(_) => {}
+                    }
+                }
+                worker.send(LoadEvent::Update {
+                    side,
+                    request,
+                    update,
+                });
+            });
     }
 
     /// Takes every waiting event. Call when woken; clears the wake flag first
@@ -325,11 +394,26 @@ impl Worker {
 
     /// Streams the listing. Returns whether it succeeded.
     fn list(&self, enumerator: &dyn Enumerator, path: &Path) -> bool {
+        self.stream(|sink| enumerator.enumerate(path, sink).map(|()| None))
+    }
+
+    fn run_listing(&self, enumerator: &dyn Enumerator, path: &Path, listing: &Listing) {
+        self.stream(|sink| match listing {
+            Listing::Tree(options) => branch::walk(enumerator, path, options, sink).map(Some),
+            Listing::Found(found) => Ok(Some(branch::list_found(enumerator, found, sink))),
+        });
+    }
+
+    /// Sends what `produce` lists in batches, then how it ended.
+    fn stream(
+        &self,
+        produce: impl FnOnce(&mut dyn FnMut(Entry) -> ControlFlow<()>) -> io::Result<Option<Scan>>,
+    ) -> bool {
         let mut batch = Vec::with_capacity(FIRST_BATCH);
         let mut limit = FIRST_BATCH;
         let mut last_flush = Instant::now();
 
-        let result = enumerator.enumerate(path, &mut |entry| {
+        let result = produce(&mut |entry| {
             if self.cancelled() {
                 return ControlFlow::Break(());
             }
@@ -353,11 +437,16 @@ impl Worker {
                 entries: batch,
             });
         }
-        let succeeded = result.is_ok();
+        let (error, scan) = match result {
+            Ok(scan) => (None, scan),
+            Err(error) => (Some(error.to_string()), None),
+        };
+        let succeeded = error.is_none();
         self.send(LoadEvent::Done {
             side: self.side,
             request: self.request,
-            error: result.err().map(|e| e.to_string()),
+            error,
+            scan,
         });
         succeeded
     }
@@ -411,7 +500,7 @@ impl Worker {
                         update: Update {
                             full: true,
                             upserts,
-                            removes: Vec::new(),
+                            ..Update::default()
                         },
                     }),
                     Err(error) => {
@@ -521,7 +610,7 @@ mod tests {
             None,
             Arc::new(move || waker_signal.wake()),
         );
-        loader.start(Side::Left, 1, dir.clone());
+        loader.start(Side::Left, 1, dir.clone(), None);
         let (count, error) = collect_until_done(&loader, &signal, Side::Left);
         assert_eq!(count, 1001);
         assert_eq!(error, None);
@@ -537,7 +626,7 @@ mod tests {
             None,
             Arc::new(move || waker_signal.wake()),
         );
-        loader.start(Side::Right, 1, absent_dir("missing"));
+        loader.start(Side::Right, 1, absent_dir("missing"), None);
         let (count, error) = collect_until_done(&loader, &signal, Side::Right);
         assert_eq!(count, 0);
         assert!(error.is_some());
@@ -598,8 +687,8 @@ mod tests {
         let dir = temp_dir("local");
         std::fs::write(dir.join("a.txt"), b"x").unwrap();
 
-        loader.start(Side::Left, 1, PathBuf::from("stall"));
-        loader.start(Side::Right, 1, dir.clone());
+        loader.start(Side::Left, 1, PathBuf::from("stall"), None);
+        loader.start(Side::Right, 1, dir.clone(), None);
         let (count, error) = collect_until_done(&loader, &signal, Side::Right);
         assert_eq!((count, error), (1, None));
 
@@ -677,7 +766,7 @@ mod tests {
         let dir = temp_dir("watch-names");
         std::fs::write(dir.join("old.txt"), b"x").unwrap();
         let (loader, signal, watcher) = watched_loader();
-        loader.start(Side::Left, 7, dir.clone());
+        loader.start(Side::Left, 7, dir.clone(), None);
         collect_until_done(&loader, &signal, Side::Left);
 
         std::fs::remove_file(dir.join("old.txt")).unwrap();
@@ -705,7 +794,7 @@ mod tests {
         let dir = temp_dir("watch-rescan");
         std::fs::write(dir.join("a"), b"").unwrap();
         let (loader, signal, watcher) = watched_loader();
-        loader.start(Side::Left, 1, dir.clone());
+        loader.start(Side::Left, 1, dir.clone(), None);
         collect_until_done(&loader, &signal, Side::Left);
 
         std::fs::write(dir.join("b"), b"").unwrap();
@@ -722,7 +811,7 @@ mod tests {
     fn a_deleted_location_is_reported_lost() {
         let dir = temp_dir("watch-lost");
         let (loader, signal, watcher) = watched_loader();
-        loader.start(Side::Right, 1, dir.clone());
+        loader.start(Side::Right, 1, dir.clone(), None);
         collect_until_done(&loader, &signal, Side::Right);
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -741,11 +830,11 @@ mod tests {
         let first = temp_dir("watch-stop-1");
         let second = temp_dir("watch-stop-2");
         let (loader, signal, watcher) = watched_loader();
-        loader.start(Side::Left, 1, first.clone());
+        loader.start(Side::Left, 1, first.clone(), None);
         collect_until_done(&loader, &signal, Side::Left);
         assert_eq!(watcher.live(), 1);
 
-        loader.start(Side::Left, 2, second.clone());
+        loader.start(Side::Left, 2, second.clone(), None);
         collect_until_done(&loader, &signal, Side::Left);
         // The old worker drops its watch at its next cancellation check.
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -760,7 +849,7 @@ mod tests {
     #[test]
     fn a_failed_listing_does_not_keep_watching() {
         let (loader, signal, watcher) = watched_loader();
-        loader.start(Side::Left, 1, absent_dir("watch-fail"));
+        loader.start(Side::Left, 1, absent_dir("watch-fail"), None);
         let (_, error) = collect_until_done(&loader, &signal, Side::Left);
         assert!(error.is_some());
         let deadline = Instant::now() + Duration::from_secs(5);

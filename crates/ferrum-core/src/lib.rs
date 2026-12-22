@@ -7,9 +7,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod branch;
 pub mod entry;
 pub mod fileops;
 pub mod icon_kind;
+pub mod job;
+pub mod journal;
 pub mod keymap;
 pub mod loader;
 pub mod location;
@@ -17,12 +20,16 @@ pub mod mask;
 pub mod metrics;
 pub mod navigator;
 pub mod panel;
+pub mod plan;
+pub mod rename;
+pub mod rename_job;
 pub mod search;
 pub mod settings;
 pub mod sort;
 pub mod text;
 pub mod viewer;
 
+pub use branch::{BranchOptions, Found, Listing, Scan};
 pub use entry::{Attributes, Entry, EntryKind};
 pub use icon_kind::IconKind;
 pub use loader::{DirChange, Enumerator, Side, StdEnumerator, Waker, WatchGuard, Watcher};

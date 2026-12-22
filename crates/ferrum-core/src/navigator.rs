@@ -1,15 +1,16 @@
 //! The two-panel presenter: maps commands to panel changes and routes
 //! background results to the right panel.
 
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::branch::{BranchOptions, Found, Listing, after_rename, relative_to};
 use crate::loader::{Enumerator, LoadEvent, Loader, Side, Waker, Watcher};
 use crate::location;
 use crate::mask::Mask;
-use crate::panel::{OpenAction, Panel, TabState, ViewChange};
+use crate::panel::{LoadState, OpenAction, Panel, TabState, ViewChange};
 use crate::sort::SortKey;
 
 /// A user intent, independent of the key or mouse action that produced it.
@@ -174,7 +175,8 @@ impl Navigator {
         (labels, tabs.active)
     }
 
-    /// Every tab's state, the shown one taken live, for saving.
+    /// Every tab's state, the shown one taken live, for saving: a branch
+    /// view counts as the folder it was opened from.
     pub fn tab_states(&self, side: Side) -> (Vec<TabState>, usize) {
         let tabs = &self.tabs[side.index()];
         let states = tabs
@@ -183,9 +185,9 @@ impl Navigator {
             .enumerate()
             .map(|(i, tab)| {
                 if i == tabs.active {
-                    self.panel(side).snapshot()
+                    self.panel(side).snapshot().settled()
                 } else {
-                    tab.state.clone()
+                    tab.state.clone().settled()
                 }
             })
             .collect();
@@ -286,10 +288,14 @@ impl Navigator {
 
     /// Bookkeeping for a load that was just begun.
     fn started(&mut self, side: Side, request: crate::panel::RequestId, path: PathBuf) {
-        if let Some(letter) = location::drive_letter(&path) {
+        let listing = self.panel(side).branch().cloned();
+        // The folder searched is not a place the user went to.
+        if !matches!(listing, Some(Listing::Found(_)))
+            && let Some(letter) = location::drive_letter(&path)
+        {
             self.drive_places[side.index()].insert(letter, path.clone());
         }
-        self.loader.start(side, request, path);
+        self.loader.start(side, request, path, listing);
     }
 
     pub fn history(&self, side: Side) -> &History {
@@ -313,11 +319,8 @@ impl Navigator {
     }
 
     fn place(&self, side: Side) -> Option<Place> {
-        let panel = self.panel(side);
-        Some(Place {
-            path: panel.location()?.to_path_buf(),
-            focus: panel.cursor_name(),
-        })
+        let (path, focus) = self.panel(side).place()?;
+        Some(Place { path, focus })
     }
 
     /// Moves `steps` places back (or forward) in a panel's history.
@@ -350,6 +353,229 @@ impl Navigator {
             Some(path) => self.load(side, path, Some(focus), true),
             None => Effects::default(),
         }
+    }
+
+    /// After a job: re-lists each panel that shows `folder`. `done` items
+    /// lose their marks; the cursor goes to `focus` when given.
+    pub fn refresh_folder(
+        &mut self,
+        folder: &Path,
+        done: &[OsString],
+        focus: Option<&OsStr>,
+    ) -> Effects {
+        let mut effects = Effects::default();
+        let wanted = folder.to_string_lossy().to_lowercase();
+        for side in [Side::Left, Side::Right] {
+            let panel = &mut self.panels[side.index()];
+            let shown = panel
+                .location()
+                .is_some_and(|l| l.to_string_lossy().to_lowercase() == wanted);
+            if !shown || panel.branch().is_some() {
+                continue;
+            }
+            let mut change = panel.unmark(done);
+            if let Some((path, cursor)) = panel.refresh_action() {
+                let cursor = focus.map(OsStr::to_os_string).or(cursor);
+                let (request, loading) = panel.begin_load(path.clone(), cursor, true);
+                change.merge(loading);
+                self.started(side, request, path);
+            }
+            effects.panel(side).merge(change);
+        }
+        effects
+    }
+
+    /// After a job or a delete: brings branch views up to date, which do
+    /// not watch their folders. `names` in `folder` may be gone, `done` lose
+    /// their marks, and files may have been `added` anywhere below that
+    /// folder, which takes a new scan of a branch view; search results get
+    /// nothing new. The cursor goes to `focus`, the new name of a renamed
+    /// item.
+    pub fn refresh_branches(
+        &mut self,
+        folder: &Path,
+        names: &[OsString],
+        done: &[OsString],
+        added: Option<&Path>,
+        focus: Option<&OsStr>,
+    ) -> Effects {
+        let mut effects = Effects::default();
+        for side in [Side::Left, Side::Right] {
+            let panel = &mut self.panels[side.index()];
+            let (Some(root), true) = (
+                panel.location().map(Path::to_path_buf),
+                panel.branch().is_some(),
+            ) else {
+                continue;
+            };
+            let below = |names: &[OsString]| -> Vec<OsString> {
+                names
+                    .iter()
+                    .filter_map(|name| relative_to(&root, &folder.join(name)))
+                    .map(PathBuf::into_os_string)
+                    .collect()
+            };
+            let mut focus = focus.and_then(|name| relative_to(&root, &folder.join(name)));
+            effects.panel(side).merge(panel.unmark(&below(done)));
+            let found = matches!(panel.branch(), Some(Listing::Found(_)));
+            let scan_again = !found
+                && added.is_some_and(|added| {
+                    relative_to(&root, added).is_some() || relative_to(added, &root).is_some()
+                });
+            if scan_again && let Some((path, cursor)) = panel.refresh_action() {
+                let focus = focus.map(PathBuf::into_os_string).or(cursor);
+                let (request, change) = panel.begin_load(path.clone(), focus, true);
+                effects.panel(side).merge(change);
+                self.started(side, request, path);
+                continue;
+            }
+            // What is listed at or below the folders and files touched.
+            // Those above the root touch everything.
+            let touched: HashSet<String> = names
+                .iter()
+                .map(|name| folder.join(name))
+                .chain(added.map(Path::to_path_buf))
+                .filter_map(|path| {
+                    relative_to(&root, &path)
+                        .or_else(|| relative_to(&path, &root).map(|_| PathBuf::new()))
+                })
+                .map(|path| path.to_string_lossy().to_lowercase())
+                .collect();
+            let mut paths = panel.listed_below(&touched);
+            if let (Some(to), [name]) = (&focus, names) {
+                if paths.is_empty() {
+                    // Renamed in the other panel, and not listed here.
+                    focus = None;
+                } else if let Some(from) = relative_to(&root, &folder.join(name)) {
+                    panel.follow_renames(&|path| after_rename(path, &from, to));
+                    paths.extend(
+                        panel.listed_below(&HashSet::from([to.to_string_lossy().to_lowercase()])),
+                    );
+                    paths.push(to.clone());
+                }
+            }
+            if !found && *panel.state() == LoadState::Loading {
+                // The scan may still deliver what is gone by now.
+                paths.extend(below(names).into_iter().map(PathBuf::from));
+            }
+            if !paths.is_empty() {
+                let request = panel.request();
+                let focus = focus.map(PathBuf::into_os_string);
+                self.loader
+                    .recheck(side, request, root, paths, found, focus);
+            }
+        }
+        effects
+    }
+
+    /// After a multi-rename: shows the new names, given as old and new full
+    /// paths, with the cursor still on its item. Renamed items lose their
+    /// marks.
+    pub fn items_renamed(&mut self, renamed: &[(PathBuf, PathBuf)]) -> Effects {
+        let mut effects = Effects::default();
+        let fold = |path: &Path| path.to_string_lossy().to_lowercase();
+        for side in [Side::Left, Side::Right] {
+            let panel = &mut self.panels[side.index()];
+            let Some(root) = panel.location().map(Path::to_path_buf) else {
+                continue;
+            };
+            let below: HashMap<String, PathBuf> = renamed
+                .iter()
+                .filter_map(|(from, to)| {
+                    Some((fold(&relative_to(&root, from)?), relative_to(&root, to)?))
+                })
+                // Not the folder shown itself.
+                .filter(|(from, _)| !from.is_empty())
+                .collect();
+            // The new path of an item, or of one inside a renamed folder.
+            let new_path = |path: &Path| {
+                path.ancestors().find_map(|above| {
+                    let new = below.get(&fold(above))?;
+                    after_rename(path, above, new)
+                })
+            };
+            let old: Vec<OsString> = below.keys().map(OsString::from).collect();
+            let touched: HashSet<String> = below.keys().cloned().collect();
+            let mut paths = panel.listed_below(&touched);
+            if paths.is_empty() {
+                continue;
+            }
+            let cursor = panel.cursor_name();
+            let focus =
+                cursor.map(|name| new_path(Path::new(&name)).map_or(name, PathBuf::into_os_string));
+            effects.panel(side).merge(panel.unmark(&old));
+            let scanning = *panel.state() == LoadState::Loading;
+            let found = matches!(panel.branch(), Some(Listing::Found(_)));
+            panel.follow_renames(&new_path);
+            // Only a finished branch view is worth not listing again.
+            if panel.branch().is_none() || scanning || found {
+                let (request, change) = panel.begin_load(root.clone(), focus, true);
+                effects.panel(side).merge(change);
+                self.started(side, request, root);
+                continue;
+            }
+            let new: Vec<PathBuf> = paths.iter().filter_map(|p| new_path(p)).collect();
+            paths.extend(new);
+            let request = panel.request();
+            self.loader
+                .recheck(side, request, root, paths, false, focus);
+        }
+        effects
+    }
+
+    /// Ctrl+B: every file below the active panel's folder, or back.
+    pub fn toggle_branch(&mut self, options: BranchOptions) -> Effects {
+        if self.panel(self.active).branch().is_some() {
+            self.leave_branch()
+        } else {
+            self.show_branch(options)
+        }
+    }
+
+    pub fn show_branch(&mut self, options: BranchOptions) -> Effects {
+        let side = self.active;
+        let shown = self.panels[side.index()].show_branch(options);
+        self.reloading(side, shown)
+    }
+
+    /// Shows search results in the active panel; Ctrl+B, Backspace and
+    /// `..` return to its folder.
+    pub fn show_found(&mut self, found: Found) -> Effects {
+        let side = self.active;
+        let shown = self.panels[side.index()].show_found(found);
+        self.reloading(side, Some(shown))
+    }
+
+    fn leave_branch(&mut self) -> Effects {
+        let side = self.active;
+        let left = self.panels[side.index()].leave_branch();
+        self.reloading(side, left)
+    }
+
+    fn reloading(
+        &mut self,
+        side: Side,
+        begun: Option<(crate::panel::RequestId, ViewChange)>,
+    ) -> Effects {
+        let mut effects = Effects::default();
+        if let Some((request, change)) = begun
+            && let Some(path) = self.panel(side).location().map(Path::to_path_buf)
+        {
+            self.started(side, request, path);
+            effects.panel(side).merge(change);
+        }
+        effects
+    }
+
+    /// Stops the active panel's branch scan, keeping what was found.
+    /// `None` when none is running.
+    pub fn stop_scan(&mut self) -> Option<Effects> {
+        let side = self.active;
+        let change = self.panels[side.index()].stop_scan()?;
+        self.loader.stop(side);
+        let mut effects = Effects::default();
+        effects.panel(side).merge(change);
+        Some(effects)
     }
 
     /// Quick filter for the active panel; empty text removes it.
@@ -450,6 +676,7 @@ impl Navigator {
         match action {
             OpenAction::None => Effects::default(),
             OpenAction::Navigate { path, focus } => self.navigate(self.active, path, focus),
+            OpenAction::LeaveBranch => self.leave_branch(),
             OpenAction::Launch(path) => Effects {
                 launch: Some(path),
                 ..Effects::default()
@@ -474,7 +701,11 @@ impl Navigator {
                     side,
                     request,
                     error,
-                } => (side, self.panels[side.index()].finish_load(request, error)),
+                    scan,
+                } => (
+                    side,
+                    self.panels[side.index()].finish_load(request, error, scan),
+                ),
                 LoadEvent::Update {
                     side,
                     request,
@@ -577,6 +808,197 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
             nav.drain_results();
         }
+    }
+
+    fn paths(nav: &Navigator) -> Vec<String> {
+        let panel = nav.panel(Side::Left);
+        (0..panel.row_count())
+            .filter_map(|row| match panel.row(row)? {
+                crate::panel::Row::Entry { entry, .. } => {
+                    Some(entry.path().to_string_lossy().replace('\\', "/"))
+                }
+                crate::panel::Row::Parent => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_branch_view_returns_to_the_place_it_came_from() {
+        use crate::panel::LoadState;
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/".into(), None);
+        settle(&mut nav, &rx);
+        nav.execute(Command::ToggleMarkAndAdvance); // docs; cursor on readme
+        nav.set_filter("d");
+        nav.toggle_branch(BranchOptions::default());
+        settle(&mut nav, &rx);
+        assert_eq!(paths(&nav), ["docs/a.txt", "readme.txt"]);
+        let panel = nav.panel(Side::Left);
+        assert_eq!(panel.filter(), None);
+        assert_eq!(panel.scan().map(|s| s.folders), Some(3));
+        // Saved tabs and history know the folder, not the view.
+        assert_eq!(nav.tab_states(Side::Left).0[0].filter.as_deref(), Some("d"));
+        nav.execute(Command::Home);
+        nav.execute(Command::Open); // ".." leaves the view
+        settle(&mut nav, &rx);
+        let panel = nav.panel(Side::Left);
+        assert!(panel.branch().is_none());
+        assert_eq!(panel.cursor_name(), Some("readme.txt".into()));
+        assert_eq!(panel.filter(), Some("d"));
+        assert_eq!(panel.target_names(), ["docs"]);
+
+        // A tab keeps its branch view; stopping labels it.
+        nav.set_filter("");
+        nav.toggle_branch(BranchOptions::parse("0").unwrap());
+        assert!(nav.stop_scan().is_some());
+        assert_eq!(*nav.panel(Side::Left).state(), LoadState::Stopped);
+        assert!(nav.stop_scan().is_none());
+        nav.execute(Command::NewTab);
+        nav.toggle_branch(BranchOptions::default());
+        nav.execute(Command::PreviousTab);
+        settle(&mut nav, &rx);
+        assert_eq!(paths(&nav), ["readme.txt"]);
+    }
+
+    #[test]
+    fn found_items_are_listed_acted_on_once_and_followed() {
+        let root = crate::testing::temp_root().join(format!("ferrum-found-{}", std::process::id()));
+        let at = |path: &str| root.join(path);
+        for file in ["home/h.txt", "in/dir/one.txt", "in/two.txt", "in/other.txt"] {
+            std::fs::create_dir_all(at(file).parent().unwrap()).unwrap();
+            std::fs::write(at(file), file).unwrap();
+        }
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let waker: Waker = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let mut nav = Navigator::new(Arc::new(crate::loader::StdEnumerator), None, waker);
+        nav.navigate(Side::Left, at("home"), None);
+        settle(&mut nav, &rx);
+        nav.execute(Command::CursorDown);
+        let hits = ["in/dir", "in/dir/one.txt", "in/two.txt"].map(at);
+        let found = Found::new(&[at("in")], hits, "*".into(), false).unwrap();
+        nav.show_found(found);
+        settle(&mut nav, &rx);
+        assert_eq!(paths(&nav), ["dir", "dir/one.txt", "two.txt"]);
+        assert!(!nav.panel(Side::Left).incomplete());
+        nav.execute(Command::InvertMarks {
+            include_folders: true,
+        });
+        let done = nav.panel(Side::Left).target_names();
+        assert_eq!(done, ["dir", "two.txt"], "one.txt goes with its folder");
+        while rx.try_recv().is_ok() {}
+        // A copy done: every mark goes, and nothing new joins.
+        nav.refresh_branches(&at("in"), &done, &done, Some(&at("in")), None);
+        assert_eq!(nav.panel(Side::Left).totals().marked_files, 0);
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        nav.drain_results();
+        assert_eq!(paths(&nav), ["dir", "dir/one.txt", "two.txt"]);
+
+        let until = |nav: &mut Navigator, expected: &[&str]| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while paths(nav) != expected && std::time::Instant::now() < end {
+                let _ = rx.recv_timeout(std::time::Duration::from_millis(100));
+                nav.drain_results();
+            }
+            assert_eq!(paths(nav), expected);
+        };
+        // A renamed folder takes its files along, also after a refresh.
+        std::fs::rename(at("in/dir"), at("in/new")).unwrap();
+        let names = [OsString::from("dir")];
+        nav.refresh_branches(&at("in"), &names, &names, None, Some(OsStr::new("new")));
+        until(&mut nav, &["new", "new/one.txt", "two.txt"]);
+        assert_eq!(nav.panel(Side::Left).cursor_name(), Some("new".into()));
+        nav.execute(Command::Refresh);
+        until(&mut nav, &["new", "new/one.txt", "two.txt"]);
+        // A deleted folder too.
+        std::fs::remove_dir_all(at("in/new")).unwrap();
+        nav.refresh_branches(&at("in"), &["new".into()], &[], None, None);
+        until(&mut nav, &["two.txt"]);
+
+        // History and Backspace know only the folder it was opened from.
+        nav.navigate(Side::Left, at("in"), None);
+        assert_eq!(
+            nav.history(Side::Left).back.last().unwrap().path,
+            at("home")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn panels_follow_swapped_names() {
+        let root =
+            crate::testing::temp_root().join(format!("ferrum-renamed-{}", std::process::id()));
+        let at = |path: &str| root.join(path);
+        for file in ["a.txt", "b.txt", "sub/c.txt"] {
+            std::fs::create_dir_all(at(file).parent().unwrap()).unwrap();
+            std::fs::write(at(file), file).unwrap();
+        }
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let waker: Waker = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let mut nav = Navigator::new(Arc::new(crate::loader::StdEnumerator), None, waker);
+        nav.navigate(Side::Left, root.clone(), Some("a.txt".into()));
+        nav.navigate(Side::Right, root.clone(), None);
+        settle(&mut nav, &rx);
+        nav.execute(Command::Activate(Side::Right));
+        let hits = ["a.txt", "sub/c.txt"].map(at);
+        nav.show_found(Found::new(std::slice::from_ref(&root), hits, "*".into(), false).unwrap());
+        settle(&mut nav, &rx);
+        std::fs::rename(at("a.txt"), at("t")).unwrap();
+        std::fs::rename(at("b.txt"), at("a.txt")).unwrap();
+        std::fs::rename(at("t"), at("b.txt")).unwrap();
+        std::fs::rename(at("sub/c.txt"), at("sub/d.txt")).unwrap();
+        while rx.try_recv().is_ok() {}
+        nav.items_renamed(&[
+            (at("a.txt"), at("b.txt")),
+            (at("b.txt"), at("a.txt")),
+            (at("sub/c.txt"), at("sub/d.txt")),
+        ]);
+        settle(&mut nav, &rx);
+        assert_eq!(nav.panel(Side::Left).cursor_name(), Some("b.txt".into()));
+        let listed = |nav: &Navigator| {
+            let panel = nav.panel(Side::Right);
+            let mut names: Vec<String> = (0..panel.row_count())
+                .filter_map(|row| match panel.row(row)? {
+                    crate::panel::Row::Entry { entry, .. } => {
+                        Some(entry.path().to_string_lossy().replace('\\', "/"))
+                    }
+                    crate::panel::Row::Parent => None,
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while listed(&nav) != ["b.txt", "sub/d.txt"] && std::time::Instant::now() < end {
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(100));
+            nav.drain_results();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(listed(&nav), ["b.txt", "sub/d.txt"]);
+    }
+
+    #[test]
+    fn a_finished_job_updates_the_branch_view() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/".into(), None);
+        nav.toggle_branch(BranchOptions::default());
+        settle(&mut nav, &rx);
+        nav.execute(Command::CursorDown);
+        nav.execute(Command::ToggleMarkAndAdvance); // docs/a.txt
+        let done: Vec<OsString> = nav.panel(Side::Left).target_names();
+        // The fixture says that nothing exists any more.
+        nav.refresh_branches(Path::new("/"), &done, &done, None, None);
+        while paths(&nav).len() > 1 {
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            nav.drain_results();
+        }
+        assert_eq!(paths(&nav), ["readme.txt"]);
+        assert_eq!(nav.panel(Side::Left).totals().marked_files, 0);
     }
 
     #[test]

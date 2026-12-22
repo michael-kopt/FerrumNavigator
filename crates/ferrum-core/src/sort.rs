@@ -11,6 +11,8 @@ pub enum SortKey {
     Extension,
     Size,
     Modified,
+    /// By folder, in a branch view.
+    Folder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,11 +64,13 @@ impl Sort {
                 SortKey::Extension => a.sort_ext().cmp(b.sort_ext()),
                 SortKey::Size => a.size().cmp(&b.size()),
                 SortKey::Modified => a.modified().cmp(&b.modified()),
+                SortKey::Folder => a.folder_key().cmp(b.folder_key()),
             }
         };
         let ordered = by_key
             .then_with(|| a.sort_key().cmp(b.sort_key()))
-            .then_with(|| a.name().cmp(b.name()));
+            .then_with(|| a.name().cmp(b.name()))
+            .then_with(|| a.folder_key().cmp(b.folder_key()));
         if self.descending && !(a.is_dir() && self.key != SortKey::Name) {
             ordered.reverse()
         } else {

@@ -11,30 +11,37 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Instant;
 
 use ferrum_core::fileops::{self, NewFolder};
+use ferrum_core::journal::Interrupted;
 use ferrum_core::keymap::{Action, Chord, Keymap};
+use ferrum_core::plan::{self, Destination, Operation};
+use ferrum_core::rename::Preset;
+use ferrum_core::rename_job::{self, Renamed, Work};
 use ferrum_core::settings::{
     ExtensionColor, Loaded, SavedTab, Settings, SettingsFile, ThemeChoice, WindowPlacement,
     editor_command,
 };
 use ferrum_core::{
-    Command, Effects, Navigator, Panel, Side, SortKey, TabState, Waker, location, metrics,
+    BranchOptions, Command, Effects, Found, Navigator, Panel, Row, Side, SortKey, TabState, Waker,
+    location, metrics,
 };
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, CreateFontIndirectW, CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HDC,
     InvalidateRect, MONITOR_DEFAULTTONULL, MonitorFromRect, SetBkColor, SetTextColor, UpdateWindow,
 };
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, RevokeDragDrop};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
@@ -49,15 +56,15 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::DragDetect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_UP,
+    GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY,
+    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::Shell::IContextMenu;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetMenu,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetMenu,
     GetMessageTime, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTCLIENT,
     IDC_ARROW, IDC_SIZEWE, IDYES, IsIconic, IsZoomed, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR,
     MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_STRING, MSG,
@@ -78,14 +85,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::chrome::{self, FunctionStrip, MenuCommand};
+use crate::copy_ops::WindowsOps;
 use crate::drives;
+use crate::drop_target::{self, Dropped};
 use crate::find;
 use crate::fs_enum::FindFileEnumerator;
 use crate::icons::{IconCache, IconMode, WM_APP_ICONS, destroy_list};
+use crate::multi_rename;
 use crate::panel_view::{Palette, PanelView, Theme, column_sort_key};
 use crate::shell;
 use crate::shell_items;
 use crate::shell_ops::{self, DeleteMode, Outcome};
+use crate::transfer::{self, Finished, Sources};
 use crate::viewer;
 use crate::watch::DirectoryWatcher;
 
@@ -95,6 +106,9 @@ const CLASS_NAME: PCWSTR = w!("FerrumNavigatorMain");
 const WM_APP_RESULTS: u32 = WM_APP + 1;
 /// Posted with a `Box<String>` in lParam to show an error.
 const WM_APP_ERROR: u32 = WM_APP + 2;
+/// lParam is a `Box<(PathBuf, Vec<OsString>)>`: a folder and what was to be
+/// deleted from it.
+const WM_APP_DELETED: u32 = WM_APP + 4;
 
 /// Initial window size at 96 DPI.
 const INITIAL_WIDTH: i32 = 1200;
@@ -125,6 +139,8 @@ pub fn run() -> Result<u8> {
     register_class(instance)?;
     viewer::register_class()?;
     find::register_class()?;
+    multi_rename::register_class()?;
+    transfer::register_class()?;
     let result = create_main_window(instance).and_then(|hwnd| {
         let file = settings_file();
         let loaded = file.load();
@@ -230,6 +246,10 @@ struct App {
     /// Set while a message about the prompt is up, so the prompt survives
     /// losing focus to it.
     prompt_held: Cell<bool>,
+    /// What the rename prompt renames, from when it opened.
+    renaming: RefCell<Option<(PathBuf, OsString)>>,
+    /// Exit as soon as the stopped jobs have ended.
+    closing: Cell<bool>,
     /// The last mask used for marking, offered again next time.
     last_mask: RefCell<String>,
     type_ahead: RefCell<TypeAhead>,
@@ -253,15 +273,20 @@ struct Prefs {
     keys: Vec<(String, String)>,
     extension_colors: Vec<ExtensionColor>,
     editor: String,
+    /// The branch view's options, as typed.
+    branch: String,
+    rename_presets: Vec<Preset>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptKind {
+    Branch,
     Path,
     Filter,
     Mark,
     Unmark,
     NewFolder,
+    Rename,
 }
 
 #[derive(Debug, Default)]
@@ -320,6 +345,8 @@ impl App {
             icons: RefCell::new(IconCache::new(IconMode::from_env(), hwnd)),
             prompt: Cell::new(None),
             prompt_held: Cell::new(false),
+            renaming: RefCell::new(None),
+            closing: Cell::new(false),
             last_mask: RefCell::new("*.*".to_owned()),
             type_ahead: RefCell::default(),
             skip_char: Cell::new(false),
@@ -373,6 +400,17 @@ impl App {
     /// window placement), with command-line locations replacing the active
     /// tabs, and shows the window.
     fn start(&self, loaded: Loaded, args: [Option<PathBuf>; 2]) {
+        for side in [Side::Left, Side::Right] {
+            let main = self.hwnd;
+            let folder_at = move |at| {
+                // SAFETY: zero, or the App pointer, which outlives the lists.
+                let app = unsafe { GetWindowLongPtrW(main, GWLP_USERDATA) } as *const App;
+                // SAFETY: as above.
+                unsafe { app.as_ref() }?.drop_folder(side, at)
+            };
+            // Without it only dropping files here is missing.
+            let _ = drop_target::register(self.view(side).list, main, Box::new(folder_at));
+        }
         let settings = loaded.settings;
         *self.prefs.borrow_mut() = Prefs::from(&settings);
         *self.on_disk.borrow_mut() = Prefs::from(&settings);
@@ -463,6 +501,9 @@ impl App {
                 ),
             );
         }
+        let settings = self.settings.path();
+        let dir = settings.parent().unwrap_or(settings).join("jobs");
+        transfer::find_interrupted(self.hwnd, dir);
     }
 
     /// The session as it stands, for the settings file.
@@ -479,6 +520,8 @@ impl App {
             keys: source.keys,
             extension_colors: source.extension_colors,
             editor: source.editor,
+            branch: prefs.branch.clone(),
+            rename_presets: prefs.rename_presets.clone(),
             ..Settings::default()
         };
         drop(prefs);
@@ -650,6 +693,11 @@ impl App {
         self.apply(effects);
     }
 
+    fn branch_options(&self) -> BranchOptions {
+        // A damaged setting: everything.
+        BranchOptions::parse(&self.prefs.borrow().branch).unwrap_or_default()
+    }
+
     /// Shows the Explorer context menu for the targets of `side`: at `at`
     /// (screen coordinates, from a right-click), or at the cursor row. A
     /// click on empty space, or no targets, gives the folder's own menu.
@@ -778,6 +826,14 @@ impl App {
             self.edit_model(|nav| nav.set_filter(""));
         }
         self.edit_model(|nav| nav.navigate(side, folder.to_path_buf(), Some(name.to_os_string())));
+        self.come_forward();
+    }
+
+    /// Brings the main window to the front with the active panel focused.
+    fn come_forward(&self) {
+        let Ok(side) = self.nav.try_borrow().map(|nav| nav.active()) else {
+            return;
+        };
         // SAFETY: restores, raises and focuses this thread's main window.
         unsafe {
             if IsIconic(self.hwnd).as_bool() {
@@ -842,16 +898,211 @@ impl App {
         }
     }
 
+    /// F5 and F6: asks where the marked files, or the cursor file, go. The
+    /// other panel's folder is suggested.
+    fn transfer(&self, side: Side, operation: Operation) {
+        let Some((sources, other)) = self.nav.try_borrow().ok().and_then(|nav| {
+            let panel = nav.panel(side);
+            let sources = Sources {
+                operation,
+                folder: panel.location()?.to_path_buf(),
+                names: panel.target_names(),
+                incomplete: panel.incomplete(),
+            };
+            let other = nav.panel(side.other()).location().map(Path::to_path_buf);
+            (!sources.names.is_empty()).then_some((sources, other))
+        }) else {
+            beep();
+            return;
+        };
+        let suggested = transfer::suggestion(&sources, other.as_deref());
+        self.ask_transfer(sources, &suggested);
+    }
+
+    fn ask_transfer(&self, sources: Sources, suggested: &str) {
+        if let Err(error) = transfer::ask(self.hwnd, &self.separator, sources, suggested) {
+            self.warn(&format!("Cannot open the window:\n{}", error.message()));
+        }
+    }
+
+    /// Files were dropped on a panel: asks as F5 or F6 would.
+    fn on_dropped(&self, dropped: Dropped) {
+        let Some((folder, names)) = plan::common_folder(&dropped.paths) else {
+            self.warn(
+                "These files cannot be copied together. Drop those of one drive at a time, and \
+                 for a whole drive open it and choose its contents.",
+            );
+            return;
+        };
+        let sources = Sources {
+            operation: dropped.operation,
+            names,
+            folder,
+            incomplete: false,
+        };
+        self.ask_transfer(sources, &transfer::into_folder(&dropped.target));
+    }
+
+    /// Where a drop at a screen point goes: the folder row under it, or the
+    /// panel's folder.
+    fn drop_folder(&self, side: Side, mut at: POINT) -> Option<PathBuf> {
+        let view = self.view(side);
+        // SAFETY: converts a point for a live list.
+        let _ = unsafe { ScreenToClient(view.list, &mut at) };
+        let row = view.hit_row(at.x, at.y);
+        let nav = self.nav.try_borrow().ok()?;
+        let panel = nav.panel(side);
+        let folder = panel.location()?;
+        match row.and_then(|row| panel.row(row)) {
+            Some(Row::Entry { entry, .. }) if entry.is_dir() => Some(folder.join(entry.path())),
+            Some(Row::Parent) if panel.branch().is_none() => folder.parent().map(Path::to_path_buf),
+            _ => Some(folder.to_path_buf()),
+        }
+    }
+
+    /// Tells about jobs that a crash cut short. Nothing is continued; only
+    /// their temporary files are deleted, and only on a yes.
+    fn explain_interrupted(&self, jobs: Vec<Interrupted>) {
+        for job in jobs {
+            let renamed = job.renamed(&WindowsOps);
+            let text = job.text(&renamed, crate::format::date_time);
+            if !renamed.is_empty() {
+                self.offer_old_names(job, &text, &renamed);
+                continue;
+            }
+            let question = transfer::temporary_question(&job);
+            let delete = if question.is_empty() {
+                self.warn(&text);
+                false
+            } else {
+                self.confirm(&format!("{text}{question}"), false)
+            };
+            let failed: String = job
+                .dismiss(delete)
+                .iter()
+                .map(|(path, error)| format!("\n{}: {error}", path.display()))
+                .collect();
+            if !failed.is_empty() {
+                self.warn(&format!("Could not delete:{failed}"));
+            }
+        }
+    }
+
+    /// After a multi-rename that was cut short.
+    fn offer_old_names(&self, job: Interrupted, text: &str, renamed: &[Renamed]) {
+        let question = format!("{text}\n\nGive these items their old names back?");
+        if self.confirm(&question, false) {
+            let root = renamed[0].from.parent().unwrap_or(Path::new(""));
+            let outcome = rename_job::run(
+                &Work::undo(renamed),
+                &WindowsOps,
+                transfer::records().as_deref(),
+                root,
+                &AtomicBool::new(false),
+                &AtomicUsize::new(0),
+            );
+            if !outcome.is_clean() {
+                // The record stays, so that this is asked again next time.
+                self.warn(&outcome.text());
+                return;
+            }
+        }
+        job.dismiss(false);
+    }
+
+    /// A job ended: shows its result in the panels, or finishes exiting.
+    fn on_transferred(&self, finished: Finished) {
+        if self.closing.get() {
+            if !transfer::running() {
+                // SAFETY: destroys this thread's main window.
+                let _ = unsafe { DestroyWindow(self.hwnd) };
+            }
+            return;
+        }
+        let focus = finished.renamed.as_deref();
+        self.edit_model(|nav| nav.refresh_folder(&finished.folder, &finished.done, focus));
+        if finished.target != finished.folder {
+            self.edit_model(|nav| nav.refresh_folder(&finished.target, &[], None));
+        }
+        // A rename adds nothing but the new name.
+        let added = finished
+            .renamed
+            .is_none()
+            .then_some(finished.target.as_path());
+        self.edit_model(|nav| {
+            nav.refresh_branches(
+                &finished.folder,
+                &finished.names,
+                &finished.done,
+                added,
+                focus,
+            )
+        });
+    }
+
+    /// Closing with a job running asks, then waits for it to stop cleanly.
+    /// Returns true when the window may go now.
+    fn may_close(&self) -> bool {
+        if !transfer::running() {
+            return true;
+        }
+        let stop = self.confirm(
+            "Files are still being copied or moved. Stop and exit?\n\nWhat is finished stays.",
+            true,
+        );
+        if stop && !transfer::running() {
+            return true;
+        }
+        if stop {
+            self.closing.set(true);
+            transfer::cancel_all();
+        }
+        false
+    }
+
+    /// Checks a typed new name. `None` when the name did not change.
+    fn check_rename(&self, typed: &str) -> std::result::Result<Option<(Sources, PathBuf)>, String> {
+        let Some((folder, name)) = self.renaming.borrow().clone() else {
+            return Ok(None);
+        };
+        let typed = typed.trim();
+        if typed.is_empty() {
+            return Err("Type a new name.".to_owned());
+        }
+        if name == typed {
+            return Ok(None);
+        }
+        if typed.contains(['\\', '/']) || matches!(typed, "." | "..") {
+            return Err("Type a name only. To move somewhere else, use Move.".to_owned());
+        }
+        if let Some(problem) = fileops::name_problem(typed) {
+            return Err(problem);
+        }
+        let to = folder.join(typed);
+        let recase = typed.to_lowercase() == name.to_string_lossy().to_lowercase();
+        if !recase && std::fs::symlink_metadata(&to).is_ok() {
+            return Err(format!("{typed} already exists."));
+        }
+        let sources = Sources {
+            operation: Operation::Move,
+            folder,
+            names: vec![name],
+            incomplete: false,
+        };
+        Ok(Some((sources, to)))
+    }
+
     /// F8 and Shift+F8: deletes the marked files, or the cursor file, after
     /// asking. Recycling stops for a decision when the bin cannot take an
     /// item (see `shell_ops`).
     fn delete_targets(&self, side: Side, mode: DeleteMode) {
-        let (folder, names) = match self.nav.try_borrow() {
+        let (folder, names, incomplete) = match self.nav.try_borrow() {
             Ok(nav) => {
                 let panel = nav.panel(side);
                 (
                     panel.location().map(Path::to_path_buf),
                     panel.target_names(),
+                    panel.incomplete(),
                 )
             }
             Err(_) => return,
@@ -861,7 +1112,10 @@ impl App {
             let _ = unsafe { MessageBeep(MB_ICONWARNING) };
             return;
         };
-        let what = fileops::describe(&names);
+        let mut what = fileops::describe(&names);
+        if incomplete {
+            what.push_str(transfer::INCOMPLETE);
+        }
         let asked = match mode {
             DeleteMode::Recycle => {
                 self.confirm(&format!("Move to the Recycle Bin?\n\n{what}"), false)
@@ -877,6 +1131,15 @@ impl App {
         let paths = names.iter().map(|name| folder.join(name)).collect();
         let target = self.hwnd.0 as usize;
         shell_ops::delete(self.hwnd, paths, mode, move |outcome| {
+            let raw = Box::into_raw(Box::new((folder, names)));
+            // SAFETY: on success the main window takes ownership of the box;
+            // on failure it is reclaimed here.
+            unsafe {
+                let main = Some(HWND(target as *mut _));
+                if PostMessageW(main, WM_APP_DELETED, WPARAM(0), LPARAM(raw as isize)).is_err() {
+                    drop(Box::from_raw(raw));
+                }
+            }
             if let Outcome::Failed(message) = outcome {
                 post_error(target, message);
             }
@@ -924,6 +1187,16 @@ impl App {
             VK_HOME => Command::Home,
             VK_END => Command::End,
             VK_ESCAPE => {
+                self.execute(Command::Activate(side));
+                let mut stopped = false;
+                self.edit_model(|nav| {
+                    let effects = nav.stop_scan();
+                    stopped = effects.is_some();
+                    effects.unwrap_or_default()
+                });
+                if stopped {
+                    return true;
+                }
                 let filtered = self
                     .nav
                     .try_borrow()
@@ -931,7 +1204,6 @@ impl App {
                 if !filtered {
                     return false;
                 }
-                self.execute(Command::Activate(side));
                 self.edit_model(|nav| nav.set_filter(""));
                 return true;
             }
@@ -1001,7 +1273,6 @@ impl App {
                 let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
                 return true;
             }
-            // Not yet available: the key is taken, nothing happens.
             A::View => {
                 self.view_file(side);
                 return true;
@@ -1036,7 +1307,42 @@ impl App {
                 self.delete_targets(side, DeleteMode::Permanent);
                 return true;
             }
-            A::Copy | A::Move => return true,
+            A::Copy => {
+                self.transfer(side, Operation::Copy);
+                return true;
+            }
+            A::Move => {
+                self.transfer(side, Operation::Move);
+                return true;
+            }
+            A::BranchView => {
+                self.execute(Command::Activate(side));
+                let options = self.branch_options();
+                self.edit_model(|nav| nav.toggle_branch(options));
+                return true;
+            }
+            A::BranchOptions => {
+                self.open_prompt(side, PromptKind::Branch);
+                return true;
+            }
+            A::MultiRename => {
+                let asked = self.nav.try_borrow().ok().and_then(|nav| {
+                    let panel = nav.panel(side);
+                    Some((panel.location()?.to_path_buf(), panel.rename_items()))
+                });
+                match asked {
+                    Some((root, items)) if !items.is_empty() => {
+                        let presets = self.prefs.borrow().rename_presets.clone();
+                        multi_rename::open(self.hwnd, &self.separator, root, items, presets);
+                    }
+                    _ => beep(),
+                }
+                return true;
+            }
+            A::Rename => {
+                self.open_prompt(side, PromptKind::Rename);
+                return true;
+            }
         };
         self.execute(Command::Activate(side));
         self.execute(command);
@@ -1083,6 +1389,22 @@ impl App {
             self.close_prompt(open == PromptKind::Filter, false);
         }
         self.execute(Command::Activate(side));
+        if kind == PromptKind::Rename {
+            let item = self.nav.try_borrow().ok().and_then(|nav| {
+                let panel = nav.panel(side);
+                // In a branch view the file has a folder of its own.
+                let path = panel.location()?.join(panel.cursor_name()?);
+                Some((
+                    path.parent()?.to_path_buf(),
+                    path.file_name()?.to_os_string(),
+                ))
+            });
+            if item.is_none() {
+                beep();
+                return;
+            }
+            *self.renaming.borrow_mut() = item;
+        }
         let current = |f: &dyn Fn(&Panel) -> Option<String>| {
             self.nav
                 .try_borrow()
@@ -1100,8 +1422,22 @@ impl App {
                 "Filter:",
                 &current(&|panel| panel.filter().map(str::to_owned)),
             ),
+            PromptKind::Branch => {
+                view.show_prompt("Levels|skip:", &self.prefs.borrow().branch);
+            }
             PromptKind::Mark => view.show_prompt("Mark:", &self.last_mask.borrow()),
             PromptKind::Unmark => view.show_prompt("Unmark:", &self.last_mask.borrow()),
+            PromptKind::Rename => {
+                let item = self.renaming.borrow().clone();
+                if let Some((folder, name)) = item {
+                    view.show_prompt("Rename:", &name.to_string_lossy());
+                    if !folder.join(&name).is_dir() {
+                        // Typing replaces the name and keeps the extension.
+                        let stem = Path::new(&name).file_stem().unwrap_or(&name);
+                        view.select_prompt(stem.encode_wide().count());
+                    }
+                }
+            }
             PromptKind::NewFolder => view.show_prompt(
                 "New folder:",
                 &current(&|panel| {
@@ -1150,6 +1486,36 @@ impl App {
                 Err(_) => {}
             }
         }
+        let mut rename = None;
+        if kind == PromptKind::Rename && accept {
+            match self.check_rename(&view.prompt_text()) {
+                Ok(checked) => rename = checked,
+                Err(message) if restore_focus => {
+                    self.prompt_held.set(true);
+                    self.warn(&message);
+                    self.prompt_held.set(false);
+                    // SAFETY: focuses the live prompt edit again.
+                    let _ = unsafe { SetFocus(Some(view.prompt)) };
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+        let mut branch = None;
+        if kind == PromptKind::Branch && accept {
+            match BranchOptions::parse(&view.prompt_text()) {
+                Ok(options) => branch = Some(options),
+                Err(message) if restore_focus => {
+                    self.prompt_held.set(true);
+                    self.warn(&message);
+                    self.prompt_held.set(false);
+                    // SAFETY: focuses the live prompt edit again.
+                    let _ = unsafe { SetFocus(Some(view.prompt)) };
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
         self.prompt.set(None);
         let text = view.prompt_text();
         if restore_focus {
@@ -1167,6 +1533,14 @@ impl App {
                     self.edit_model(|nav| nav.navigate(side, path, focus));
                 }
             }
+            (PromptKind::Branch, _) => {
+                if let Some(options) = branch {
+                    options
+                        .text()
+                        .clone_into(&mut self.prefs.borrow_mut().branch);
+                    self.edit_model(|nav| nav.show_branch(options));
+                }
+            }
             (PromptKind::Filter, true) => {}
             (PromptKind::Filter, false) => self.edit_model(|nav| nav.set_filter("")),
             (PromptKind::Mark | PromptKind::Unmark, true) => {
@@ -1175,6 +1549,14 @@ impl App {
                 self.edit_model(|nav| nav.mark_by_mask(&text, mark));
             }
             (PromptKind::Mark | PromptKind::Unmark, false) => {}
+            (PromptKind::Rename, _) => {
+                if let Some((sources, to)) = rename
+                    && let Err(error) =
+                        transfer::start(self.hwnd, &self.separator, sources, Destination::As(to))
+                {
+                    self.warn(&format!("Cannot rename:\n{}", error.message()));
+                }
+            }
             (PromptKind::NewFolder, _) => {
                 if let Some(made) = new_folder {
                     self.make_folder(side, made);
@@ -1552,6 +1934,11 @@ impl App {
                 }
             }
         }
+        // Unless the command opened a prompt or a window of its own.
+        // SAFETY: reads the state of the live main window.
+        if self.prompt.get().is_some() || !unsafe { IsWindowEnabled(self.hwnd) }.as_bool() {
+            return;
+        }
         // Menus and buttons take focus; give it back to the panel.
         let list = self
             .nav
@@ -1596,6 +1983,7 @@ impl App {
             }
             // Windows may end the process after this without WM_DESTROY.
             WM_ENDSESSION if wparam.0 != 0 => {
+                transfer::cancel_and_wait(std::time::Duration::from_secs(3));
                 self.save_settings();
                 Some(LRESULT(0))
             }
@@ -1612,11 +2000,71 @@ impl App {
                 self.receive_icons();
                 Some(LRESULT(0))
             }
+            transfer::WM_APP_TRANSFERRED => {
+                // SAFETY: posted only by a transfer window, which leaks a
+                // Box<Finished> into lParam; ownership returns here.
+                let finished = unsafe { Box::from_raw(lparam.0 as *mut Finished) };
+                self.on_transferred(*finished);
+                Some(LRESULT(0))
+            }
+            WM_APP_DELETED => {
+                // SAFETY: posted only by `delete_targets`, which leaks the
+                // box into lParam; ownership returns here.
+                let (folder, names) =
+                    *unsafe { Box::from_raw(lparam.0 as *mut (PathBuf, Vec<OsString>)) };
+                // Other panels watch their folders.
+                self.edit_model(|nav| nav.refresh_branches(&folder, &names, &[], None, None));
+                Some(LRESULT(0))
+            }
+            transfer::WM_APP_INTERRUPTED => {
+                // SAFETY: as above, from the thread that looks for them.
+                let jobs = unsafe { Box::from_raw(lparam.0 as *mut Vec<Interrupted>) };
+                self.explain_interrupted(*jobs);
+                Some(LRESULT(0))
+            }
+            drop_target::WM_APP_DROPPED => {
+                // SAFETY: as above, from the drop target.
+                let dropped = unsafe { Box::from_raw(lparam.0 as *mut Dropped) };
+                // SAFETY: raises this thread's window after a drop from
+                // another program.
+                let _ = unsafe { SetForegroundWindow(self.hwnd) };
+                self.on_dropped(*dropped);
+                Some(LRESULT(0))
+            }
+            WM_CLOSE => {
+                if self.may_close() {
+                    None
+                } else {
+                    Some(LRESULT(0))
+                }
+            }
             find::WM_APP_GOTO => {
                 // SAFETY: posted only by the find window, which leaks a
                 // Box<PathBuf> into lParam; ownership returns here.
                 let path = unsafe { Box::from_raw(lparam.0 as *mut PathBuf) };
                 self.go_to_found(&path);
+                Some(LRESULT(0))
+            }
+            multi_rename::WM_APP_RENAMED => {
+                // SAFETY: posted only by the multi-rename window, which leaks
+                // the box into lParam; ownership returns here.
+                let renamed = unsafe { Box::from_raw(lparam.0 as *mut Vec<(PathBuf, PathBuf)>) };
+                self.edit_model(|nav| nav.items_renamed(&renamed));
+                Some(LRESULT(0))
+            }
+            multi_rename::WM_APP_PRESETS => {
+                // SAFETY: as above.
+                let presets = unsafe { Box::from_raw(lparam.0 as *mut Vec<Preset>) };
+                self.prefs.borrow_mut().rename_presets = *presets;
+                self.save_settings();
+                Some(LRESULT(0))
+            }
+            find::WM_APP_FEED => {
+                // SAFETY: posted only by the find window, which leaks a
+                // Box<Found> into lParam; ownership returns here.
+                let found = unsafe { Box::from_raw(lparam.0 as *mut Found) };
+                self.edit_model(|nav| nav.show_found(*found));
+                self.come_forward();
                 Some(LRESULT(0))
             }
             find::WM_APP_EDIT => {
@@ -1746,6 +2194,7 @@ impl App {
             }
             WM_DESTROY => {
                 find::close();
+                multi_rename::close();
                 viewer::close_all();
                 self.save_settings();
                 // SAFETY: posts WM_QUIT to this thread's queue.
@@ -1755,6 +2204,12 @@ impl App {
             _ => None,
         }
     }
+}
+
+/// The system warning sound.
+fn beep() {
+    // SAFETY: plays a system sound.
+    let _ = unsafe { MessageBeep(MB_ICONWARNING) };
 }
 
 fn point(lparam: LPARAM) -> (i32, i32) {
@@ -1899,6 +2354,8 @@ unsafe extern "system" fn list_proc(
     };
     match (msg, app) {
         (WM_NCDESTROY, _) => {
+            // SAFETY: ends the registration made in `App::start`.
+            let _ = unsafe { RevokeDragDrop(hwnd) };
             // SAFETY: removes the subclass installed by `subclass_list`.
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(list_proc), id) };
             default()
@@ -2103,7 +2560,10 @@ fn message_loop() -> Result<u8> {
             -1 => return Err(windows::core::Error::from_thread()),
             0 => return Ok(u8::try_from(msg.wParam.0).unwrap_or(u8::MAX)),
             _ => {
-                if find::translate(&msg) {
+                if find::translate(&msg)
+                    || multi_rename::translate(&msg)
+                    || transfer::translate(&msg)
+                {
                     continue;
                 }
                 // SAFETY: `msg` was filled in by GetMessageW.
@@ -2137,7 +2597,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 }
 
 /// Expands `%NAME%` environment variables; text without any is unchanged.
-fn expand_environment(text: &str) -> String {
+pub fn expand_environment(text: &str) -> String {
     if !text.contains('%') {
         return text.to_owned();
     }
@@ -2179,6 +2639,8 @@ impl From<&Settings> for Prefs {
             keys: settings.keys.clone(),
             extension_colors: settings.extension_colors.clone(),
             editor: settings.editor.clone(),
+            branch: settings.branch.clone(),
+            rename_presets: settings.rename_presets.clone(),
         }
     }
 }
