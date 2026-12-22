@@ -15,12 +15,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use ferrum_core::{Command, Effects, Navigator, Panel, Side, SortKey, Waker, location, metrics};
+use ferrum_core::settings::{Loaded, SavedTab, Settings, SettingsFile, WindowPlacement};
+use ferrum_core::{
+    Command, Effects, Navigator, Panel, Side, SortKey, TabState, Waker, location, metrics,
+};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
     CreateFontIndirectW, DeleteObject, GetSysColor, GetSysColorBrush, HBRUSH, HDC, InvalidateRect,
-    SetBkColor, SetTextColor, UpdateWindow,
+    MONITOR_DEFAULTTONULL, MonitorFromRect, SetBkColor, SetTextColor, UpdateWindow,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
@@ -28,9 +31,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
-    ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
-    InitCommonControlsEx, LVIF_IMAGE, LVIF_STATE, LVN_COLUMNCLICK, LVN_GETDISPINFOW, NM_CUSTOMDRAW,
-    NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW,
+    ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
+    INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE, LVIF_STATE, LVN_COLUMNCLICK,
+    LVN_GETDISPINFOW, NM_CUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW,
+    TCN_SELCHANGE,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -40,24 +44,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_ADD, VK_BACK,
     VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME,
     VK_INSERT, VK_L, VK_LEFT, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT,
-    VK_S, VK_SHIFT, VK_SUBTRACT, VK_TAB, VK_UP,
+    VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_UP, VK_W,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetMessageTime,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW, IDC_SIZEWE, LoadCursorW,
-    MB_ICONERROR, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED, MF_STRING, MSG, MessageBoxW,
-    NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETHIGHCONTRAST,
-    SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_SHOWDEFAULT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx,
-    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
-    WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_NOTIFY, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW,
+    GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTCLIENT, IDC_ARROW,
+    IDC_SIZEWE, IsZoomed, LoadCursorW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED,
+    MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_SHOWDEFAULT,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetWindowLongPtrW, SetWindowPlacement,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    TrackPopupMenuEx, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_ENDSESSION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -99,13 +104,15 @@ pub fn run() -> Result<u8> {
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
     register_class(instance)?;
     let result = create_main_window(instance).and_then(|hwnd| {
-        let app = App::create(hwnd, instance)?;
+        let file = settings_file();
+        let loaded = file.load();
+        let app = App::create(hwnd, instance, file)?;
         let app = Box::into_raw(Box::new(app));
         // SAFETY: stores a pointer that stays valid until after the message
         // loop; WM_NCDESTROY clears it before the box is freed below.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize) };
         // SAFETY: `app` was just created from a live Box.
-        unsafe { (*app).start(initial_locations()) };
+        unsafe { (*app).start(loaded, command_line_locations()) };
         let outcome = message_loop();
         // SAFETY: the window is destroyed and its userdata cleared, so no
         // other reference to the App remains.
@@ -132,15 +139,53 @@ pub fn report_fatal(error: &windows::core::Error) {
     }
 }
 
-/// `fn.exe [left] [right]`; defaults to the current directory and the profile.
-fn initial_locations() -> [PathBuf; 2] {
+/// `fn.exe [left] [right]`: locations that replace the restored active tabs.
+fn command_line_locations() -> [Option<PathBuf>; 2] {
     let mut args = std::env::args_os().skip(1).map(PathBuf::from);
-    let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"));
-    let home = std::env::var_os("USERPROFILE").map_or_else(|| current.clone(), PathBuf::from);
     let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
-    let left = args.next().map_or_else(|| current.clone(), absolute);
-    let right = args.next().map_or(home, absolute);
-    [left, right]
+    [args.next().map(absolute), args.next().map(absolute)]
+}
+
+/// Where a panel starts without saved tabs: the current directory on the
+/// left, the profile on the right.
+fn default_location(side: Side) -> PathBuf {
+    let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"));
+    match side {
+        Side::Left => current,
+        Side::Right => std::env::var_os("USERPROFILE").map_or(current, PathBuf::from),
+    }
+}
+
+/// `FERRUM_SETTINGS` names the file; else `settings.ini` next to the
+/// executable when present (portable use); else the roaming profile.
+fn settings_file() -> SettingsFile {
+    if let Some(path) = std::env::var_os("FERRUM_SETTINGS") {
+        return SettingsFile::new(PathBuf::from(path));
+    }
+    let portable = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("settings.ini")));
+    if let Some(path) = portable.as_ref().filter(|p| p.is_file()) {
+        return SettingsFile::new(path.clone());
+    }
+    match std::env::var_os("APPDATA") {
+        Some(appdata) => SettingsFile::new(
+            PathBuf::from(appdata)
+                .join(ferrum_core::APP_NAME)
+                .join("settings.ini"),
+        ),
+        None => SettingsFile::new(portable.unwrap_or_else(|| PathBuf::from("settings.ini"))),
+    }
+}
+
+/// A saved location that no longer exists falls back to its nearest
+/// existing parent. Network paths are left alone: checking them can block,
+/// and a failed load says what is wrong.
+fn existing_location(path: &Path) -> Option<PathBuf> {
+    if path.to_string_lossy().starts_with(r"\\") {
+        return Some(path.to_path_buf());
+    }
+    path.ancestors().find(|p| p.is_dir()).map(Path::to_path_buf)
 }
 
 struct App {
@@ -161,6 +206,7 @@ struct App {
     /// Set when a key was handled, so the character it produces is not
     /// also taken as type-ahead.
     skip_char: Cell<bool>,
+    settings: SettingsFile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,7 +224,7 @@ struct TypeAhead {
 }
 
 impl App {
-    fn create(hwnd: HWND, instance: HINSTANCE) -> Result<Self> {
+    fn create(hwnd: HWND, instance: HINSTANCE, settings: SettingsFile) -> Result<Self> {
         // SAFETY: `hwnd` is the live main window.
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let views = [
@@ -226,6 +272,7 @@ impl App {
             last_mask: RefCell::new("*.*".to_owned()),
             type_ahead: RefCell::default(),
             skip_char: Cell::new(false),
+            settings,
         })
     }
 
@@ -264,23 +311,152 @@ impl App {
         }
     }
 
-    fn start(&self, [left, right]: [PathBuf; 2]) {
-        let effects = {
+    /// Restores the saved session (tabs, columns, split, active panel and
+    /// window placement), with command-line locations replacing the active
+    /// tabs, and shows the window.
+    fn start(&self, loaded: Loaded, args: [Option<PathBuf>; 2]) {
+        let settings = loaded.settings;
+        self.split.set(settings.split);
+        let dpi = self.dpi.get();
+        let mut effects = Effects::default();
+        {
             let mut nav = self.nav.borrow_mut();
-            let mut effects = nav.navigate(Side::Left, left, None);
-            let right_effects = nav.navigate(Side::Right, right, None);
-            let [_, right_change] = right_effects.panels;
-            effects.panels[1].merge(right_change);
-            effects
-        };
+            for side in [Side::Left, Side::Right] {
+                let saved = &settings.panels[side.index()];
+                self.view(side).set_column_widths(&saved.columns, dpi);
+                let mut states: Vec<TabState> = saved
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| {
+                        Some(TabState {
+                            location: Some(existing_location(&tab.location)?),
+                            sort: tab.sort,
+                            ..TabState::default()
+                        })
+                    })
+                    .collect();
+                if states.is_empty() {
+                    states.push(TabState {
+                        location: Some(default_location(side)),
+                        ..TabState::default()
+                    });
+                }
+                let active = saved.active_tab.min(states.len() - 1);
+                if let Some(path) = args[side.index()].clone() {
+                    states[active].location = Some(path);
+                }
+                merge_effects(&mut effects, nav.open_tabs(side, states, active));
+            }
+            merge_effects(
+                &mut effects,
+                nav.execute(Command::Activate(settings.active)),
+            );
+        }
         self.rebuild_icons();
         self.layout();
         self.apply(effects);
-        // SAFETY: `self.hwnd` is the live main window.
+        let placement = settings.window.and_then(|w| {
+            let rect = RECT {
+                left: w.x,
+                top: w.y,
+                right: w.x + w.width,
+                bottom: w.y + w.height,
+            };
+            // Only where a monitor still shows it.
+            // SAFETY: `rect` is a valid RECT for the call.
+            let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
+            (!monitor.is_invalid()).then_some((rect, w.maximized))
+        });
+        // SAFETY: `self.hwnd` is the live main window; the placement struct
+        // is fully initialised.
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOWDEFAULT);
+            match placement {
+                Some((rect, maximized)) => {
+                    let placement = WINDOWPLACEMENT {
+                        length: size_of::<WINDOWPLACEMENT>() as u32,
+                        showCmd: if maximized {
+                            SW_SHOWMAXIMIZED
+                        } else {
+                            SW_SHOWNORMAL
+                        }
+                        .0 as u32,
+                        rcNormalPosition: rect,
+                        ..Default::default()
+                    };
+                    let _ = SetWindowPlacement(self.hwnd, &placement);
+                }
+                None => {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWDEFAULT);
+                }
+            }
             let _ = UpdateWindow(self.hwnd);
-            let _ = SetFocus(Some(self.views[0].list));
+            let _ = SetFocus(Some(self.view(settings.active).list));
+        }
+        if let Some(aside) = loaded.damaged {
+            post_error(
+                self.hwnd.0 as usize,
+                format!(
+                    "The settings file was damaged and has been set aside as\n{}\n\n\
+                     The last good settings were restored where possible.",
+                    aside.display()
+                ),
+            );
+        }
+    }
+
+    /// The session as it stands, for the settings file.
+    fn current_settings(&self) -> Settings {
+        let mut settings = Settings {
+            split: self.split.get(),
+            ..Settings::default()
+        };
+        let dpi = self.dpi.get();
+        if let Ok(nav) = self.nav.try_borrow() {
+            settings.active = nav.active();
+            for side in [Side::Left, Side::Right] {
+                let (states, active) = nav.tab_states(side);
+                let panel = &mut settings.panels[side.index()];
+                for (index, state) in states.into_iter().enumerate() {
+                    let Some(location) = state.location else {
+                        continue;
+                    };
+                    if index == active {
+                        panel.active_tab = panel.tabs.len();
+                    }
+                    panel.tabs.push(SavedTab {
+                        location,
+                        sort: state.sort,
+                    });
+                }
+                panel.columns = self.view(side).column_widths(dpi);
+            }
+        }
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `self.hwnd` is live; `placement` has its length set.
+        if unsafe { GetWindowPlacement(self.hwnd, &mut placement) }.is_ok() {
+            let rect = placement.rcNormalPosition;
+            settings.window = Some(WindowPlacement {
+                x: rect.left,
+                y: rect.top,
+                width: rect.right - rect.left,
+                height: rect.bottom - rect.top,
+                // SAFETY: plain query of a live window.
+                maximized: unsafe { IsZoomed(self.hwnd) }.as_bool(),
+            });
+        }
+        settings
+    }
+
+    fn save_settings(&self) {
+        if let Err(error) = self.settings.save(&self.current_settings()) {
+            eprintln!(
+                "{}: could not save settings to {}: {error}",
+                ferrum_core::APP_NAME,
+                self.settings.path().display()
+            );
         }
     }
 
@@ -350,6 +526,17 @@ impl App {
                     let _ = unsafe { InvalidateRect(Some(self.view(side).path), None, true) };
                 }
             }
+            let mut relayout = false;
+            for side in [Side::Left, Side::Right] {
+                let i = side.index();
+                if effects.tabs[i] || effects.panels[i].location {
+                    let (labels, active) = nav.tabs(side);
+                    relayout |= self.view(side).set_tabs(&labels, active);
+                }
+            }
+            if relayout {
+                self.layout();
+            }
             effects.active_changed.then(|| self.view(nav.active()).list)
         };
         // Focus changes call back into window_proc, so no borrow is held here.
@@ -404,6 +591,10 @@ impl App {
                 self.show_drive_menu(Side::Right);
                 return true;
             }
+            (VK_T, true, false, false) => Some(Command::NewTab),
+            (VK_W, true, false, false) => Some(Command::CloseTab),
+            (VK_TAB, true, false, false) => Some(Command::NextTab),
+            (VK_TAB, true, true, false) => Some(Command::PreviousTab),
             (VK_S, true, false, false) => {
                 self.open_prompt(side, PromptKind::Filter);
                 return true;
@@ -775,6 +966,18 @@ impl App {
     }
 
     fn on_notify(&self, header: &NMHDR, lparam: LPARAM) -> Option<LRESULT> {
+        if header.code == TCN_SELCHANGE
+            && let Some(view) = self.views.iter().find(|v| v.tabs == header.hwndFrom)
+        {
+            let side = view.side;
+            if let Some(index) = view.selected_tab() {
+                self.execute(Command::Activate(side));
+                self.execute(Command::SelectTab(index));
+            }
+            // SAFETY: moves focus to a live list of this thread.
+            let _ = unsafe { SetFocus(Some(self.view(side).list)) };
+            return Some(LRESULT(0));
+        }
         let side = [Side::Left, Side::Right]
             .into_iter()
             .find(|&s| self.view(s).list == header.hwndFrom)?;
@@ -863,6 +1066,11 @@ impl App {
         match msg {
             WM_SIZE => {
                 self.layout();
+                Some(LRESULT(0))
+            }
+            // Windows may end the process after this without WM_DESTROY.
+            WM_ENDSESSION if wparam.0 != 0 => {
+                self.save_settings();
                 Some(LRESULT(0))
             }
             WM_NOTIFY => {
@@ -984,6 +1192,7 @@ impl App {
                 None
             }
             WM_DESTROY => {
+                self.save_settings();
                 // SAFETY: posts WM_QUIT to this thread's queue.
                 unsafe { PostQuitMessage(0) };
                 Some(LRESULT(0))
@@ -1227,7 +1436,7 @@ fn ensure_dpi_awareness() {
 fn init_common_controls() {
     let icc = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES,
+        dwICC: ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES,
     };
     // SAFETY: `icc` is fully initialised and lives across the call.
     let _ = unsafe { InitCommonControlsEx(&icc) };
@@ -1346,5 +1555,18 @@ fn expand_environment(text: &str) -> String {
             return text.to_owned();
         }
         String::from_utf16_lossy(&buffer[..written - 1])
+    }
+}
+
+fn merge_effects(into: &mut Effects, other: Effects) {
+    for (mine, theirs) in into.panels.iter_mut().zip(other.panels) {
+        mine.merge(theirs);
+    }
+    for (mine, theirs) in into.tabs.iter_mut().zip(other.tabs) {
+        *mine |= theirs;
+    }
+    into.active_changed |= other.active_changed;
+    if other.launch.is_some() {
+        into.launch = other.launch;
     }
 }

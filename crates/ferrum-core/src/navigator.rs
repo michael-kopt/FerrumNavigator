@@ -3,13 +3,13 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::loader::{Enumerator, LoadEvent, Loader, Side, Waker, Watcher};
 use crate::location;
 use crate::mask::Mask;
-use crate::panel::{OpenAction, Panel, ViewChange};
+use crate::panel::{OpenAction, Panel, TabState, ViewChange};
 use crate::sort::SortKey;
 
 /// A user intent, independent of the key or mouse action that produced it.
@@ -38,6 +38,13 @@ pub enum Command {
     InvertMarks {
         include_folders: bool,
     },
+    /// Opens a copy of the active tab next to it.
+    NewTab,
+    /// Closes the active tab, unless it is the last one.
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    SelectTab(usize),
 }
 
 /// What the frontend must update after a command or a batch of results.
@@ -45,6 +52,8 @@ pub enum Command {
 pub struct Effects {
     pub panels: [ViewChange; 2],
     pub active_changed: bool,
+    /// The tab strip of a panel changed: tabs added, removed or switched.
+    pub tabs: [bool; 2],
     /// A file for the shell to open.
     pub launch: Option<PathBuf>,
 }
@@ -66,16 +75,41 @@ pub struct Place {
 }
 
 /// Back and forward stacks; the most recent place is last.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct History {
     pub back: Vec<Place>,
     pub forward: Vec<Place>,
+}
+
+/// A tab that is not shown: its view and its own history.
+#[derive(Debug, Default)]
+struct Tab {
+    state: TabState,
+    history: History,
+}
+
+/// A panel's tabs. The shown tab lives in the panel and the navigator's
+/// history; its slot here is empty until another tab is shown.
+#[derive(Debug)]
+struct Tabs {
+    list: Vec<Tab>,
+    active: usize,
+}
+
+impl Default for Tabs {
+    fn default() -> Self {
+        Self {
+            list: vec![Tab::default()],
+            active: 0,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct Navigator {
     panels: [Panel; 2],
     history: [History; 2],
+    tabs: [Tabs; 2],
     /// The last location each panel showed on each drive.
     drive_places: [HashMap<char, PathBuf>; 2],
     active: Side,
@@ -92,6 +126,7 @@ impl Navigator {
         Self {
             panels: [Panel::new(), Panel::new()],
             history: Default::default(),
+            tabs: Default::default(),
             drive_places: Default::default(),
             active: Side::Left,
             loader: Loader::new(enumerator, watcher, waker),
@@ -118,6 +153,143 @@ impl Navigator {
             .get(&letter)
             .cloned()
             .unwrap_or_else(|| location::drive_root(letter))
+    }
+
+    /// Tab labels of a panel (the folder name, or the drive for a root) and
+    /// the index of the shown tab.
+    pub fn tabs(&self, side: Side) -> (Vec<String>, usize) {
+        let tabs = &self.tabs[side.index()];
+        let labels = tabs
+            .list
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                if i == tabs.active {
+                    tab_label(self.panel(side).location())
+                } else {
+                    tab_label(tab.state.location.as_deref())
+                }
+            })
+            .collect();
+        (labels, tabs.active)
+    }
+
+    /// Every tab's state, the shown one taken live, for saving.
+    pub fn tab_states(&self, side: Side) -> (Vec<TabState>, usize) {
+        let tabs = &self.tabs[side.index()];
+        let states = tabs
+            .list
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                if i == tabs.active {
+                    self.panel(side).snapshot()
+                } else {
+                    tab.state.clone()
+                }
+            })
+            .collect();
+        (states, tabs.active)
+    }
+
+    /// Replaces a panel's tabs (restoring a session) and shows `active`.
+    pub fn open_tabs(&mut self, side: Side, states: Vec<TabState>, active: usize) -> Effects {
+        if states.is_empty() {
+            return Effects::default();
+        }
+        let active = active.min(states.len() - 1);
+        let tabs = &mut self.tabs[side.index()];
+        tabs.list = states
+            .into_iter()
+            .map(|state| Tab {
+                state,
+                history: History::default(),
+            })
+            .collect();
+        tabs.active = active;
+        self.history[side.index()] = History::default();
+        let state = std::mem::take(&mut tabs.list[active].state);
+        let mut effects = self.show_state(side, state);
+        effects.tabs[side.index()] = true;
+        effects
+    }
+
+    fn new_tab(&mut self, side: Side) -> Effects {
+        // The copy is the panel as it is: nothing to load.
+        let state = self.panel(side).snapshot();
+        let history = self.history[side.index()].clone();
+        let tabs = &mut self.tabs[side.index()];
+        tabs.list[tabs.active] = Tab { state, history };
+        tabs.active += 1;
+        tabs.list.insert(tabs.active, Tab::default());
+        let mut effects = Effects::default();
+        effects.tabs[side.index()] = true;
+        effects
+    }
+
+    fn close_tab(&mut self, side: Side) -> Effects {
+        let tabs = &mut self.tabs[side.index()];
+        if tabs.list.len() < 2 {
+            return Effects::default();
+        }
+        tabs.list.remove(tabs.active);
+        // The tab to the right takes its place, or the new last one.
+        tabs.active = tabs.active.min(tabs.list.len() - 1);
+        let tab = std::mem::take(&mut tabs.list[tabs.active]);
+        self.history[side.index()] = tab.history;
+        let mut effects = self.show_state(side, tab.state);
+        effects.tabs[side.index()] = true;
+        effects
+    }
+
+    fn select_tab(&mut self, side: Side, index: usize) -> Effects {
+        let tabs = &self.tabs[side.index()];
+        if index == tabs.active || index >= tabs.list.len() {
+            return Effects::default();
+        }
+        let state = self.panel(side).snapshot();
+        let history = std::mem::take(&mut self.history[side.index()]);
+        let tabs = &mut self.tabs[side.index()];
+        tabs.list[tabs.active] = Tab { state, history };
+        tabs.active = index;
+        let tab = std::mem::take(&mut tabs.list[index]);
+        self.history[side.index()] = tab.history;
+        let mut effects = self.show_state(side, tab.state);
+        effects.tabs[side.index()] = true;
+        effects
+    }
+
+    fn step_tab(&mut self, side: Side, forward: bool) -> Effects {
+        let tabs = &self.tabs[side.index()];
+        let count = tabs.list.len();
+        let index = if forward {
+            (tabs.active + 1) % count
+        } else {
+            (tabs.active + count - 1) % count
+        };
+        self.select_tab(side, index)
+    }
+
+    /// Shows a tab's state in the panel and starts listing its location.
+    fn show_state(&mut self, side: Side, state: TabState) -> Effects {
+        let panel = &mut self.panels[side.index()];
+        let mut effects = Effects::default();
+        if let Some((request, change)) = panel.restore(state) {
+            let path = panel.location().map(Path::to_path_buf);
+            if let Some(path) = path {
+                self.started(side, request, path);
+            }
+            effects.panel(side).merge(change);
+        }
+        effects
+    }
+
+    /// Bookkeeping for a load that was just begun.
+    fn started(&mut self, side: Side, request: crate::panel::RequestId, path: PathBuf) {
+        if let Some(letter) = location::drive_letter(&path) {
+            self.drive_places[side.index()].insert(letter, path.clone());
+        }
+        self.loader.start(side, request, path);
     }
 
     pub fn history(&self, side: Side) -> &History {
@@ -205,12 +377,9 @@ impl Navigator {
         focus: Option<OsString>,
         keep_marks: bool,
     ) -> Effects {
-        if let Some(letter) = location::drive_letter(&path) {
-            self.drive_places[side.index()].insert(letter, path.clone());
-        }
         let panel = &mut self.panels[side.index()];
         let (request, change) = panel.begin_load(path.clone(), focus, keep_marks);
-        self.loader.start(side, request, path);
+        self.started(side, request, path);
         let mut effects = Effects::default();
         effects.panel(side).merge(change);
         effects
@@ -246,6 +415,11 @@ impl Navigator {
             Command::InvertMarks { include_folders } => panel.invert_marks(include_folders),
             Command::HistoryBack(steps) => return self.step_history(side, true, steps),
             Command::HistoryForward(steps) => return self.step_history(side, false, steps),
+            Command::NewTab => return self.new_tab(side),
+            Command::CloseTab => return self.close_tab(side),
+            Command::NextTab => return self.step_tab(side, true),
+            Command::PreviousTab => return self.step_tab(side, false),
+            Command::SelectTab(index) => return self.select_tab(side, index),
             Command::SwitchPanel => return self.activate(side.other()),
             Command::Activate(target) => return self.activate(target),
         };
@@ -311,6 +485,23 @@ impl Navigator {
             }
         }
         effects
+    }
+}
+
+/// A tab's label: the folder name, or the drive or share for a root.
+fn tab_label(location: Option<&Path>) -> String {
+    let Some(location) = location else {
+        return String::new();
+    };
+    match location.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => {
+            let text = location.to_string_lossy();
+            match text.trim_end_matches(['\\', '/']) {
+                "" => text.into_owned(),
+                trimmed => trimmed.to_owned(),
+            }
+        }
     }
 }
 
@@ -456,6 +647,105 @@ mod tests {
             "per panel"
         );
         drop(rx);
+    }
+
+    #[test]
+    fn tabs_keep_location_cursor_marks_filter_and_history() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/".into(), None);
+        nav.navigate(Side::Right, "/".into(), None);
+        settle(&mut nav, &rx);
+        nav.execute(Command::Open); // -> /docs: .., old, a.txt
+        settle(&mut nav, &rx);
+        nav.execute(Command::End);
+        nav.execute(Command::ToggleMarkAndAdvance); // marks a.txt
+        nav.execute(Command::SortBy(SortKey::Size));
+        nav.set_filter("a");
+
+        let effects = nav.execute(Command::NewTab);
+        assert!(
+            effects.tabs[0] && effects.panels[0].is_empty(),
+            "a copy needs no load"
+        );
+        assert_eq!(
+            nav.tabs(Side::Left),
+            (vec!["docs".into(), "docs".into()], 1)
+        );
+        assert_eq!(
+            nav.history(Side::Left).back.len(),
+            1,
+            "the copy keeps the history"
+        );
+
+        nav.set_filter("");
+        nav.execute(Command::GoParent);
+        settle(&mut nav, &rx);
+        assert_eq!(nav.tabs(Side::Left), (vec!["docs".into(), "/".into()], 1));
+
+        let effects = nav.execute(Command::PreviousTab);
+        assert!(effects.tabs[0] && effects.panels[0].location);
+        settle(&mut nav, &rx);
+        let left = nav.panel(Side::Left);
+        assert_eq!(left.location(), Some(Path::new("/docs")));
+        assert_eq!(left.filter(), Some("a"));
+        assert_eq!(left.cursor_name(), Some("a.txt".into()));
+        assert_eq!(left.totals().marked_files, 1);
+        assert!(left.sort().key == SortKey::Size);
+        assert_eq!(nav.history(Side::Left).back.len(), 1);
+
+        nav.execute(Command::NextTab);
+        settle(&mut nav, &rx);
+        let left = nav.panel(Side::Left);
+        assert_eq!(left.location(), Some(Path::new("/")));
+        assert_eq!(left.cursor_name(), Some("docs".into()));
+        assert_eq!(left.filter(), None);
+        assert_eq!(nav.history(Side::Left).back.len(), 2);
+        assert_eq!(nav.tabs(Side::Right).0.len(), 1, "tabs are per panel");
+
+        nav.execute(Command::NextTab); // wraps to the first
+        settle(&mut nav, &rx);
+        assert_eq!(nav.tabs(Side::Left).1, 0);
+
+        nav.execute(Command::CloseTab);
+        settle(&mut nav, &rx);
+        assert_eq!(nav.tabs(Side::Left), (vec!["/".into()], 0));
+        assert_eq!(nav.panel(Side::Left).location(), Some(Path::new("/")));
+        assert!(
+            !nav.execute(Command::CloseTab).tabs[0],
+            "the last tab stays"
+        );
+    }
+
+    #[test]
+    fn tab_states_round_trip_through_open_tabs() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/docs".into(), None);
+        settle(&mut nav, &rx);
+        nav.execute(Command::NewTab);
+        nav.navigate(Side::Left, "/".into(), None);
+        settle(&mut nav, &rx);
+        let (states, active) = nav.tab_states(Side::Left);
+        assert_eq!(active, 1);
+        assert_eq!(states[0].location.as_deref(), Some(Path::new("/docs")));
+        assert_eq!(states[1].location.as_deref(), Some(Path::new("/")));
+
+        let (mut other, rx2) = navigator();
+        let effects = other.open_tabs(Side::Right, states, 7);
+        assert!(effects.tabs[1] && effects.panels[1].location);
+        settle(&mut other, &rx2);
+        assert_eq!(
+            other.tabs(Side::Right),
+            (vec!["docs".into(), "/".into()], 1),
+            "index clamped"
+        );
+        assert_eq!(other.panel(Side::Right).location(), Some(Path::new("/")));
+        other.execute(Command::Activate(Side::Right));
+        other.execute(Command::SelectTab(0));
+        settle(&mut other, &rx2);
+        assert_eq!(
+            other.panel(Side::Right).location(),
+            Some(Path::new("/docs"))
+        );
     }
     #[test]
     fn enter_and_backspace_restore_the_cursor() {

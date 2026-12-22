@@ -12,6 +12,7 @@
 //!
 //! Thread contract: UI thread only.
 
+use std::cell::Cell;
 use std::path::Path;
 
 use ferrum_core::{Panel, Row, Side, SortKey, ViewChange, text};
@@ -37,7 +38,8 @@ use windows::Win32::UI::Controls::{
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
     LVM_SUBITEMHITTEST, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT,
     LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW,
-    NMLVDISPINFOW, WC_EDITW, WC_LISTVIEWW, WC_STATICW,
+    NMLVDISPINFOW, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW,
+    TCM_SETCURSEL, TCS_FOCUSNEVER, WC_EDITW, WC_LISTVIEWW, WC_STATICW, WC_TABCONTROLW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -113,6 +115,11 @@ pub struct PanelView {
     pub prompt: HWND,
     /// Edits the location in place of the path bar (Ctrl+L, or a click).
     pub path_edit: HWND,
+    /// The tab strip above the path bar, shown while the panel has more
+    /// than one tab. It never takes focus: tabs are switched by keyboard
+    /// through the model.
+    pub tabs: HWND,
+    tabs_shown: Cell<bool>,
 }
 
 impl PanelView {
@@ -173,7 +180,13 @@ impl PanelView {
             WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
             5,
         )?;
-        for hidden in [prompt_label, prompt, path_edit] {
+        let tabs = child(
+            WC_TABCONTROLW,
+            WINDOW_EX_STYLE::default(),
+            TCS_FOCUSNEVER,
+            6,
+        )?;
+        for hidden in [prompt_label, prompt, path_edit, tabs] {
             // SAFETY: hides a live child window until the prompt opens.
             let _ = unsafe { ShowWindow(hidden, SW_HIDE) };
         }
@@ -205,6 +218,8 @@ impl PanelView {
             prompt_label,
             prompt,
             path_edit,
+            tabs,
+            tabs_shown: Cell::new(false),
         })
     }
 
@@ -216,26 +231,31 @@ impl PanelView {
             self.prompt_label,
             self.prompt,
             self.path_edit,
+            self.tabs,
         ] {
             send(hwnd, WM_SETFONT, font.0 as usize, 1);
         }
     }
 
     pub fn layout(&self, x: i32, width: i32, height: i32, bar: i32) {
-        let list_height = (height - 2 * bar).max(0);
+        let top = if self.tabs_shown.get() { bar } else { 0 };
+        let list_height = (height - top - 2 * bar).max(0);
+        let list_top = top + bar;
+        let status_top = list_top + list_height;
         // SAFETY: moves live child windows of this thread.
         unsafe {
-            let _ = MoveWindow(self.path, x, 0, width, bar, true);
-            let _ = MoveWindow(self.path_edit, x, 0, width, bar, true);
-            let _ = MoveWindow(self.list, x, bar, width, list_height, true);
-            let _ = MoveWindow(self.status, x, bar + list_height, width, bar, true);
+            let _ = MoveWindow(self.tabs, x, 0, width, top, true);
+            let _ = MoveWindow(self.path, x, top, width, bar, true);
+            let _ = MoveWindow(self.path_edit, x, top, width, bar, true);
+            let _ = MoveWindow(self.list, x, list_top, width, list_height, true);
+            let _ = MoveWindow(self.status, x, status_top, width, bar, true);
             // The prompt shares the status row: a label, then the edit.
             let label = (width / 4).min(bar * 4);
-            let _ = MoveWindow(self.prompt_label, x, bar + list_height, label, bar, true);
+            let _ = MoveWindow(self.prompt_label, x, status_top, label, bar, true);
             let _ = MoveWindow(
                 self.prompt,
                 x + label,
-                bar + list_height,
+                status_top,
                 (width - label).max(0),
                 bar,
                 true,
@@ -261,6 +281,64 @@ impl PanelView {
         if send(self.list, LVM_GETCOLUMNWIDTH, 0, 0).0 as i32 != width {
             send(self.list, LVM_SETCOLUMNWIDTH, 0, width as isize);
         }
+    }
+
+    /// Shows the tab labels with `active` selected; the strip is hidden for
+    /// a single tab. Returns true when it was shown or hidden, so the
+    /// panel needs a new layout.
+    pub fn set_tabs(&self, labels: &[String], active: usize) -> bool {
+        send(self.tabs, TCM_DELETEALLITEMS, 0, 0);
+        for (index, label) in labels.iter().enumerate() {
+            // Ampersands would turn into mnemonics.
+            let mut text: Vec<u16> = label.replace('&', "&&").encode_utf16().chain([0]).collect();
+            let item = TCITEMW {
+                mask: TCIF_TEXT,
+                pszText: PWSTR(text.as_mut_ptr()),
+                ..Default::default()
+            };
+            send(
+                self.tabs,
+                TCM_INSERTITEMW,
+                index,
+                (&raw const item) as isize,
+            );
+        }
+        send(self.tabs, TCM_SETCURSEL, active, 0);
+        let show = labels.len() > 1;
+        if show == self.tabs_shown.replace(show) {
+            return false;
+        }
+        // SAFETY: shows or hides a live child window.
+        let _ = unsafe { ShowWindow(self.tabs, if show { SW_SHOW } else { SW_HIDE }) };
+        true
+    }
+
+    /// The tab a click selected.
+    pub fn selected_tab(&self) -> Option<usize> {
+        usize::try_from(send(self.tabs, TCM_GETCURSEL, 0, 0).0).ok()
+    }
+
+    /// Widths of the fixed columns (all but the name), at 96 DPI.
+    pub fn column_widths(&self, dpi: u32) -> Vec<i32> {
+        (1..COLUMNS.len())
+            .map(|column| {
+                let width = send(self.list, LVM_GETCOLUMNWIDTH, column, 0).0 as i32;
+                width * 96 / dpi.max(1) as i32
+            })
+            .collect()
+    }
+
+    /// Restores saved fixed-column widths (at 96 DPI); a list of the wrong
+    /// length is ignored.
+    pub fn set_column_widths(&self, widths: &[i32], dpi: u32) {
+        if widths.len() != COLUMNS.len() - 1 {
+            return;
+        }
+        for (column, width) in (1..).zip(widths) {
+            let scaled = width * dpi as i32 / 96;
+            send(self.list, LVM_SETCOLUMNWIDTH, column, scaled as isize);
+        }
+        self.fit_name_column();
     }
 
     /// Scales the fixed columns when the window moves to a monitor with

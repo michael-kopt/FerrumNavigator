@@ -15,6 +15,17 @@ use crate::mask::{Filter, Mask};
 use crate::metrics;
 use crate::sort::{Sort, SortKey};
 
+/// A tab's view of a panel, kept while another tab is shown and saved
+/// between sessions. Marks are sort keys (lower-case names).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabState {
+    pub location: Option<PathBuf>,
+    pub focus: Option<OsString>,
+    pub marks: HashSet<String>,
+    pub filter: Option<String>,
+    pub sort: Sort,
+}
+
 /// Identifies one directory load. Results tagged with an older request are
 /// dropped.
 pub type RequestId = u64;
@@ -274,17 +285,53 @@ impl Panel {
     ) -> (RequestId, ViewChange) {
         // A refresh keeps marks (also of entries the filter hides) and the
         // filter; a new location starts clean.
-        self.pending_marks = if keep_marks {
-            self.entries
-                .iter()
-                .zip(&self.marked)
-                .filter(|(_, marked)| **marked)
-                .map(|(entry, _)| entry.sort_key().to_owned())
-                .collect()
+        let marks = if keep_marks {
+            self.marked_keys()
         } else {
             self.filter = None;
             HashSet::new()
         };
+        self.start_load(path, focus, marks)
+    }
+
+    /// Sort keys of every marked entry, including those the filter hides.
+    fn marked_keys(&self) -> HashSet<String> {
+        self.entries
+            .iter()
+            .zip(&self.marked)
+            .filter(|(_, marked)| **marked)
+            .map(|(entry, _)| entry.sort_key().to_owned())
+            .collect()
+    }
+
+    /// What a tab keeps while another tab of the same panel is shown.
+    pub fn snapshot(&self) -> TabState {
+        TabState {
+            location: self.location.clone(),
+            focus: self.cursor_name(),
+            marks: self.marked_keys(),
+            filter: self.filter().map(str::to_owned),
+            sort: self.sort,
+        }
+    }
+
+    /// Shows a tab again: its sort and filter at once, its location re-listed
+    /// with the cursor and marks placed as entries arrive. `None` for a tab
+    /// that never had a location.
+    pub fn restore(&mut self, state: TabState) -> Option<(RequestId, ViewChange)> {
+        let location = state.location?;
+        self.sort = state.sort;
+        self.filter = state.filter.as_deref().and_then(Filter::new);
+        Some(self.start_load(location, state.focus, state.marks))
+    }
+
+    fn start_load(
+        &mut self,
+        path: PathBuf,
+        focus: Option<OsString>,
+        marks: HashSet<String>,
+    ) -> (RequestId, ViewChange) {
+        self.pending_marks = marks;
         self.request += 1;
         self.location = Some(path);
         self.entries.clear();
