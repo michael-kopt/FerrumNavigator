@@ -10,6 +10,8 @@ mod format;
 #[cfg(windows)]
 mod fs_enum;
 #[cfg(windows)]
+mod icons;
+#[cfg(windows)]
 mod panel_view;
 #[cfg(windows)]
 mod shell;

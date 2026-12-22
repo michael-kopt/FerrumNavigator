@@ -108,68 +108,105 @@ impl Watcher for DirectoryWatcher {
         }
         .map(OwnedHandle)
         .map_err(|e| to_io(&e))?;
-        let io_done = event()?;
+        let mut read = Read {
+            directory,
+            io_done: event()?,
+            buffer: vec![0u32; BUFFER_WORDS],
+            overlapped: Box::default(),
+            active: false,
+        };
+        // The system records changes only once the first read is issued, so
+        // issue it before returning: the caller lists the directory next and
+        // must not miss a change made in between.
+        read.start().map_err(|e| to_io(&e))?;
         let stop = Arc::new(event()?);
 
         let thread_stop = stop.clone();
         thread::Builder::new()
             .name("watch".into())
-            .spawn(move || run(&directory, &io_done, &thread_stop, &*notify))?;
+            .spawn(move || run(read, &thread_stop, &*notify))?;
         Ok(Box::new(Guard(stop)))
     }
 }
 
-fn run(
-    directory: &OwnedHandle,
-    io_done: &OwnedHandle,
-    stop: &OwnedHandle,
-    notify: &dyn Fn(DirChange),
-) {
-    let mut buffer = vec![0u32; BUFFER_WORDS];
-    loop {
-        let mut overlapped = OVERLAPPED {
-            hEvent: io_done.0,
+/// One directory handle with its overlapped read. The buffer and the
+/// `OVERLAPPED` live on the heap, so moving this value to the watch thread
+/// does not move what the kernel writes to.
+struct Read {
+    directory: OwnedHandle,
+    io_done: OwnedHandle,
+    buffer: Vec<u32>,
+    overlapped: Box<OVERLAPPED>,
+    /// A read is pending.
+    active: bool,
+}
+
+// SAFETY: the raw handles and pointers inside are used by one thread at a
+// time: the creating thread until the hand-off, then the watch thread.
+unsafe impl Send for Read {}
+
+impl Read {
+    fn start(&mut self) -> windows::core::Result<()> {
+        *self.overlapped = OVERLAPPED {
+            hEvent: self.io_done.0,
             ..Default::default()
         };
-        // SAFETY: `buffer` and `overlapped` stay in place until the request
-        // completes or is cancelled and drained below.
-        let started = unsafe {
+        // SAFETY: the buffer and `OVERLAPPED` stay in place until the request
+        // completes, or until `drop` cancels it and waits.
+        unsafe {
             ReadDirectoryChangesW(
-                directory.0,
-                buffer.as_mut_ptr().cast(),
-                (buffer.len() * size_of::<u32>()) as u32,
+                self.directory.0,
+                self.buffer.as_mut_ptr().cast(),
+                size_of_val(self.buffer.as_slice()) as u32,
                 false,
                 FILTER,
                 None,
-                Some(&mut overlapped),
+                Some(&mut *self.overlapped),
                 None,
             )
-        };
-        if started.is_err() {
-            notify(DirChange::Rescan);
-            return;
-        }
+        }?;
+        self.active = true;
+        Ok(())
+    }
 
-        // SAFETY: both handles are open for the life of this function.
-        let woke = unsafe { WaitForMultipleObjects(&[io_done.0, stop.0], false, INFINITE) };
-        if woke != WAIT_OBJECT_0 {
-            // Stopped (or the wait failed): cancel and wait for the kernel to
-            // release the buffer before it is freed.
-            let mut ignored = 0;
-            // SAFETY: cancels our own pending request, then waits for it.
-            unsafe {
-                let _ = CancelIoEx(directory.0, Some(&overlapped));
-                let _ = GetOverlappedResult(directory.0, &overlapped, &mut ignored, true);
-            }
-            return;
-        }
-
+    /// The completed read's byte count.
+    fn finish(&mut self) -> windows::core::Result<u32> {
+        self.active = false;
         let mut bytes = 0;
         // SAFETY: the request has completed; this only reads its result.
-        match unsafe { GetOverlappedResult(directory.0, &overlapped, &mut bytes, false) } {
+        unsafe { GetOverlappedResult(self.directory.0, &*self.overlapped, &mut bytes, false) }?;
+        Ok(bytes)
+    }
+}
+
+impl Drop for Read {
+    fn drop(&mut self) {
+        if self.active {
+            let mut ignored = 0;
+            // SAFETY: cancels our own pending request, then waits until the
+            // kernel no longer uses the buffer, before it is freed.
+            unsafe {
+                let _ = CancelIoEx(self.directory.0, Some(&*self.overlapped));
+                let _ =
+                    GetOverlappedResult(self.directory.0, &*self.overlapped, &mut ignored, true);
+            }
+        }
+    }
+}
+
+/// Reports completed reads until stopped. A read is already pending.
+fn run(mut read: Read, stop: &OwnedHandle, notify: &dyn Fn(DirChange)) {
+    loop {
+        // SAFETY: both handles are open for the life of this function.
+        let woke = unsafe { WaitForMultipleObjects(&[read.io_done.0, stop.0], false, INFINITE) };
+        if woke != WAIT_OBJECT_0 {
+            // Stopped, or the wait failed: dropping `read` cancels the read.
+            return;
+        }
+        match read.finish() {
             // Zero bytes: the buffer overflowed and changes were dropped.
-            Ok(()) if bytes == 0 => notify(DirChange::Rescan),
-            Ok(()) => notify(DirChange::Names(parse(&buffer, bytes as usize))),
+            Ok(0) => notify(DirChange::Rescan),
+            Ok(bytes) => notify(DirChange::Names(parse(&read.buffer, bytes as usize))),
             Err(error) if error.code() == ERROR_NOTIFY_ENUM_DIR.to_hresult() => {
                 notify(DirChange::Rescan);
             }
@@ -178,6 +215,10 @@ fn run(
                 notify(DirChange::Rescan);
                 return;
             }
+        }
+        if read.start().is_err() {
+            notify(DirChange::Rescan);
+            return;
         }
     }
 }

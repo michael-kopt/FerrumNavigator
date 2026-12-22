@@ -26,8 +26,8 @@ use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
-    InitCommonControlsEx, LVN_COLUMNCLICK, LVN_GETDISPINFOW, NM_CUSTOMDRAW, NMHDR, NMLISTVIEW,
-    NMLVCUSTOMDRAW, NMLVDISPINFOW,
+    InitCommonControlsEx, LVIF_IMAGE, LVIF_STATE, LVN_COLUMNCLICK, LVN_GETDISPINFOW, NM_CUSTOMDRAW,
+    NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -55,6 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::fs_enum::FindFileEnumerator;
+use crate::icons::{IconCache, IconWorker, WM_APP_ICONS};
 use crate::panel_view::{PanelView, Theme, column_sort_key};
 use crate::shell;
 use crate::watch::DirectoryWatcher;
@@ -137,6 +138,8 @@ struct App {
     split: Cell<f32>,
     dragging: Cell<bool>,
     separator: String,
+    icon_worker: IconWorker,
+    icons: RefCell<IconCache>,
 }
 
 impl App {
@@ -181,7 +184,29 @@ impl App {
             split: Cell::new(0.5),
             dragging: Cell::new(false),
             separator: crate::format::thousands_separator(),
+            icon_worker: IconWorker::start(hwnd),
+            icons: RefCell::new(IconCache::default()),
         })
+    }
+
+    fn receive_icons(&self) {
+        let Ok(mut icons) = self.icons.try_borrow_mut() else {
+            return;
+        };
+        let arrived = icons.receive(&self.icon_worker);
+        drop(icons);
+        // Setting the image list makes the lists ask for display info, which
+        // borrows the cache again, so no borrow is held here.
+        if let Some(image_list) = arrived.image_list {
+            for view in &self.views {
+                view.set_image_list(image_list);
+            }
+        }
+        for side in [Side::Left, Side::Right] {
+            if arrived.repaint[side.index()] {
+                self.view(side).repaint_rows();
+            }
+        }
     }
 
     fn start(&self, [left, right]: [PathBuf; 2]) {
@@ -248,6 +273,13 @@ impl App {
             let Ok(nav) = self.nav.try_borrow() else {
                 return;
             };
+            if let Ok(mut icons) = self.icons.try_borrow_mut() {
+                for side in [Side::Left, Side::Right] {
+                    if effects.panels[side.index()].location {
+                        icons.reset(side, &self.icon_worker);
+                    }
+                }
+            }
             for side in [Side::Left, Side::Right] {
                 self.view(side).apply(
                     &effects.panels[side.index()],
@@ -351,8 +383,17 @@ impl App {
                 // owned by the list for the duration of the message.
                 let info = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
                 if let Ok(nav) = self.nav.try_borrow() {
+                    let panel = nav.panel(side);
+                    let wants_icon = (info.item.mask & (LVIF_IMAGE | LVIF_STATE)).0 != 0;
+                    let icon = wants_icon
+                        .then(|| {
+                            let row = panel.row(usize::try_from(info.item.iItem).ok()?)?;
+                            let mut icons = self.icons.try_borrow_mut().ok()?;
+                            icons.icon(side, panel.location(), row, &self.icon_worker)
+                        })
+                        .flatten();
                     // SAFETY: `info` is the structure the list just sent.
-                    unsafe { PanelView::fill_display_info(info, nav.panel(side), &self.separator) };
+                    unsafe { PanelView::fill_display_info(info, panel, &self.separator, icon) };
                 }
                 Some(LRESULT(0))
             }
@@ -424,6 +465,10 @@ impl App {
             }
             WM_APP_RESULTS => {
                 self.drain_results();
+                Some(LRESULT(0))
+            }
+            WM_APP_ICONS => {
+                self.receive_icons();
                 Some(LRESULT(0))
             }
             WM_APP_ERROR => {

@@ -15,10 +15,13 @@
 use std::path::Path;
 
 use ferrum_core::{Panel, Row, Side, SortKey, ViewChange, text};
+
+use crate::icons::Icon;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW,
-    COLOR_WINDOWTEXT, FrameRect, GetSysColor, GetSysColorBrush, HFONT, InflateRect, SelectObject,
+    COLOR_WINDOWTEXT, FrameRect, GetSysColor, GetSysColorBrush, HFONT, InflateRect, InvalidateRect,
+    SelectObject,
 };
 use windows::Win32::System::SystemServices::{
     SS_CENTERIMAGE, SS_LEFTNOWORDWRAP, SS_NOPREFIX, SS_NOTIFY, SS_PATHELLIPSIS,
@@ -27,13 +30,15 @@ use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDIS_SELECTED,
     CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, HDF_SORTDOWN,
     HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMW, HDM_SETITEMW, HEADER_CONTROL_FORMAT_FLAGS,
-    LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW,
-    LVHITTESTINFO, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE,
-    LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETITEMRECT, LVM_INSERTCOLUMNW,
-    LVM_REDRAWITEMS, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT,
-    LVM_SETITEMSTATE, LVM_SUBITEMHITTEST, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA,
-    LVS_REPORT, LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, NMLVCUSTOMDRAW, NMLVDISPINFOW, WC_LISTVIEWW,
-    WC_STATICW,
+    I_IMAGENONE, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH,
+    LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE, LVIF_STATE, LVIF_TEXT,
+    LVIR_BOUNDS, LVIS_CUT, LVIS_FOCUSED, LVIS_OVERLAYMASK, LVIS_SELECTED, LVITEMW,
+    LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETITEMRECT,
+    LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETCALLBACKMASK, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
+    LVM_SUBITEMHITTEST, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT,
+    LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW,
+    NMLVDISPINFOW, WC_LISTVIEWW, WC_STATICW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -133,7 +138,7 @@ impl PanelView {
         let list = child(
             WC_LISTVIEWW,
             WS_EX_CLIENTEDGE,
-            WS_TABSTOP.0 | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
+            WS_TABSTOP.0 | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
             1,
         )?;
         let status = child(
@@ -336,12 +341,61 @@ impl PanelView {
         }
     }
 
-    /// Answers `LVN_GETDISPINFOW` from the in-memory snapshot.
+    /// Shows icons from the shared system image list. The list must not
+    /// destroy it, hence `LVS_SHAREIMAGELISTS` at creation.
+    pub fn set_image_list(&self, image_list: isize) {
+        send(
+            self.list,
+            LVM_SETIMAGELIST,
+            LVSIL_SMALL as usize,
+            image_list,
+        );
+        // Overlays and the dimmed icons of hidden entries come from the
+        // model through LVN_GETDISPINFO.
+        send(
+            self.list,
+            LVM_SETCALLBACKMASK,
+            (LVIS_OVERLAYMASK.0 | LVIS_CUT.0) as usize,
+            0,
+        );
+        // SAFETY: repaints a live list.
+        let _ = unsafe { InvalidateRect(Some(self.list), None, false) };
+    }
+
+    /// Repaints the rows after new icons arrived.
+    pub fn repaint_rows(&self) {
+        // SAFETY: repaints a live list; double buffering avoids flicker.
+        let _ = unsafe { InvalidateRect(Some(self.list), None, false) };
+    }
+
+    /// Answers `LVN_GETDISPINFOW` from the in-memory snapshot. `icon` is the
+    /// row's icon when the list asks for one and icons are available.
     ///
     /// # Safety
     /// `info` must be the notification structure the list just sent.
-    pub unsafe fn fill_display_info(info: &mut NMLVDISPINFOW, panel: &Panel, separator: &str) {
+    pub unsafe fn fill_display_info(
+        info: &mut NMLVDISPINFOW,
+        panel: &Panel,
+        separator: &str,
+        icon: Option<Icon>,
+    ) {
         let item = &mut info.item;
+        if (item.mask & LVIF_IMAGE).0 != 0 {
+            item.iImage = icon.map_or(I_IMAGENONE, |icon| icon.index);
+        }
+        if (item.mask & LVIF_STATE).0 != 0 {
+            let hidden = usize::try_from(item.iItem).ok().is_some_and(|row| {
+                matches!(panel.row(row), Some(Row::Entry { entry, .. }) if entry.attributes().hidden)
+            });
+            let overlay = u32::from(icon.map_or(0, |icon| icon.overlay));
+            let mut state = (overlay << 8) & LVIS_OVERLAYMASK.0;
+            if hidden {
+                state |= LVIS_CUT.0;
+            }
+            item.state = LIST_VIEW_ITEM_STATE_FLAGS(item.state.0 | state);
+            item.stateMask =
+                LIST_VIEW_ITEM_STATE_FLAGS(item.stateMask.0 | LVIS_OVERLAYMASK.0 | LVIS_CUT.0);
+        }
         if (item.mask & LVIF_TEXT).0 == 0 || item.pszText.is_null() || item.cchTextMax <= 0 {
             return;
         }
