@@ -292,7 +292,7 @@ impl std::fmt::Display for Reason {
             Reason::LinkInArchive => "links in archives are not unpacked",
             Reason::LinkIntoArchive => "links are not packed",
             Reason::ArchiveItself => "it is the archive being written",
-            Reason::NotAnArchive => "it is not a ZIP archive",
+            Reason::NotAnArchive => "it is not an archive that can be opened",
             Reason::Hidden(what) => return write!(f, "not everything in it: {what}"),
             Reason::Unreadable(error) => return write!(f, "cannot be read: {error}"),
         })
@@ -471,7 +471,8 @@ fn usable(name: &OsStr) -> bool {
 
 /// The folder an archive unpacks into: its name without the extension.
 fn own_folder(archive: &Path) -> PathBuf {
-    let stem = archive.file_stem().unwrap_or_default().to_string_lossy();
+    let name = archive.file_name().unwrap_or_default().to_string_lossy();
+    let stem = crate::archive::stem(&name);
     match stem.trim_end_matches(['.', ' ']) {
         "" => archive.to_path_buf(),
         stem => archive.with_file_name(stem),
@@ -581,6 +582,16 @@ impl Planner<'_> {
     }
 
     pub fn plan(&self, request: &Request) -> Result<Plan, PlanError> {
+        // This may take long, but can be stopped, unlike what follows.
+        let mut go_on = |_| !self.cancel.load(Ordering::Relaxed);
+        self.enumerator.prepare(&request.folder, &mut go_on);
+        if request.unpack != Unpack::No {
+            for name in &request.names {
+                let path = request.folder.join(name);
+                self.enumerator.prepare(&path, &mut go_on);
+            }
+        }
+        self.check_cancel()?;
         let (target, new_name) = match &request.destination {
             Destination::Folder(path) => (path.clone(), None),
             Destination::As(path) => match (path.parent(), path.file_name(), &request.names[..]) {

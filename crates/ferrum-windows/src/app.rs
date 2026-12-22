@@ -293,6 +293,7 @@ struct Prefs {
     keys: Vec<(String, String)>,
     extension_colors: Vec<ExtensionColor>,
     editor: String,
+    winrar: String,
     unpack_ask_gb: u64,
     unpack_ask_files: u64,
     /// The branch view's options, as typed.
@@ -441,6 +442,7 @@ impl App {
         }
         let settings = loaded.settings;
         *self.prefs.borrow_mut() = Prefs::from(&settings);
+        self.archives.set_winrar(&settings.winrar);
         *self.on_disk.borrow_mut() = Prefs::from(&settings);
         self.apply_preferences();
         self.split.set(settings.split);
@@ -548,6 +550,7 @@ impl App {
             keys: source.keys,
             extension_colors: source.extension_colors,
             editor: source.editor,
+            winrar: source.winrar,
             unpack_ask_gb: source.unpack_ask_gb,
             unpack_ask_files: source.unpack_ask_files,
             branch: prefs.branch.clone(),
@@ -1104,7 +1107,9 @@ impl App {
                 .is_some_and(ferrum_core::archive::is_archive_name)
         };
         if !sources.names.iter().any(any) {
-            self.warn("Put the cursor on a ZIP archive, or mark some, to unpack.");
+            self.warn(
+                "Put the cursor on an archive (ZIP, 7z, RAR or TAR), or mark some, to unpack.",
+            );
             return;
         }
         let suggested = transfer::into_folder(other.as_deref().unwrap_or(&sources.folder));
@@ -1162,7 +1167,15 @@ impl App {
             let other = nav.panel(side.other());
             let other = other
                 .location()
-                .filter(|_| packs || !other.in_archive())
+                .filter(|place| match ferrum_core::archive::locate(place) {
+                    Some((archive, _)) => {
+                        packs
+                            && archive
+                                .file_name()
+                                .is_some_and(ferrum_core::archive::can_pack)
+                    }
+                    None => !other.in_archive(),
+                })
                 .map(Path::to_path_buf);
             (!sources.names.is_empty()).then_some((sources, other))
         }) else {
@@ -2217,6 +2230,8 @@ impl App {
                     prefs.keys = file.keys;
                     prefs.extension_colors = file.extension_colors;
                     prefs.editor = file.editor;
+                    self.archives.set_winrar(&file.winrar);
+                    prefs.winrar = file.winrar;
                     prefs.unpack_ask_gb = file.unpack_ask_gb;
                     prefs.unpack_ask_files = file.unpack_ask_files;
                     if file.theme != before.theme {
@@ -2945,6 +2960,7 @@ impl From<&Settings> for Prefs {
             keys: settings.keys.clone(),
             extension_colors: settings.extension_colors.clone(),
             editor: settings.editor.clone(),
+            winrar: settings.winrar.clone(),
             unpack_ask_gb: settings.unpack_ask_gb,
             unpack_ask_files: settings.unpack_ask_files,
             branch: settings.branch.clone(),

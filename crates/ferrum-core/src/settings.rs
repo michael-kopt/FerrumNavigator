@@ -32,6 +32,8 @@ pub struct Settings {
     pub extension_colors: Vec<ExtensionColor>,
     /// Command line for F4; empty means Notepad. See [`editor_command`].
     pub editor: String,
+    /// The folder of WinRAR, which unpacks RAR archives.
+    pub winrar: String,
     /// Unpacking more than this many GB, or files, asks first.
     pub unpack_ask_gb: u64,
     pub unpack_ask_files: u64,
@@ -69,6 +71,7 @@ impl Default for Settings {
             theme: ThemeChoice::System,
             function_keys: true,
             editor: String::new(),
+            winrar: String::new(),
             unpack_ask_gb: 10,
             unpack_ask_files: 100_000,
             branch: String::new(),
@@ -161,6 +164,7 @@ impl Settings {
                 _ => {}
             },
             "editor" => value.clone_into(&mut self.editor),
+            "winrar" => value.clone_into(&mut self.winrar),
             "unpack_ask_gb" => {
                 self.unpack_ask_gb = value.parse().unwrap_or(self.unpack_ask_gb);
             }
@@ -220,6 +224,7 @@ impl Settings {
         });
         text.push_str(&format!("function_keys={}\n", u8::from(self.function_keys)));
         text.push_str(&format!("editor={}\n", self.editor));
+        text.push_str(&format!("winrar={}\n", self.winrar));
         text.push_str(&format!("unpack_ask_gb={}\n", self.unpack_ask_gb));
         text.push_str(&format!("unpack_ask_files={}\n", self.unpack_ask_files));
         text.push_str(&format!("branch={}\n", self.branch));
@@ -497,6 +502,7 @@ mod tests {
         };
         settings.theme = ThemeChoice::Navigator;
         settings.function_keys = false;
+        settings.winrar = r"D:\Some Folder\WinRAR\".into();
         settings.unpack_ask_gb = 3;
         settings.unpack_ask_files = 7;
         settings.editor = r#""C:\Program Files\Notepad++\notepad++.exe" -n1 "%1""#.into();

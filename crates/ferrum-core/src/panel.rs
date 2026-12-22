@@ -252,6 +252,15 @@ impl Panel {
         self.archive.as_ref()?.note.as_deref()
     }
 
+    /// How much of the archive's index was read, in percent, while that
+    /// takes long.
+    pub fn archive_reading(&self) -> Option<u8> {
+        self.archive
+            .as_ref()?
+            .reading
+            .filter(|_| self.state == LoadState::Loading)
+    }
+
     /// What the loader found out about the location.
     pub fn set_archive(
         &mut self,

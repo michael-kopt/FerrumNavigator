@@ -22,8 +22,11 @@ use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
 use crate::entry::{Attributes, Entry, EntryKind};
+use crate::packed::{Files, GoOn, Item};
 use crate::plan::Stamp;
+use crate::unzip::Compression;
 use crate::viewer::Source;
+use crate::{rar, seven, tar};
 
 /// Turns the time a clock on the wall shows (year, month, day, hour, minute,
 /// second), which is what ZIP keeps, into a system time.
@@ -60,6 +63,9 @@ pub struct Member {
     offset: u64,
     modified: Option<SystemTime>,
     attributes: Attributes,
+    /// Its number in an archive of another format, where most of the above
+    /// means nothing.
+    pub(crate) order: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -84,6 +90,8 @@ pub struct Archive {
     pub unsafe_names: usize,
     /// Members hidden by another one with the same name.
     pub duplicates: usize,
+    /// For all formats but ZIP.
+    pub(crate) packed: Option<Files>,
 }
 
 pub(crate) fn stamp_of(file: &File) -> io::Result<Stamp> {
@@ -198,7 +206,7 @@ const CP437: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£�
 
 /// Many programs write UTF-8 without saying so; text that is valid UTF-8 by
 /// chance is rare.
-fn decode_name(bytes: &[u8], unicode: Option<&[u8]>) -> String {
+pub(crate) fn decode_name(bytes: &[u8], unicode: Option<&[u8]>) -> String {
     if let Some(text) = unicode.and_then(|b| std::str::from_utf8(b).ok()) {
         return text.to_owned();
     }
@@ -344,6 +352,7 @@ fn read_entry(head: &[u8; 46], text: &[u8], end: &End, local: LocalTime) -> (Str
             system: external & 4 != 0,
             reparse_point: unix_link,
         },
+        order: None,
     };
     let mut extra = Extra {
         member: &mut member,
@@ -372,6 +381,16 @@ pub(crate) fn key(parts: &[&str]) -> String {
 impl Archive {
     /// Reads the index of the archive at `path`.
     pub fn open(path: &Path, local: LocalTime) -> io::Result<Archive> {
+        Self::open_slowly(path, local, &mut |_| true)
+    }
+
+    /// The same for one that may take long: a compressed TAR archive has to
+    /// be unpacked to the end. `go_on` gets the percentage done.
+    pub(crate) fn open_slowly(
+        path: &Path,
+        local: LocalTime,
+        go_on: &mut GoOn,
+    ) -> io::Result<Archive> {
         let mut file = File::open(path)?;
         let stamp = stamp_of(&file)?;
         let mut archive = Archive {
@@ -385,7 +404,11 @@ impl Archive {
             index: HashMap::new(),
             unsafe_names: 0,
             duplicates: 0,
+            packed: None,
         };
+        if archive.open_packed(&mut file, local, go_on)? {
+            return Ok(archive);
+        }
         read_index(&mut file, stamp.size, &mut |head, text, end| {
             let (name, is_folder, member) = read_entry(head, text, end, local);
             // "/" or "./" alone is the archive itself.
@@ -399,6 +422,62 @@ impl Archive {
             Ok(())
         })?;
         Ok(archive)
+    }
+
+    /// Reads the index when the file has another format than ZIP.
+    fn open_packed(
+        &mut self,
+        file: &mut File,
+        local: LocalTime,
+        go_on: &mut GoOn,
+    ) -> io::Result<bool> {
+        let mut start = [0; 8];
+        if self.stamp.size < 8 {
+            return Ok(false);
+        }
+        read_at(file, 0, &mut start)?;
+        file.seek(SeekFrom::Start(0))?;
+        let (own, len) = (file.try_clone()?, self.stamp.size);
+        let how = Compression::of(&start);
+        let mut each = |item: Item| {
+            let member = Member {
+                method: 0,
+                encrypted: false,
+                crc: 0,
+                packed: 0,
+                size: item.size,
+                offset: 0,
+                modified: item.modified,
+                attributes: item.attributes,
+                order: Some(item.order),
+            };
+            // "./" alone is the archive itself.
+            if item.folder && matches!(item.name.as_str(), "." | "./") {
+                return Ok(());
+            }
+            match safe_parts(&item.name) {
+                Some(parts) => self.add(&parts, item.folder, member)?,
+                None => self.unsafe_names += 1,
+            }
+            Ok(())
+        };
+        let files = if rar::is_rar(&start) {
+            let files = rar::read_index(own, len, local, &mut each)?;
+            self.duplicates += files.versions;
+            Files::Rar(files)
+        } else if seven::is_7z(&start) {
+            Files::Seven(seven::read_index(own, &mut each)?)
+        } else if start.starts_with(b"PK") {
+            return Ok(false);
+        } else {
+            match tar::read_index(own, len, how, go_on, &mut each)? {
+                Some(files) => Files::Tar(files),
+                None if how == Compression::None => return Ok(false),
+                None => return Err(io::Error::other("This is not a TAR archive.")),
+            }
+        };
+        self.packed = Some(files);
+        Ok(true)
     }
 
     fn add(&mut self, parts: &[&str], is_folder: bool, member: Member) -> io::Result<()> {
@@ -514,6 +593,11 @@ impl Archive {
         self.find(inside).map(entry)
     }
 
+    /// The checksum of a file in another format, when there is one.
+    pub(crate) fn crc_of(&self, member: &Member) -> Option<u32> {
+        self.packed.as_ref()?.crc(member.order?)
+    }
+
     /// The file `inside`; `None` for a folder or when there is none.
     pub fn member(&self, inside: &Path) -> Option<Member> {
         self.find(inside)
@@ -557,6 +641,8 @@ pub struct Content {
     size: u64,
     /// Empty for a member stored without compression.
     marks: Vec<Mark>,
+    /// The contents themselves, where they cannot be read in parts.
+    whole: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Content {
@@ -714,6 +800,7 @@ impl Content {
             packed: member.packed,
             size: member.size,
             marks: Vec::new(),
+            whole: None,
         };
         let mut out = vec![0; CHUNK];
         let mut crc = 0;
@@ -774,6 +861,32 @@ impl Content {
         Ok(content)
     }
 
+    /// Contents that lie in the archive as they are.
+    pub(crate) fn part(archive: &Archive, start: u64, size: u64) -> Content {
+        Content {
+            archive: archive.path.clone(),
+            stamp: archive.stamp,
+            start,
+            packed: size,
+            size,
+            marks: Vec::new(),
+            whole: None,
+        }
+    }
+
+    /// Contents that are kept in memory.
+    pub(crate) fn whole(archive: &Archive, bytes: Vec<u8>) -> Content {
+        Content {
+            archive: archive.path.clone(),
+            stamp: archive.stamp,
+            start: 0,
+            packed: 0,
+            size: bytes.len() as u64,
+            marks: Vec::new(),
+            whole: Some(bytes),
+        }
+    }
+
     /// Opens the member for reading. Fails when the archive has changed.
     pub fn open(self: &Arc<Self>) -> io::Result<ContentSource> {
         Ok(ContentSource {
@@ -808,6 +921,12 @@ impl ContentSource {
     /// Some bytes at `at`, which is before the end.
     fn piece(&mut self, at: u64, buf: &mut [u8]) -> io::Result<usize> {
         let content = &*self.content;
+        if let Some(bytes) = &content.whole {
+            let have = &bytes[at as usize..];
+            let count = have.len().min(buf.len());
+            buf[..count].copy_from_slice(&have[..count]);
+            return Ok(count);
+        }
         if content.marks.is_empty() {
             read_at(&mut self.file, content.start + at, buf)?;
             return Ok(buf.len());

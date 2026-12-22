@@ -588,6 +588,10 @@ impl PanelView {
                 Some(note) => format!("{note} \u{2014} {status}"),
                 None => status,
             };
+            let status = match panel.archive_reading() {
+                Some(percent) => format!("Reading the archive: {percent}% (Esc stops)"),
+                None => status,
+            };
             let line = match panel.filter() {
                 Some(filter) => format!(" Filter \u{201C}{filter}\u{201D} \u{2014} {status}"),
                 None => format!(" {status}"),

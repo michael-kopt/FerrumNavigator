@@ -569,10 +569,19 @@ impl Navigator {
         effects
     }
 
-    /// Stops the active panel's branch scan, keeping what was found.
-    /// `None` when none is running.
+    /// Stops the active panel's branch scan, keeping what was found, or
+    /// leaves an archive that is still being read. `None` when there is
+    /// nothing to stop.
     pub fn stop_scan(&mut self) -> Option<Effects> {
         let side = self.active;
+        let panel = self.panel(side);
+        if panel.archive_reading().is_some()
+            && panel.branch().is_none()
+            && let Some((archive, _)) = panel.location().and_then(crate::archive::locate)
+        {
+            let name = archive.file_name().map(Into::into);
+            return Some(self.navigate(side, archive.parent()?.to_path_buf(), name));
+        }
         let change = self.panels[side.index()].stop_scan()?;
         self.loader.stop(side);
         let mut effects = Effects::default();
@@ -900,6 +909,8 @@ mod tests {
         let done = nav.panel(Side::Left).target_names();
         assert_eq!(done, ["dir", "two.txt"], "one.txt goes with its folder");
         while rx.try_recv().is_ok() {}
+        // Only one signal is sent until the results are taken.
+        nav.drain_results();
         // A copy done: every mark goes, and nothing new joins.
         nav.refresh_branches(&at("in"), &done, &done, Some(&at("in")), None);
         assert_eq!(nav.panel(Side::Left).totals().marked_files, 0);

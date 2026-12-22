@@ -81,6 +81,12 @@ pub trait FileOps: Enumerator {
         progress: &mut dyn FnMut(u64) -> bool,
     ) -> io::Result<Losses>;
 
+    /// Puts the steps in the order that suits these operations best, before
+    /// the first is run. Folders still come before their contents.
+    fn arrange(&self, steps: &mut Vec<Step>) {
+        let _ = steps;
+    }
+
     /// The file's stamp when it is in an archive, where the file system
     /// cannot tell; `None` for ordinary files.
     fn archived(&self, path: &Path) -> io::Result<Option<Stamp>> {
@@ -409,7 +415,7 @@ impl Job {
     }
 
     pub(crate) fn spawn(
-        steps: Steps,
+        mut steps: Steps,
         ops: Arc<dyn FileOps>,
         options: Options,
         waker: Waker,
@@ -424,6 +430,7 @@ impl Job {
         thread::Builder::new()
             .name("file-job".to_owned())
             .spawn(move || {
+                ops.arrange(&mut steps.steps);
                 let runner = Runner::new(&*ops, options, &shared, &*waker);
                 let report = run(runner, &steps.steps);
                 shared.lock().report = Some(report);

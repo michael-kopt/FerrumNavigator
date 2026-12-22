@@ -7,26 +7,59 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::entry::Entry;
 use crate::job::{FileId, FileOps, Keep, Losses};
 use crate::loader::Enumerator;
-use crate::plan::Stamp;
-use crate::zip::{Archive, Content, LocalTime, Member};
+use crate::packed::{Files, GoOn, Session, Sink};
+use crate::plan::{Stamp, Step};
+use crate::rar;
+use crate::zip::{Archive, Content, LocalTime, Member, crc32, open_unchanged};
 
 /// Archives whose index is kept.
 const KEPT: usize = 4;
+/// The largest file of an archive that is viewed without unpacking it to
+/// a folder: it is held in memory.
+const MAX_VIEWED: u64 = 256 * 1024 * 1024;
 
 /// Whether a file of this name opens like a folder.
 pub fn is_archive_name(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
-    name.len() > 4 && name.to_lowercase().ends_with(".zip")
+    let name = name.to_lowercase();
+    name_parts(&name).is_some()
+}
+
+/// The name of an archive without its ending, for a folder to unpack to.
+pub(crate) fn stem(name: &str) -> &str {
+    let lower = name.to_lowercase();
+    // The lower-case form of an ending has the same length, but what comes
+    // before it may not.
+    name_parts(&lower)
+        .and_then(|(_, ending)| name.get(..name.len() - ending.len()))
+        .unwrap_or(name)
+}
+
+/// All endings, those within others last.
+const ENDINGS: [&str; 12] = [
+    ".zip", ".rar", ".7z", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz",
+    ".tzst", ".tar",
+];
+
+fn name_parts(lower: &str) -> Option<(&str, &str)> {
+    let ending = ENDINGS.iter().find(|ending| lower.ends_with(**ending))?;
+    let (before, ending) = lower.split_at(lower.len() - ending.len());
+    (!before.is_empty()).then_some((before, ending))
+}
+
+/// Whether files can be put into an archive of this name.
+pub fn can_pack(name: &OsStr) -> bool {
+    is_archive_name(name) && name.to_string_lossy().to_lowercase().ends_with(".zip")
 }
 
 /// The places where `path` may enter an archive, with the rest of the path.
@@ -61,6 +94,8 @@ pub fn locate(path: &Path) -> Option<(PathBuf, PathBuf)> {
 pub struct Inside {
     /// Members that are not shown, and why.
     pub note: Option<String>,
+    /// The index is being read, which has come this far in percent.
+    pub reading: Option<u8>,
 }
 
 fn missing() -> io::Error {
@@ -73,6 +108,8 @@ pub struct Archives {
     local: LocalTime,
     /// The latest is last.
     open: Mutex<Vec<Arc<Archive>>>,
+    /// Where WinRAR is, as the settings have it.
+    winrar: Mutex<String>,
 }
 
 impl std::fmt::Debug for Archives {
@@ -87,11 +124,49 @@ impl Archives {
             inner,
             local,
             open: Mutex::default(),
+            winrar: Mutex::default(),
+        }
+    }
+
+    /// Sets the folder of WinRAR, which unpacks RAR archives.
+    pub fn set_winrar(&self, setting: &str) {
+        let mut winrar = self.winrar.lock().unwrap_or_else(|e| e.into_inner());
+        setting.clone_into(&mut winrar);
+    }
+
+    fn unrar(&self) -> Option<PathBuf> {
+        rar::program(&self.winrar.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Unpacks a file from start to end. Only when this succeeds were all
+    /// the pieces right. An empty piece asks whether to go on.
+    fn unpack(&self, archive: &Archive, member: &Member, each: &mut Sink) -> io::Result<()> {
+        self.unpack_on(archive, member, &mut Session::default(), each)
+    }
+
+    fn unpack_on(
+        &self,
+        archive: &Archive,
+        member: &Member,
+        session: &mut Session,
+        each: &mut Sink,
+    ) -> io::Result<()> {
+        match (&archive.packed, member.order) {
+            (Some(files), Some(order)) => {
+                let _unchanged = open_unchanged(archive.path(), archive.stamp())?;
+                let winrar = self.unrar();
+                files.unpack(winrar.as_deref(), archive.path(), session, order, each)
+            }
+            _ => Content::unpack(archive, member, false, each).map(|_| ()),
         }
     }
 
     /// The archive's index, read again only when the file has changed.
     fn index(&self, path: &Path) -> io::Result<Arc<Archive>> {
+        self.index_slowly(path, &mut |_| true)
+    }
+
+    fn index_slowly(&self, path: &Path, go_on: &mut GoOn) -> io::Result<Arc<Archive>> {
         let metadata = std::fs::metadata(path)?;
         let stamp = Stamp {
             size: metadata.len(),
@@ -106,7 +181,7 @@ impl Archives {
             }
         }
         drop(open);
-        let archive = Arc::new(Archive::open(path, self.local)?);
+        let archive = Arc::new(Archive::open_slowly(path, self.local, go_on)?);
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         if open.len() >= KEPT {
             open.remove(0);
@@ -128,7 +203,28 @@ impl Archives {
     pub fn content(&self, path: &Path, cancel: &AtomicBool) -> io::Result<Content> {
         let (archive, inside) = locate(path).ok_or_else(missing)?;
         let (archive, member, _) = self.find(&archive, &inside)?;
-        Content::prepare(&archive, &member, cancel)
+        let Some(order) = member.order else {
+            return Content::prepare(&archive, &member, cancel);
+        };
+        if let Some(Files::Tar(files)) = &archive.packed
+            && let Some((start, size)) = files.place(order)
+        {
+            return Ok(Content::part(&archive, start, size));
+        }
+        if member.size > MAX_VIEWED {
+            return Err(io::Error::other(
+                "This file is too large to be viewed in this archive. Copy it to a folder first.",
+            ));
+        }
+        let mut bytes = Vec::new();
+        self.unpack(&archive, &member, &mut |piece| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Stopped."));
+            }
+            bytes.extend_from_slice(piece);
+            Ok(())
+        })?;
+        Ok(Content::whole(&archive, bytes))
     }
 }
 
@@ -156,11 +252,21 @@ impl Enumerator for Archives {
         locate(dir).map(|(archive, _)| archive)
     }
 
+    fn prepare(&self, dir: &Path, go_on: &mut dyn FnMut(u8) -> bool) {
+        if let Some((archive, _)) = locate(dir) {
+            // An error comes again when it is listed.
+            let _ = self.index_slowly(&archive, go_on);
+        }
+    }
+
     fn inside_archive(&self, dir: &Path) -> Option<Inside> {
         let (archive, _) = locate(dir)?;
         // An archive that cannot be read fails when it is listed.
         let note = self.index(&archive).ok().and_then(|a| a.note());
-        Some(Inside { note })
+        Some(Inside {
+            note,
+            reading: None,
+        })
     }
 }
 
@@ -170,6 +276,56 @@ impl Enumerator for Archives {
 pub struct Extracting<O> {
     pub ops: O,
     pub archives: Arc<Archives>,
+    streams: Mutex<Vec<Streaming>>,
+    /// The file copied last, with the checksum of what was written.
+    last: Mutex<Option<(PathBuf, u32)>>,
+}
+
+/// An archive whose files are unpacked in one go.
+#[derive(Debug)]
+struct Streaming {
+    archive: PathBuf,
+    /// Of files in a RAR archive that will be asked for.
+    rar: rar::Stream,
+    others: Session,
+}
+
+impl<O> Extracting<O> {
+    pub fn new(ops: O, archives: Arc<Archives>) -> Self {
+        Self {
+            ops,
+            archives,
+            streams: Mutex::default(),
+            last: Mutex::default(),
+        }
+    }
+
+    /// Unpacks a file together with those that follow; `false` when it has
+    /// to be unpacked alone, from the start.
+    fn unpack_streamed(
+        &self,
+        archive: &Archive,
+        member: &Member,
+        each: &mut Sink,
+    ) -> io::Result<bool> {
+        let (Some(files), Some(order)) = (&archive.packed, member.order) else {
+            return Ok(false);
+        };
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stream) = streams.iter_mut().find(|s| s.archive == archive.path()) else {
+            return Ok(false);
+        };
+        let Files::Rar(files) = files else {
+            self.archives
+                .unpack_on(archive, member, &mut stream.others, each)?;
+            return Ok(true);
+        };
+        let Some(program) = self.archives.unrar().filter(|_| member.size > 0) else {
+            return Ok(false);
+        };
+        let _unchanged = open_unchanged(archive.path(), archive.stamp())?;
+        stream.rar.next(&program, files, order, each)
+    }
 }
 
 impl<O: FileOps> Enumerator for Extracting<O> {
@@ -193,6 +349,10 @@ impl<O: FileOps> Enumerator for Extracting<O> {
 
     fn archive_of(&self, dir: &Path) -> Option<PathBuf> {
         self.archives.archive_of(dir)
+    }
+
+    fn prepare(&self, dir: &Path, go_on: &mut dyn FnMut(u8) -> bool) {
+        self.archives.prepare(dir, go_on);
     }
 
     fn inside_archive(&self, dir: &Path) -> Option<Inside> {
@@ -227,16 +387,32 @@ impl<O: FileOps> FileOps for Extracting<O> {
         };
         let (archive, member, entry) = self.archives.find(&path, &inside)?;
         let mut file = File::create_new(staged)?;
-        let mut done = 0;
-        Content::unpack(&archive, &member, false, &mut |piece| {
-            file.write_all(piece)?;
-            done += piece.len() as u64;
-            if progress(done) {
-                Ok(())
-            } else {
-                Err(io::Error::other("Stopped."))
+        let mut crc = 0;
+        let mut unpack = |file: &mut File, together: bool| {
+            let mut done = 0;
+            crc = 0;
+            let mut each = |piece: &[u8]| {
+                file.write_all(piece)?;
+                crc = crc32(crc, piece);
+                done += piece.len() as u64;
+                if progress(done) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("Stopped."))
+                }
+            };
+            if together {
+                return self.unpack_streamed(&archive, &member, &mut each);
             }
-        })?;
+            self.archives.unpack(&archive, &member, &mut each)?;
+            Ok(true)
+        };
+        if !unpack(&mut file, true)? {
+            file.set_len(0)?;
+            file.rewind()?;
+            unpack(&mut file, false)?;
+        }
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((source.to_path_buf(), crc));
         if durable {
             file.sync_all()?;
         }
@@ -264,21 +440,95 @@ impl<O: FileOps> FileOps for Extracting<O> {
         let (archive, member, _) = self.archives.find(&archive, &inside)?;
         let mut copy = File::open(copy)?;
         let mut theirs = Vec::new();
-        let mut same = true;
-        Content::unpack(&archive, &member, false, &mut |piece| {
-            theirs.clear();
-            (&mut copy)
-                .take(piece.len() as u64)
-                .read_to_end(&mut theirs)?;
-            same &= theirs == piece;
-            if same && go_on() {
-                Ok(())
-            } else {
-                Err(io::Error::other("Stopped."))
+        // Unpacking it again could take long.
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let written = last.filter(|(path, _)| path == source).map(|(_, crc)| crc);
+        if let Some(right) = written.or_else(|| archive.crc_of(&member)) {
+            let (mut crc, mut size) = (0, 0);
+            loop {
+                theirs.clear();
+                (&mut copy).take(1024 * 1024).read_to_end(&mut theirs)?;
+                if theirs.is_empty() {
+                    return Ok(Some(size == member.size && crc == right));
+                }
+                if !go_on() {
+                    return Err(io::Error::other("Stopped."));
+                }
+                crc = crc32(crc, &theirs);
+                size += theirs.len() as u64;
             }
-        })
-        .map(|_| Some(true))
-        .or_else(|error| if same { Err(error) } else { Ok(Some(false)) })
+        }
+        let mut same = true;
+        self.archives
+            .unpack(&archive, &member, &mut |piece| {
+                theirs.clear();
+                (&mut copy)
+                    .take(piece.len() as u64)
+                    .read_to_end(&mut theirs)?;
+                same &= theirs == piece;
+                if same && go_on() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("Stopped."))
+                }
+            })
+            .map(|_| Some(true))
+            .or_else(|error| if same { Err(error) } else { Ok(Some(false)) })
+    }
+
+    /// Puts files of archives in the order they have there, so that many are
+    /// unpacked in one go.
+    fn arrange(&self, steps: &mut Vec<Step>) {
+        let simple = |step: &Step| {
+            matches!(
+                step,
+                Step::MakeFolder { .. } | Step::CopyFile { .. } | Step::FinishFolder { .. }
+            )
+        };
+        if !steps.iter().all(simple) {
+            return;
+        }
+        let mut archives: Vec<(PathBuf, Vec<u32>)> = Vec::new();
+        let mut keys = Vec::with_capacity(steps.len());
+        for (index, step) in steps.iter().enumerate() {
+            let key = match step {
+                Step::CopyFile { source, .. } => {
+                    let found = within(source).and_then(|(path, inside)| {
+                        let (_, member, _) = self.archives.find(&path, &inside).ok()?;
+                        Some((path, member.order?))
+                    });
+                    match found {
+                        Some((path, order)) => {
+                            let known = archives.iter().position(|(p, _)| *p == path);
+                            let at = known.unwrap_or_else(|| {
+                                archives.push((path, Vec::new()));
+                                archives.len() - 1
+                            });
+                            archives[at].1.push(order);
+                            (2, at, order as usize)
+                        }
+                        None => (1, 0, index),
+                    }
+                }
+                Step::FinishFolder { .. } => (3, 0, index),
+                _ => (0, 0, index),
+            };
+            keys.push(key);
+        }
+        if archives.is_empty() {
+            return;
+        }
+        let mut keyed: Vec<_> = keys.into_iter().zip(std::mem::take(steps)).collect();
+        keyed.sort_by_key(|(key, _)| *key);
+        steps.extend(keyed.into_iter().map(|(_, step)| step));
+        *self.streams.lock().unwrap_or_else(|e| e.into_inner()) = archives
+            .into_iter()
+            .map(|(archive, wanted)| Streaming {
+                rar: rar::Stream::new(archive.clone(), wanted),
+                archive,
+                others: Session::default(),
+            })
+            .collect();
     }
 
     fn finish_unpacked(&self, archive: &Path, target: &Path, entry: &Entry) -> io::Result<Losses> {
@@ -385,6 +635,17 @@ mod tests {
             ["/a.zip|b.zip/c", "/a.zip/b.zip|c"]
         );
         assert!(split("/d/.zip/a.zipx").is_empty());
+        assert_eq!(split("/d/b.TAR.gz/x"), ["/d/b.TAR.gz|x"]);
+        assert!(split("/d/b.gz/x").is_empty());
+        for (name, folder) in [
+            ("a.tar.gz", "a"),
+            ("B.7Z", "B"),
+            ("\u{130}.tgz", "\u{130}"),
+            ("x", "x"),
+        ] {
+            assert_eq!(stem(name), folder);
+        }
+        assert!(can_pack("a.zip".as_ref()) && !can_pack("a.tar".as_ref()));
     }
 
     fn settle(nav: &mut Navigator, wake: &Receiver<()>, side: Side) {
@@ -519,10 +780,7 @@ mod tests {
         }
 
         fn ops(&self) -> Extracting<job::Ops> {
-            Extracting {
-                ops: job::ops(|_, _| Ok(())),
-                archives: self.archives.clone(),
-            }
+            Extracting::new(job::ops(|_, _| Ok(())), self.archives.clone())
         }
 
         fn plan(&self, folder: &str, names: &[&str], to: &str, unpack: Unpack) -> Plan {

@@ -63,6 +63,13 @@ pub trait Enumerator: Send + Sync + 'static {
         None
     }
 
+    /// Reads the index of the archive that `dir` is or is in, so that all
+    /// else about it is quick. `go_on` gets the percentage done from time to
+    /// time, and stops it by returning `false`.
+    fn prepare(&self, dir: &Path, go_on: &mut dyn FnMut(u8) -> bool) {
+        let _ = (dir, go_on);
+    }
+
     /// Set when `dir` is an archive or a folder in one.
     fn inside_archive(&self, dir: &Path) -> Option<Inside> {
         let _ = dir;
@@ -282,6 +289,9 @@ impl Loader {
             .spawn(move || {
                 // An archive is not watched: Windows watches folders only.
                 let is_archive = worker.report_archive(&*enumerator, &path);
+                if worker.cancelled() {
+                    return;
+                }
                 let watcher = watcher.filter(|_| !is_archive);
                 match listing {
                     Some(listing) => worker.run_listing(&*enumerator, &path, &listing),
@@ -399,6 +409,25 @@ impl Worker {
     fn report_archive(&self, enumerator: &dyn Enumerator, path: &Path) -> bool {
         if !may_be_inside(path) {
             return false;
+        }
+        let mut shown = Instant::now();
+        enumerator.prepare(path, &mut |percent| {
+            if shown.elapsed() >= Duration::from_millis(250) {
+                shown = Instant::now();
+                self.send(LoadEvent::Archive {
+                    side: self.side,
+                    request: self.request,
+                    inside: Some(Inside {
+                        note: None,
+                        reading: Some(percent),
+                    }),
+                });
+            }
+            !self.cancelled()
+        });
+        if self.cancelled() {
+            // Nobody waits for what it is, and finding out may take long.
+            return true;
         }
         let inside = enumerator.inside_archive(path);
         let is_archive = inside.is_some();

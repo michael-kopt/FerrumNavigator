@@ -928,10 +928,10 @@ mod tests {
             &self,
             hook: impl Fn(&str, &Path) -> io::Result<()> + Send + Sync + 'static,
         ) -> Extracting<Ops> {
-            Extracting {
-                ops: ops(hook),
-                archives: Arc::new(Archives::new(Arc::new(StdEnumerator), |_| None)),
-            }
+            Extracting::new(
+                ops(hook),
+                Arc::new(Archives::new(Arc::new(StdEnumerator), |_| None)),
+            )
         }
 
         fn plan(&self, names: &[&str], to: &str) -> Plan {

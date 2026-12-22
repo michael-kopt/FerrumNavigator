@@ -74,6 +74,7 @@ use crate::format;
 /// To the main window: lParam is a `Box<Finished>`.
 pub const WM_APP_TRANSFERRED: u32 = WM_APP + 40;
 /// From a worker: the mailbox has something.
+const ONLY_ZIP: &str = "Files can only be put into ZIP archives, not into others.";
 const WM_APP_MAIL: u32 = WM_APP + 41;
 /// From the job thread: a question or the end.
 const WM_APP_JOB: u32 = WM_APP + 42;
@@ -850,17 +851,23 @@ impl Transfer {
                 let mut file = file;
                 file.push(".zip");
                 path.set_file_name(file);
+            } else if !archive::can_pack(&file) {
+                return Some(Err(ONLY_ZIP.to_owned()));
             }
             return Some(Ok((Destination::Folder(path.clone()), Some(path))));
         }
         let (found, inside) = archive::locate(&path)?;
+        let onto = inside.as_os_str().is_empty() && !folder && self.sources.names.len() == 1;
+        if !onto && !found.file_name().is_some_and(archive::can_pack) {
+            return Some(Err(ONLY_ZIP.to_owned()));
+        }
         if self.sources.names.len() != 1 {
             return Some(
                 self.may_pack()
                     .map(|_| (Destination::Folder(path), Some(found))),
             );
         }
-        if inside.as_os_str().is_empty() && !folder {
+        if onto {
             // One file onto another, as anywhere else.
             return None;
         }
@@ -905,10 +912,7 @@ impl Transfer {
             (None, Some(packing)) if self.into.borrow().is_some() => &packing.archives,
             _ => return Arc::new(WindowsOps),
         };
-        Arc::new(Extracting {
-            ops: WindowsOps,
-            archives: archives.clone(),
-        })
+        Arc::new(Extracting::new(WindowsOps, archives.clone()))
     }
 
     fn warn(&self, message: &str) {
