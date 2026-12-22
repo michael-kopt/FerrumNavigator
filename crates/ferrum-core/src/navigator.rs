@@ -1,11 +1,13 @@
 //! The two-panel presenter: maps commands to panel changes and routes
 //! background results to the right panel.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::loader::{Enumerator, LoadEvent, Loader, Side, Waker, Watcher};
+use crate::location;
 use crate::mask::Mask;
 use crate::panel::{OpenAction, Panel, ViewChange};
 use crate::sort::SortKey;
@@ -74,6 +76,8 @@ pub struct History {
 pub struct Navigator {
     panels: [Panel; 2],
     history: [History; 2],
+    /// The last location each panel showed on each drive.
+    drive_places: [HashMap<char, PathBuf>; 2],
     active: Side,
     loader: Loader,
 }
@@ -88,6 +92,7 @@ impl Navigator {
         Self {
             panels: [Panel::new(), Panel::new()],
             history: Default::default(),
+            drive_places: Default::default(),
             active: Side::Left,
             loader: Loader::new(enumerator, watcher, waker),
         }
@@ -99,6 +104,20 @@ impl Navigator {
 
     pub fn active(&self) -> Side {
         self.active
+    }
+
+    /// Where choosing drive `letter` takes a panel: its root when the panel
+    /// is already on that drive, else the last location it showed there.
+    pub fn drive_target(&self, side: Side, letter: char) -> PathBuf {
+        let letter = letter.to_ascii_uppercase();
+        let current = self.panel(side).location().and_then(location::drive_letter);
+        if current == Some(letter) {
+            return location::drive_root(letter);
+        }
+        self.drive_places[side.index()]
+            .get(&letter)
+            .cloned()
+            .unwrap_or_else(|| location::drive_root(letter))
     }
 
     pub fn history(&self, side: Side) -> &History {
@@ -186,6 +205,9 @@ impl Navigator {
         focus: Option<OsString>,
         keep_marks: bool,
     ) -> Effects {
+        if let Some(letter) = location::drive_letter(&path) {
+            self.drive_places[side.index()].insert(letter, path.clone());
+        }
         let panel = &mut self.panels[side.index()];
         let (request, change) = panel.begin_load(path.clone(), focus, keep_marks);
         self.loader.start(side, request, path);
@@ -411,6 +433,29 @@ mod tests {
         nav.navigate(Side::Left, "/".into(), None);
         settle(&mut nav, &rx);
         assert!(nav.history(Side::Left).back.is_empty());
+    }
+
+    #[test]
+    fn drive_selection_returns_to_the_last_place_on_each_drive() {
+        let (mut nav, rx) = navigator();
+        assert_eq!(nav.drive_target(Side::Left, 'd'), PathBuf::from(r"D:\"));
+        nav.navigate(Side::Left, r"D:\work\src".into(), None);
+        nav.navigate(Side::Left, r"C:\Windows".into(), None);
+        assert_eq!(
+            nav.drive_target(Side::Left, 'd'),
+            PathBuf::from(r"D:\work\src")
+        );
+        assert_eq!(
+            nav.drive_target(Side::Left, 'C'),
+            PathBuf::from(r"C:\"),
+            "same drive: root"
+        );
+        assert_eq!(
+            nav.drive_target(Side::Right, 'd'),
+            PathBuf::from(r"D:\"),
+            "per panel"
+        );
+        drop(rx);
     }
     #[test]
     fn enter_and_backspace_restore_the_cursor() {

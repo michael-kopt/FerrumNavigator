@@ -10,17 +10,20 @@
 //! of a model call, never while messages are sent to controls.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use ferrum_core::{Command, Effects, Navigator, Side, SortKey, Waker, metrics};
+use ferrum_core::{Command, Effects, Navigator, Panel, Side, SortKey, Waker, location, metrics};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
     CreateFontIndirectW, DeleteObject, GetSysColor, GetSysColorBrush, HBRUSH, HDC, InvalidateRect,
     SetBkColor, SetTextColor, UpdateWindow,
 };
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -35,9 +38,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_ADD, VK_BACK,
-    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME, VK_INSERT,
-    VK_LEFT, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT,
-    VK_SUBTRACT, VK_TAB, VK_UP,
+    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME,
+    VK_INSERT, VK_L, VK_LEFT, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT,
+    VK_S, VK_SHIFT, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -58,6 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
+use crate::drives;
 use crate::fs_enum::FindFileEnumerator;
 use crate::icons::{IconCache, IconMode, WM_APP_ICONS, destroy_list};
 use crate::panel_view::{PanelView, Theme, column_sort_key};
@@ -161,6 +165,7 @@ struct App {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptKind {
+    Path,
     Filter,
     Mark,
     Unmark,
@@ -182,7 +187,8 @@ impl App {
         ];
         for view in &views {
             subclass_list(view, hwnd);
-            subclass_prompt(view, hwnd);
+            subclass_prompt(view.prompt, hwnd);
+            subclass_prompt(view.path_edit, hwnd);
         }
         let theme = create_theme(dpi);
         for view in &views {
@@ -386,6 +392,18 @@ impl App {
                 self.show_history_menu(side);
                 return true;
             }
+            (VK_L, true, false, false) => {
+                self.open_prompt(side, PromptKind::Path);
+                return true;
+            }
+            (VK_F1, false, false, true) => {
+                self.show_drive_menu(Side::Left);
+                return true;
+            }
+            (VK_F2, false, false, true) => {
+                self.show_drive_menu(Side::Right);
+                return true;
+            }
             (VK_S, true, false, false) => {
                 self.open_prompt(side, PromptKind::Filter);
                 return true;
@@ -483,41 +501,72 @@ impl App {
     }
 
     fn open_prompt(&self, side: Side, kind: PromptKind) {
+        // Only one prompt at a time: close the other one as if focus left it.
+        if let Some((_, open)) = self.prompt.get() {
+            self.close_prompt(open == PromptKind::Filter, false);
+        }
         self.execute(Command::Activate(side));
-        let text = match kind {
-            PromptKind::Filter => self
-                .nav
+        let current = |f: &dyn Fn(&Panel) -> Option<String>| {
+            self.nav
                 .try_borrow()
                 .ok()
-                .and_then(|nav| nav.panel(side).filter().map(str::to_owned))
-                .unwrap_or_default(),
-            PromptKind::Mark | PromptKind::Unmark => self.last_mask.borrow().clone(),
+                .and_then(|nav| f(nav.panel(side)))
+                .unwrap_or_default()
         };
-        let label = match kind {
-            PromptKind::Filter => "Filter:",
-            PromptKind::Mark => "Mark:",
-            PromptKind::Unmark => "Unmark:",
-        };
+        let view = self.view(side);
         self.prompt.set(Some((side, kind)));
-        self.view(side).show_prompt(label, &text);
+        match kind {
+            PromptKind::Path => view.show_path_edit(&current(&|panel| {
+                panel.location().map(|p| p.display().to_string())
+            })),
+            PromptKind::Filter => view.show_prompt(
+                "Filter:",
+                &current(&|panel| panel.filter().map(str::to_owned)),
+            ),
+            PromptKind::Mark => view.show_prompt("Mark:", &self.last_mask.borrow()),
+            PromptKind::Unmark => view.show_prompt("Unmark:", &self.last_mask.borrow()),
+        }
     }
 
     /// Closes the open prompt. A filter applies as it is typed, so accepting
-    /// keeps it and cancelling removes it; a mask applies on accept only.
+    /// keeps it and cancelling removes it; a mask applies on accept only; a
+    /// path that does not exist keeps the edit open.
     /// `restore_focus` is false while focus is already moving elsewhere.
     fn close_prompt(&self, accept: bool, restore_focus: bool) {
-        let Some((side, kind)) = self.prompt.take() else {
+        let Some((side, kind)) = self.prompt.get() else {
             return;
         };
         let view = self.view(side);
+        let mut go_to = None;
+        if kind == PromptKind::Path && accept {
+            match self.resolve_typed_path(side, &view.path_text()) {
+                Some(target) => go_to = Some(target),
+                None if restore_focus => {
+                    // Not found: say so and let the user correct it.
+                    // SAFETY: plays the default system sound.
+                    let _ = unsafe { MessageBeep(MB_ICONWARNING) };
+                    return;
+                }
+                None => {}
+            }
+        }
+        self.prompt.set(None);
         let text = view.prompt_text();
         if restore_focus {
             // Focus first: hiding a focused window would strand the keyboard.
             // SAFETY: moves focus to a live list of this thread.
             let _ = unsafe { SetFocus(Some(view.list)) };
         }
-        view.hide_prompt();
+        match kind {
+            PromptKind::Path => view.hide_path_edit(),
+            _ => view.hide_prompt(),
+        }
         match (kind, accept) {
+            (PromptKind::Path, _) => {
+                if let Some((path, focus)) = go_to {
+                    self.edit_model(|nav| nav.navigate(side, path, focus));
+                }
+            }
             (PromptKind::Filter, true) => {}
             (PromptKind::Filter, false) => self.edit_model(|nav| nav.set_filter("")),
             (PromptKind::Mark | PromptKind::Unmark, true) => {
@@ -529,12 +578,105 @@ impl App {
         }
     }
 
+    /// Where a typed location leads: a folder, or a file's folder with the
+    /// cursor on the file. `None` when nothing is there. Environment
+    /// variables such as `%USERPROFILE%` are expanded.
+    fn resolve_typed_path(&self, side: Side, typed: &str) -> Option<(PathBuf, Option<OsString>)> {
+        let typed = expand_environment(typed);
+        let current = self
+            .nav
+            .try_borrow()
+            .ok()
+            .and_then(|nav| nav.panel(side).location().map(Path::to_path_buf));
+        let path = location::resolve_input(current.as_deref(), &typed)?;
+        let metadata = std::fs::metadata(&path).ok()?;
+        if metadata.is_dir() {
+            Some((path, None))
+        } else {
+            let name = path.file_name()?.to_os_string();
+            Some((path.parent()?.to_path_buf(), Some(name)))
+        }
+    }
+
     /// The quick filter follows the text as it is typed.
     fn on_prompt_changed(&self) {
         if let Some((side, PromptKind::Filter)) = self.prompt.get() {
             let text = self.view(side).prompt_text();
             self.edit_model(|nav| nav.set_filter(&text));
         }
+    }
+
+    /// Alt+F1 / Alt+F2: the drives as a menu under the panel's path bar.
+    /// Each entry's letter is its mnemonic; the panel's drive starts
+    /// selected.
+    fn show_drive_menu(&self, side: Side) {
+        let drives = drives::list();
+        if drives.is_empty() {
+            return;
+        }
+        let current = self
+            .nav
+            .try_borrow()
+            .ok()
+            .and_then(|nav| nav.panel(side).location().and_then(location::drive_letter));
+        let mut bar = RECT::default();
+        // SAFETY: builds, shows and destroys a popup menu owned by this
+        // thread; the path bar is a live window. No model borrow is held
+        // while the menu runs its modal loop.
+        let chosen = unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            for drive in &drives {
+                let flags = if Some(drive.letter) == current {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let text = HSTRING::from(drive.menu_text());
+                let _ = AppendMenuW(menu, flags, drive.letter as usize, &text);
+            }
+            if let Some(index) = current.and_then(|c| drives.iter().position(|d| d.letter == c)) {
+                for _ in 0..=index {
+                    let _ = PostMessageW(
+                        Some(self.hwnd),
+                        WM_KEYDOWN,
+                        WPARAM(VK_DOWN.0.into()),
+                        LPARAM(0),
+                    );
+                }
+            }
+            let _ = GetWindowRect(self.view(side).path, &mut bar);
+            let chosen = TrackPopupMenuEx(
+                menu,
+                (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+                bar.left,
+                bar.bottom,
+                self.hwnd,
+                None,
+            )
+            .0 as u32;
+            let _ = DestroyMenu(menu);
+            chosen
+        };
+        let Some(letter) = char::from_u32(chosen).filter(char::is_ascii_uppercase) else {
+            return;
+        };
+        let target = self
+            .nav
+            .try_borrow()
+            .map(|nav| nav.drive_target(side, letter))
+            .unwrap_or_else(|_| location::drive_root(letter));
+        // A remembered folder may be gone; fall back to the root.
+        let target = if target.is_dir() {
+            target
+        } else {
+            location::drive_root(letter)
+        };
+        self.execute(Command::Activate(side));
+        self.edit_model(|nav| nav.navigate(side, target, None));
+        // SAFETY: moves focus to a live list of this thread.
+        let _ = unsafe { SetFocus(Some(self.view(side).list)) };
     }
 
     /// Alt+Down: the panel's history as a menu under its path bar.
@@ -761,9 +903,9 @@ impl App {
             }
             WM_COMMAND if (wparam.0 >> 16) as u32 == STN_CLICKED => {
                 let control = HWND(lparam.0 as *mut _);
+                // A click on the path bar edits the location.
                 if let Some(view) = self.views.iter().find(|v| v.path == control) {
-                    // SAFETY: moves focus to a live list.
-                    let _ = unsafe { SetFocus(Some(view.list)) };
+                    self.open_prompt(view.side, PromptKind::Path);
                 }
                 Some(LRESULT(0))
             }
@@ -1026,10 +1168,10 @@ unsafe extern "system" fn list_proc(
     }
 }
 
-fn subclass_prompt(view: &PanelView, main: HWND) {
+fn subclass_prompt(edit: HWND, main: HWND) {
     // SAFETY: installs a subclass on a live edit; it is removed in the
     // edit's WM_NCDESTROY.
-    let _ = unsafe { SetWindowSubclass(view.prompt, Some(prompt_proc), 0, main.0 as usize) };
+    let _ = unsafe { SetWindowSubclass(edit, Some(prompt_proc), 0, main.0 as usize) };
 }
 
 /// Enter accepts the prompt, Esc cancels it; leaving it accepts a filter
@@ -1183,4 +1325,26 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     };
     // SAFETY: forwards unhandled messages to the default procedure.
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+}
+
+/// Expands `%NAME%` environment variables; text without any is unchanged.
+fn expand_environment(text: &str) -> String {
+    if !text.contains('%') {
+        return text.to_owned();
+    }
+    let source = HSTRING::from(text);
+    // SAFETY: `source` is NUL-terminated; the first call asks for the size,
+    // the second fills a buffer of that size.
+    unsafe {
+        let needed = ExpandEnvironmentStringsW(&source, None) as usize;
+        if needed == 0 {
+            return text.to_owned();
+        }
+        let mut buffer = vec![0u16; needed];
+        let written = ExpandEnvironmentStringsW(&source, Some(&mut buffer)) as usize;
+        if written == 0 || written > buffer.len() {
+            return text.to_owned();
+        }
+        String::from_utf16_lossy(&buffer[..written - 1])
+    }
 }

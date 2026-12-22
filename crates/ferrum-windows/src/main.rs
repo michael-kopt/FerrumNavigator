@@ -5,6 +5,7 @@
 
 #[cfg(windows)]
 mod app;
+mod drives;
 #[cfg(windows)]
 mod format;
 #[cfg(windows)]

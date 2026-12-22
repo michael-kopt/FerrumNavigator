@@ -10,6 +10,7 @@
 pub mod entry;
 pub mod icon_kind;
 pub mod loader;
+pub mod location;
 pub mod mask;
 pub mod metrics;
 pub mod navigator;

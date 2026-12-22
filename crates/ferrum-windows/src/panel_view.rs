@@ -111,6 +111,8 @@ pub struct PanelView {
     /// readers.
     pub prompt_label: HWND,
     pub prompt: HWND,
+    /// Edits the location in place of the path bar (Ctrl+L, or a click).
+    pub path_edit: HWND,
 }
 
 impl PanelView {
@@ -165,7 +167,13 @@ impl PanelView {
             WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
             4,
         )?;
-        for hidden in [prompt_label, prompt] {
+        let path_edit = child(
+            WC_EDITW,
+            WINDOW_EX_STYLE::default(),
+            WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            5,
+        )?;
+        for hidden in [prompt_label, prompt, path_edit] {
             // SAFETY: hides a live child window until the prompt opens.
             let _ = unsafe { ShowWindow(hidden, SW_HIDE) };
         }
@@ -196,6 +204,7 @@ impl PanelView {
             status,
             prompt_label,
             prompt,
+            path_edit,
         })
     }
 
@@ -206,6 +215,7 @@ impl PanelView {
             self.status,
             self.prompt_label,
             self.prompt,
+            self.path_edit,
         ] {
             send(hwnd, WM_SETFONT, font.0 as usize, 1);
         }
@@ -216,6 +226,7 @@ impl PanelView {
         // SAFETY: moves live child windows of this thread.
         unsafe {
             let _ = MoveWindow(self.path, x, 0, width, bar, true);
+            let _ = MoveWindow(self.path_edit, x, 0, width, bar, true);
             let _ = MoveWindow(self.list, x, bar, width, list_height, true);
             let _ = MoveWindow(self.status, x, bar + list_height, width, bar, true);
             // The prompt shares the status row: a label, then the edit.
@@ -427,13 +438,31 @@ impl PanelView {
 
     /// The text typed into the prompt.
     pub fn prompt_text(&self) -> String {
-        // SAFETY: reads the text of a live edit control into a sized buffer.
+        window_text(self.prompt)
+    }
+
+    /// Replaces the path bar with an edit holding `text`, selected.
+    pub fn show_path_edit(&self, text: &str) {
+        // SAFETY: updates, shows and focuses live child windows.
         unsafe {
-            let length = GetWindowTextLengthW(self.prompt).max(0) as usize;
-            let mut buffer = vec![0u16; length + 1];
-            let copied = GetWindowTextW(self.prompt, &mut buffer).max(0) as usize;
-            String::from_utf16_lossy(&buffer[..copied])
+            let _ = SetWindowTextW(self.path_edit, &HSTRING::from(text));
+            let _ = ShowWindow(self.path, SW_HIDE);
+            let _ = ShowWindow(self.path_edit, SW_SHOW);
+            let _ = SetFocus(Some(self.path_edit));
         }
+        send(self.path_edit, EM_SETSEL, 0, -1);
+    }
+
+    pub fn hide_path_edit(&self) {
+        // SAFETY: hides and shows live child windows.
+        unsafe {
+            let _ = ShowWindow(self.path_edit, SW_HIDE);
+            let _ = ShowWindow(self.path, SW_SHOW);
+        }
+    }
+
+    pub fn path_text(&self) -> String {
+        window_text(self.path_edit)
     }
 
     /// Repaints the rows after new icons arrived.
@@ -569,5 +598,15 @@ fn cell_text(panel: &Panel, row: usize, column: i32, separator: &str) -> String 
                 .unwrap_or_default(),
             _ => String::new(),
         },
+    }
+}
+
+fn window_text(hwnd: HWND) -> String {
+    // SAFETY: reads the text of a live window into a sized buffer.
+    unsafe {
+        let length = GetWindowTextLengthW(hwnd).max(0) as usize;
+        let mut buffer = vec![0u16; length + 1];
+        let copied = GetWindowTextW(hwnd, &mut buffer).max(0) as usize;
+        String::from_utf16_lossy(&buffer[..copied])
     }
 }
