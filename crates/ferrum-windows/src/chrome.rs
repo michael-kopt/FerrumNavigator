@@ -1,0 +1,318 @@
+//! The menu bar and the function-key strip. Both are built from the keymap,
+//! so they always show the shortcut that is in effect.
+
+use ferrum_core::keymap::{Action, Keymap};
+use ferrum_core::settings::ThemeChoice;
+use windows::Win32::Foundation::{HINSTANCE, HWND};
+use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, BS_PUSHBUTTON, CreateMenu, CreatePopupMenu, CreateWindowExW, HMENU,
+    MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MoveWindow, SW_HIDE,
+    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
+    WS_CHILD,
+};
+use windows::core::{HSTRING, Result, w};
+
+/// Menu and button ids: actions are ACTION_BASE + their index in
+/// `Action::ALL`; the rest are fixed.
+const ACTION_BASE: u16 = 3000;
+const THEME_SYSTEM: u16 = 4001;
+const THEME_NAVIGATOR: u16 = 4002;
+const TOGGLE_FUNCTION_KEYS: u16 = 4003;
+const EDIT_SETTINGS: u16 = 4004;
+const RELOAD_SETTINGS: u16 = 4005;
+
+/// What a menu item or strip button asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuCommand {
+    Action(Action),
+    Theme(ThemeChoice),
+    ToggleFunctionKeys,
+    EditSettings,
+    ReloadSettings,
+}
+
+pub fn command_for(id: u16) -> Option<MenuCommand> {
+    match id {
+        THEME_SYSTEM => Some(MenuCommand::Theme(ThemeChoice::System)),
+        THEME_NAVIGATOR => Some(MenuCommand::Theme(ThemeChoice::Navigator)),
+        TOGGLE_FUNCTION_KEYS => Some(MenuCommand::ToggleFunctionKeys),
+        EDIT_SETTINGS => Some(MenuCommand::EditSettings),
+        RELOAD_SETTINGS => Some(MenuCommand::ReloadSettings),
+        _ => Action::ALL
+            .get(usize::from(id.checked_sub(ACTION_BASE)?))
+            .map(|&action| MenuCommand::Action(action)),
+    }
+}
+
+fn action_id(action: Action) -> u16 {
+    let index = Action::ALL.iter().position(|&a| a == action).unwrap_or(0);
+    ACTION_BASE + index as u16
+}
+
+/// The shortcut shown for an action: the keymap's, or Alt+F4 for Exit,
+/// which the system handles.
+fn shortcut(keymap: &Keymap, action: Action) -> Option<String> {
+    keymap
+        .shortcut(action)
+        .or_else(|| (action == Action::Exit).then(|| "Alt+F4".to_owned()))
+}
+
+enum Item {
+    Action(Action),
+    Separator,
+    Choice(u16, &'static str, bool),
+}
+
+/// The compact menu bar. Menu text shows the effective shortcut after a
+/// tab, so remapped keys are visible where commands are found.
+pub fn build_menu(keymap: &Keymap, theme: ThemeChoice, function_keys: bool) -> Result<HMENU> {
+    use Action as A;
+    use Item::{Action as Do, Choice, Separator};
+    let menus: [(&str, Vec<Item>); 6] = [
+        (
+            "&Files",
+            vec![
+                Do(A::Open),
+                Do(A::GoParent),
+                Do(A::EditPath),
+                Do(A::Refresh),
+                Separator,
+                Do(A::View),
+                Do(A::Edit),
+                Do(A::Copy),
+                Do(A::Move),
+                Do(A::NewFolder),
+                Do(A::Delete),
+                Separator,
+                Do(A::Exit),
+            ],
+        ),
+        (
+            "&Mark",
+            vec![
+                Do(A::ToggleMark),
+                Do(A::MarkByMask),
+                Do(A::UnmarkByMask),
+                Do(A::InvertMarks),
+                Do(A::InvertMarksAll),
+                Separator,
+                Do(A::QuickFilter),
+            ],
+        ),
+        (
+            "&Navigate",
+            vec![
+                Do(A::HistoryBack),
+                Do(A::HistoryForward),
+                Do(A::HistoryList),
+                Separator,
+                Do(A::DriveLeft),
+                Do(A::DriveRight),
+                Do(A::SwitchPanel),
+            ],
+        ),
+        (
+            "&Tabs",
+            vec![
+                Do(A::NewTab),
+                Do(A::CloseTab),
+                Do(A::NextTab),
+                Do(A::PreviousTab),
+            ],
+        ),
+        (
+            "&View",
+            vec![
+                Do(A::SortByName),
+                Do(A::SortByExtension),
+                Do(A::SortByModified),
+                Do(A::SortBySize),
+                Separator,
+                Choice(THEME_SYSTEM, "&System colors", theme == ThemeChoice::System),
+                Choice(
+                    THEME_NAVIGATOR,
+                    "&Navigator palette",
+                    theme == ThemeChoice::Navigator,
+                ),
+                Separator,
+                Choice(TOGGLE_FUNCTION_KEYS, "&Function-key bar", function_keys),
+            ],
+        ),
+        (
+            "&Options",
+            vec![
+                Choice(EDIT_SETTINGS, "&Edit settings file", false),
+                Choice(RELOAD_SETTINGS, "&Reload settings", false),
+            ],
+        ),
+    ];
+    // SAFETY: creates menus owned by this thread; on success the bar is
+    // handed to the window (SetMenu), which destroys it with itself.
+    unsafe {
+        let bar = CreateMenu()?;
+        for (title, items) in menus {
+            let popup = CreatePopupMenu()?;
+            for item in items {
+                match item {
+                    Item::Action(action) => {
+                        let text = match shortcut(keymap, action) {
+                            Some(keys) => format!("{}\t{keys}", action.label()),
+                            None => action.label().to_owned(),
+                        };
+                        let mut flags = MF_STRING;
+                        if !action.available() {
+                            flags |= MF_GRAYED;
+                        }
+                        AppendMenuW(
+                            popup,
+                            flags,
+                            usize::from(action_id(action)),
+                            &HSTRING::from(text),
+                        )?;
+                    }
+                    Item::Separator => AppendMenuW(popup, MF_SEPARATOR, 0, None)?,
+                    Item::Choice(id, text, checked) => {
+                        let flags = if checked {
+                            MF_CHECKED
+                        } else {
+                            MENU_ITEM_FLAGS(0)
+                        };
+                        AppendMenuW(
+                            popup,
+                            MF_STRING | flags,
+                            usize::from(id),
+                            &HSTRING::from(text),
+                        )?
+                    }
+                }
+            }
+            AppendMenuW(bar, MF_POPUP, popup.0 as usize, &HSTRING::from(title))?;
+        }
+        Ok(bar)
+    }
+}
+
+/// The buttons along the bottom edge, in the classic order.
+const STRIP: [Action; 7] = [
+    Action::View,
+    Action::Edit,
+    Action::Copy,
+    Action::Move,
+    Action::NewFolder,
+    Action::Delete,
+    Action::Exit,
+];
+
+#[derive(Debug)]
+pub struct FunctionStrip {
+    buttons: Vec<(HWND, Action)>,
+}
+
+impl FunctionStrip {
+    pub fn create(parent: HWND, instance: HINSTANCE) -> Result<Self> {
+        let mut buttons = Vec::with_capacity(STRIP.len());
+        for action in STRIP {
+            // SAFETY: `parent` is a live window; the id goes in the menu slot
+            // as required for children.
+            let button = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("BUTTON"),
+                    None,
+                    WS_CHILD | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(parent),
+                    Some(HMENU(usize::from(action_id(action)) as *mut _)),
+                    Some(instance),
+                    None,
+                )?
+            };
+            // SAFETY: enables or disables a live button.
+            let _ = unsafe { EnableWindow(button, action.available()) };
+            buttons.push((button, action));
+        }
+        Ok(Self { buttons })
+    }
+
+    /// "F5 Copy": the shortcut first, as on a keyboard.
+    pub fn set_labels(&self, keymap: &Keymap) {
+        for &(button, action) in &self.buttons {
+            let text = match shortcut(keymap, action) {
+                Some(keys) => format!("{keys} {}", action.label()),
+                None => action.label().to_owned(),
+            };
+            // SAFETY: `button` is a live control.
+            let _ = unsafe { SetWindowTextW(button, &HSTRING::from(text)) };
+        }
+    }
+
+    pub fn set_font(&self, font: HFONT) {
+        for &(button, _) in &self.buttons {
+            // SAFETY: plain message to a live control.
+            unsafe {
+                SendMessageW(
+                    button,
+                    WM_SETFONT,
+                    Some(windows::Win32::Foundation::WPARAM(font.0 as usize)),
+                    Some(windows::Win32::Foundation::LPARAM(1)),
+                )
+            };
+        }
+    }
+
+    pub fn show(&self, show: bool) {
+        for &(button, _) in &self.buttons {
+            // SAFETY: shows or hides a live control.
+            let _ = unsafe { ShowWindow(button, if show { SW_SHOW } else { SW_HIDE }) };
+        }
+    }
+
+    /// Spreads the buttons evenly over the row.
+    pub fn layout(&self, top: i32, width: i32, height: i32) {
+        let count = self.buttons.len() as i32;
+        for (i, &(button, _)) in (0..).zip(&self.buttons) {
+            let left = width * i / count;
+            let right = width * (i + 1) / count;
+            // SAFETY: moves a live control.
+            let _ = unsafe { MoveWindow(button, left, top, right - left, height, true) };
+        }
+    }
+
+    pub fn contains(&self, hwnd: HWND) -> bool {
+        self.buttons.iter().any(|&(button, _)| button == hwnd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_map_back_to_commands() {
+        for action in Action::ALL {
+            assert_eq!(
+                command_for(action_id(action)),
+                Some(MenuCommand::Action(action))
+            );
+        }
+        assert_eq!(
+            command_for(THEME_NAVIGATOR),
+            Some(MenuCommand::Theme(ThemeChoice::Navigator))
+        );
+        assert_eq!(command_for(ACTION_BASE + 500), None);
+        assert_eq!(command_for(1), None);
+    }
+
+    #[test]
+    fn exit_shows_the_system_shortcut_unless_remapped() {
+        let keymap = Keymap::default();
+        assert_eq!(shortcut(&keymap, Action::Exit).as_deref(), Some("Alt+F4"));
+        let (remapped, _) = Keymap::with_overrides(&[("exit".into(), "F10".into())]);
+        assert_eq!(shortcut(&remapped, Action::Exit).as_deref(), Some("F10"));
+    }
+}

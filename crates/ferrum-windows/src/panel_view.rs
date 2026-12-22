@@ -13,15 +13,16 @@
 //! Thread contract: UI thread only.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::Path;
 
-use ferrum_core::{Panel, Row, Side, SortKey, ViewChange, text};
+use ferrum_core::{Entry, Panel, Row, Side, SortKey, ViewChange, text};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW,
-    COLOR_WINDOWTEXT, FrameRect, GetSysColor, GetSysColorBrush, HFONT, InflateRect, InvalidateRect,
-    SelectObject,
+    COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
+    COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, FrameRect, GetSysColor, HBRUSH, HFONT,
+    InflateRect, InvalidateRect, SelectObject,
 };
 use windows::Win32::System::SystemServices::{
     SS_CENTERIMAGE, SS_LEFTNOWORDWRAP, SS_NOPREFIX, SS_NOTIFY, SS_PATHELLIPSIS,
@@ -34,12 +35,13 @@ use windows::Win32::UI::Controls::{
     LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO,
     LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_CUT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
     LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETITEMRECT,
-    LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETCALLBACKMASK, LVM_SETCOLUMNWIDTH,
+    LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETBKCOLOR, LVM_SETCALLBACKMASK, LVM_SETCOLUMNWIDTH,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
-    LVM_SUBITEMHITTEST, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT,
-    LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW,
-    NMLVDISPINFOW, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW,
-    TCM_SETCURSEL, TCS_FOCUSNEVER, WC_EDITW, WC_LISTVIEWW, WC_STATICW, WC_TABCONTROLW,
+    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVM_SUBITEMHITTEST, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
+    LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW, NMLVDISPINFOW, TCIF_TEXT, TCITEMW,
+    TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCS_FOCUSNEVER, WC_EDITW,
+    WC_LISTVIEWW, WC_STATICW, WC_TABCONTROLW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -78,16 +80,92 @@ pub struct Theme {
     /// Height of the path bar and status line in pixels.
     pub bar_height: i32,
     pub high_contrast: bool,
+    pub palette: Palette,
+    /// Text colors by lower-case extension. Ignored in high contrast.
+    pub extension_colors: HashMap<String, COLORREF>,
+    /// Solid brushes for the path bars and status lines: active bar,
+    /// inactive bar, status. Deleted with the theme.
+    pub brushes: [HBRUSH; 3],
+}
+
+/// Colors for one look of the panels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    pub window: COLORREF,
+    pub text: COLORREF,
+    pub dim: COLORREF,
+    pub cursor: COLORREF,
+    pub cursor_text: COLORREF,
+    pub mark: COLORREF,
+    pub bar_active: COLORREF,
+    pub bar_active_text: COLORREF,
+    pub bar: COLORREF,
+    pub bar_text: COLORREF,
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
+}
+
+impl Palette {
+    /// The Windows colors. Marks are dark red (5.9:1 on white), or the
+    /// hot-light color in high contrast.
+    pub fn system(high_contrast: bool) -> Self {
+        Self {
+            window: sys_color(COLOR_WINDOW),
+            text: sys_color(COLOR_WINDOWTEXT),
+            dim: sys_color(COLOR_GRAYTEXT),
+            cursor: sys_color(COLOR_HIGHLIGHT),
+            cursor_text: sys_color(COLOR_HIGHLIGHTTEXT),
+            mark: if high_contrast {
+                sys_color(COLOR_HOTLIGHT)
+            } else {
+                rgb(0xC4, 0, 0)
+            },
+            bar_active: sys_color(COLOR_HIGHLIGHT),
+            bar_active_text: sys_color(COLOR_HIGHLIGHTTEXT),
+            bar: sys_color(COLOR_BTNFACE),
+            bar_text: sys_color(COLOR_BTNTEXT),
+        }
+    }
+
+    /// Charcoal, silver, teal and yellow. Contrast on the charcoal ground:
+    /// text 11:1, dimmed 4.8:1, marks 10:1; cursor text on teal 6:1.
+    pub fn navigator() -> Self {
+        Self {
+            window: rgb(0x26, 0x29, 0x2C),
+            text: rgb(0xD0, 0xD4, 0xD8),
+            dim: rgb(0x8A, 0x90, 0x96),
+            cursor: rgb(0x13, 0x70, 0x6F),
+            cursor_text: rgb(0xFF, 0xFF, 0xFF),
+            mark: rgb(0xF2, 0xC9, 0x4C),
+            bar_active: rgb(0x13, 0x70, 0x6F),
+            bar_active_text: rgb(0xFF, 0xFF, 0xFF),
+            bar: rgb(0x33, 0x37, 0x3B),
+            bar_text: rgb(0xD0, 0xD4, 0xD8),
+        }
+    }
+
+    pub fn from_rgb(value: u32) -> COLORREF {
+        rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+    }
 }
 
 impl Theme {
-    fn mark_color(&self) -> COLORREF {
-        if self.high_contrast {
-            sys_color(COLOR_HOTLIGHT)
-        } else {
-            // Dark red: 5.9:1 contrast on white.
-            COLORREF(0x0000_00C4)
+    fn text_color(&self, entry: &Entry, marked: bool, dim: bool) -> COLORREF {
+        if marked {
+            return self.palette.mark;
         }
+        if dim {
+            return self.palette.dim;
+        }
+        if !self.high_contrast
+            && !entry.is_dir()
+            && let Some(&color) = self.extension_colors.get(entry.sort_ext())
+        {
+            return color;
+        }
+        self.palette.text
     }
 }
 
@@ -281,6 +359,15 @@ impl PanelView {
         if send(self.list, LVM_GETCOLUMNWIDTH, 0, 0).0 as i32 != width {
             send(self.list, LVM_SETCOLUMNWIDTH, 0, width as isize);
         }
+    }
+
+    /// Colors the list itself: the ground under and beyond the rows.
+    pub fn apply_palette(&self, palette: &Palette) {
+        send(self.list, LVM_SETBKCOLOR, 0, palette.window.0 as isize);
+        send(self.list, LVM_SETTEXTBKCOLOR, 0, palette.window.0 as isize);
+        send(self.list, LVM_SETTEXTCOLOR, 0, palette.text.0 as isize);
+        // SAFETY: repaints a live control.
+        let _ = unsafe { InvalidateRect(Some(self.list), None, true) };
     }
 
     /// Shows the tab labels with `active` selected; the strip is hidden for
@@ -616,17 +703,14 @@ impl PanelView {
             // The model, not the native selection, decides how rows look.
             draw.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_FOCUS);
             if is_cursor && active {
-                draw.clrText = sys_color(COLOR_HIGHLIGHTTEXT);
-                draw.clrTextBk = sys_color(COLOR_HIGHLIGHT);
+                draw.clrText = theme.palette.cursor_text;
+                draw.clrTextBk = theme.palette.cursor;
             } else {
-                draw.clrText = if marked {
-                    theme.mark_color()
-                } else if dim {
-                    sys_color(COLOR_GRAYTEXT)
-                } else {
-                    sys_color(COLOR_WINDOWTEXT)
+                draw.clrText = match panel.row(row) {
+                    Some(Row::Entry { entry, .. }) => theme.text_color(entry, marked, dim),
+                    _ => theme.palette.text,
                 };
-                draw.clrTextBk = sys_color(COLOR_WINDOW);
+                draw.clrTextBk = theme.palette.window;
             }
             let font = if marked { theme.bold } else { theme.font };
             // SAFETY: the list owns `hdc` for the duration of this notification.
@@ -644,9 +728,9 @@ impl PanelView {
             };
             send(self.list, LVM_GETITEMRECT, row, (&raw mut bounds) as isize);
             // SAFETY: `hdc` belongs to the list during this notification;
-            // the system brush must not be deleted, and is not.
+            // the brush is owned by the theme, which outlives the paint.
             unsafe {
-                let brush = GetSysColorBrush(COLOR_HIGHLIGHT);
+                let brush = theme.brushes[0];
                 FrameRect(draw.nmcd.hdc, &bounds, brush);
                 let _ = InflateRect(&mut bounds, -1, -1);
                 FrameRect(draw.nmcd.hdc, &bounds, brush);

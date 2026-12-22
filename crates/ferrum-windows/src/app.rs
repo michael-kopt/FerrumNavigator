@@ -15,15 +15,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use ferrum_core::settings::{Loaded, SavedTab, Settings, SettingsFile, WindowPlacement};
+use ferrum_core::keymap::{Action, Chord, Keymap};
+use ferrum_core::settings::{
+    ExtensionColor, Loaded, SavedTab, Settings, SettingsFile, ThemeChoice, WindowPlacement,
+};
 use ferrum_core::{
     Command, Effects, Navigator, Panel, Side, SortKey, TabState, Waker, location, metrics,
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
-    CreateFontIndirectW, DeleteObject, GetSysColor, GetSysColorBrush, HBRUSH, HDC, InvalidateRect,
-    MONITOR_DEFAULTTONULL, MonitorFromRect, SetBkColor, SetTextColor, UpdateWindow,
+    COLOR_WINDOW, CreateFontIndirectW, CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HDC,
+    InvalidateRect, MONITOR_DEFAULTTONULL, MonitorFromRect, SetBkColor, SetTextColor, UpdateWindow,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
@@ -41,35 +43,35 @@ use windows::Win32::UI::HiDpi::{
     SystemParametersInfoForDpi,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_ADD, VK_BACK,
-    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME,
-    VK_INSERT, VK_L, VK_LEFT, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT,
-    VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_UP, VK_W,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetMessageTime,
-    GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTCLIENT, IDC_ARROW,
-    IDC_SIZEWE, IsZoomed, LoadCursorW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED,
-    MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
+    DestroyMenu, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetMenu,
+    GetMessageTime, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTCLIENT,
+    IDC_ARROW, IDC_SIZEWE, IsZoomed, LoadCursorW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MF_CHECKED,
+    MF_GRAYED, MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_SHOWDEFAULT,
     SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetWindowLongPtrW, SetWindowPlacement,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetMenu, SetWindowLongPtrW, SetWindowPlacement,
     SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
     TrackPopupMenuEx, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_ENDSESSION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDOWN, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN,
+    WM_THEMECHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
+use crate::chrome::{self, FunctionStrip, MenuCommand};
 use crate::drives;
 use crate::fs_enum::FindFileEnumerator;
 use crate::icons::{IconCache, IconMode, WM_APP_ICONS, destroy_list};
-use crate::panel_view::{PanelView, Theme, column_sort_key};
+use crate::panel_view::{Palette, PanelView, Theme, column_sort_key};
 use crate::shell;
 use crate::watch::DirectoryWatcher;
 
@@ -207,6 +209,21 @@ struct App {
     /// also taken as type-ahead.
     skip_char: Cell<bool>,
     settings: SettingsFile,
+    keymap: RefCell<Keymap>,
+    prefs: RefCell<Prefs>,
+    /// The preferences as last read from or written to the file, to tell
+    /// edits made in the file from choices made in the menus.
+    on_disk: RefCell<Prefs>,
+    strip: FunctionStrip,
+}
+
+/// Preferences from the settings file that are not part of the session.
+#[derive(Debug, Clone, Default)]
+struct Prefs {
+    theme: ThemeChoice,
+    function_keys: bool,
+    keys: Vec<(String, String)>,
+    extension_colors: Vec<ExtensionColor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,7 +253,9 @@ impl App {
             subclass_prompt(view.prompt, hwnd);
             subclass_prompt(view.path_edit, hwnd);
         }
-        let theme = create_theme(dpi);
+        let theme = create_theme(dpi, &Prefs::default());
+        let strip = FunctionStrip::create(hwnd, instance)?;
+        strip.set_font(theme.font);
         for view in &views {
             view.set_font(theme.font);
         }
@@ -273,6 +292,13 @@ impl App {
             type_ahead: RefCell::default(),
             skip_char: Cell::new(false),
             settings,
+            keymap: RefCell::new(Keymap::default()),
+            prefs: RefCell::new(Prefs {
+                function_keys: true,
+                ..Prefs::default()
+            }),
+            on_disk: RefCell::default(),
+            strip,
         })
     }
 
@@ -316,6 +342,9 @@ impl App {
     /// tabs, and shows the window.
     fn start(&self, loaded: Loaded, args: [Option<PathBuf>; 2]) {
         let settings = loaded.settings;
+        *self.prefs.borrow_mut() = Prefs::from(&settings);
+        *self.on_disk.borrow_mut() = Prefs::from(&settings);
+        self.apply_preferences();
         self.split.set(settings.split);
         let dpi = self.dpi.get();
         let mut effects = Effects::default();
@@ -406,10 +435,20 @@ impl App {
 
     /// The session as it stands, for the settings file.
     fn current_settings(&self) -> Settings {
+        let prefs = self.prefs.borrow();
+        // Shortcuts and extension colors are edited in the file itself: keep
+        // what is on disk now, in case it changed since the last reload.
+        let on_disk = self.settings.read();
+        let source = on_disk.as_ref().map_or_else(|| prefs.clone(), Prefs::from);
         let mut settings = Settings {
             split: self.split.get(),
+            theme: prefs.theme,
+            function_keys: prefs.function_keys,
+            keys: source.keys,
+            extension_colors: source.extension_colors,
             ..Settings::default()
         };
+        drop(prefs);
         let dpi = self.dpi.get();
         if let Ok(nav) = self.nav.try_borrow() {
             settings.active = nav.active();
@@ -451,7 +490,12 @@ impl App {
     }
 
     fn save_settings(&self) {
-        if let Err(error) = self.settings.save(&self.current_settings()) {
+        let settings = self.current_settings();
+        let saved = self.settings.save(&settings);
+        if saved.is_ok() {
+            *self.on_disk.borrow_mut() = Prefs::from(&settings);
+        }
+        if let Err(error) = saved {
             eprintln!(
                 "{}: could not save settings to {}: {error}",
                 ferrum_core::APP_NAME,
@@ -477,7 +521,13 @@ impl App {
         let bar = self.theme.borrow().bar_height;
         let gap = self.scale(SPLITTER);
         let width = client.right - client.left;
-        let height = client.bottom - client.top;
+        let mut height = client.bottom - client.top;
+        if self.prefs.try_borrow().is_ok_and(|p| p.function_keys) {
+            // The function-key bar takes the bottom row.
+            let strip = bar + self.scale(4);
+            height = (height - strip).max(0);
+            self.strip.layout(height, width, strip);
+        }
         let left = (((width - gap).max(0)) as f32 * self.split.get()).round() as i32;
         self.views[0].layout(0, left, height, bar);
         self.views[1].layout(left + gap, (width - left - gap).max(0), height, bar);
@@ -571,47 +621,33 @@ impl App {
     fn on_key(&self, side: Side, key: VIRTUAL_KEY) -> bool {
         // SAFETY: reads the keyboard state of the current message.
         let held = |vk: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(vk.0)) } < 0;
-        let (ctrl, shift, alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
-        let special = match (key, ctrl, shift, alt) {
-            (VK_LEFT, false, false, true) => Some(Command::HistoryBack(1)),
-            (VK_RIGHT, false, false, true) => Some(Command::HistoryForward(1)),
-            (VK_DOWN, false, false, true) => {
-                self.show_history_menu(side);
-                return true;
-            }
-            (VK_L, true, false, false) => {
-                self.open_prompt(side, PromptKind::Path);
-                return true;
-            }
-            (VK_F1, false, false, true) => {
-                self.show_drive_menu(Side::Left);
-                return true;
-            }
-            (VK_F2, false, false, true) => {
-                self.show_drive_menu(Side::Right);
-                return true;
-            }
-            (VK_T, true, false, false) => Some(Command::NewTab),
-            (VK_W, true, false, false) => Some(Command::CloseTab),
-            (VK_TAB, true, false, false) => Some(Command::NextTab),
-            (VK_TAB, true, true, false) => Some(Command::PreviousTab),
-            (VK_S, true, false, false) => {
-                self.open_prompt(side, PromptKind::Filter);
-                return true;
-            }
-            (VK_ADD, false, false, false) => {
-                self.open_prompt(side, PromptKind::Mark);
-                return true;
-            }
-            (VK_SUBTRACT, false, false, false) => {
-                self.open_prompt(side, PromptKind::Unmark);
-                return true;
-            }
-            (VK_MULTIPLY, false, include_folders, false) => {
-                Some(Command::InvertMarks { include_folders })
-            }
-            (VK_ESCAPE, false, false, false) => {
-                // Esc removes an active quick filter.
+        let chord = Chord {
+            key: key.0,
+            ctrl: held(VK_CONTROL),
+            shift: held(VK_SHIFT),
+            alt: held(VK_MENU),
+        };
+        let action = self
+            .keymap
+            .try_borrow()
+            .ok()
+            .and_then(|map| map.action(chord));
+        if let Some(action) = action {
+            return self.run_action(side, action);
+        }
+        if chord.ctrl || chord.shift || chord.alt {
+            return false;
+        }
+        // Fixed keys: list navigation, and Esc to drop a quick filter.
+        let page = self.view(side).page_rows();
+        let command = match key {
+            VK_UP => Command::CursorUp,
+            VK_DOWN => Command::CursorDown,
+            VK_PRIOR => Command::PageUp(page),
+            VK_NEXT => Command::PageDown(page),
+            VK_HOME => Command::Home,
+            VK_END => Command::End,
+            VK_ESCAPE => {
                 let filtered = self
                     .nav
                     .try_borrow()
@@ -623,34 +659,74 @@ impl App {
                 self.edit_model(|nav| nav.set_filter(""));
                 return true;
             }
-            _ => None,
-        };
-        if let Some(command) = special {
-            self.execute(Command::Activate(side));
-            self.execute(command);
-            return true;
-        }
-        if alt || shift {
-            return false;
-        }
-        let page = self.view(side).page_rows();
-        let command = match (key, ctrl) {
-            (VK_UP, false) => Command::CursorUp,
-            (VK_DOWN, false) => Command::CursorDown,
-            (VK_PRIOR, false) => Command::PageUp(page),
-            (VK_NEXT, false) => Command::PageDown(page),
-            (VK_HOME, false) => Command::Home,
-            (VK_END, false) => Command::End,
-            (VK_TAB, false) => Command::SwitchPanel,
-            (VK_RETURN, false) => Command::Open,
-            (VK_BACK, false) => Command::GoParent,
-            (VK_INSERT, false) => Command::ToggleMarkAndAdvance,
-            (VK_R, true) => Command::Refresh,
-            (VK_F3, true) => Command::SortBy(SortKey::Name),
-            (VK_F4, true) => Command::SortBy(SortKey::Extension),
-            (VK_F5, true) => Command::SortBy(SortKey::Modified),
-            (VK_F6, true) => Command::SortBy(SortKey::Size),
             _ => return false,
+        };
+        self.execute(Command::Activate(side));
+        self.execute(command);
+        true
+    }
+
+    /// Runs an action for a panel, from a shortcut, the menu or the
+    /// function-key bar. Returns false when it did nothing.
+    fn run_action(&self, side: Side, action: Action) -> bool {
+        use Action as A;
+        let command = match action {
+            A::Open => Command::Open,
+            A::GoParent => Command::GoParent,
+            A::SwitchPanel => Command::SwitchPanel,
+            A::ToggleMark => Command::ToggleMarkAndAdvance,
+            A::Refresh => Command::Refresh,
+            A::SortByName => Command::SortBy(SortKey::Name),
+            A::SortByExtension => Command::SortBy(SortKey::Extension),
+            A::SortByModified => Command::SortBy(SortKey::Modified),
+            A::SortBySize => Command::SortBy(SortKey::Size),
+            A::HistoryBack => Command::HistoryBack(1),
+            A::HistoryForward => Command::HistoryForward(1),
+            A::InvertMarks => Command::InvertMarks {
+                include_folders: false,
+            },
+            A::InvertMarksAll => Command::InvertMarks {
+                include_folders: true,
+            },
+            A::NewTab => Command::NewTab,
+            A::CloseTab => Command::CloseTab,
+            A::NextTab => Command::NextTab,
+            A::PreviousTab => Command::PreviousTab,
+            A::HistoryList => {
+                self.show_history_menu(side);
+                return true;
+            }
+            A::QuickFilter => {
+                self.open_prompt(side, PromptKind::Filter);
+                return true;
+            }
+            A::EditPath => {
+                self.open_prompt(side, PromptKind::Path);
+                return true;
+            }
+            A::MarkByMask => {
+                self.open_prompt(side, PromptKind::Mark);
+                return true;
+            }
+            A::UnmarkByMask => {
+                self.open_prompt(side, PromptKind::Unmark);
+                return true;
+            }
+            A::DriveLeft => {
+                self.show_drive_menu(Side::Left);
+                return true;
+            }
+            A::DriveRight => {
+                self.show_drive_menu(Side::Right);
+                return true;
+            }
+            A::Exit => {
+                // SAFETY: posts to the live main window.
+                let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                return true;
+            }
+            // Not yet available: the key is taken, nothing happens.
+            A::View | A::Edit | A::Copy | A::Move | A::NewFolder | A::Delete => return true,
         };
         self.execute(Command::Activate(side));
         self.execute(command);
@@ -1030,30 +1106,129 @@ impl App {
         }
     }
 
+    /// Colors of the path bars (the active panel's highlighted), status
+    /// lines and prompt labels, from the theme's palette.
     fn on_ctl_color_static(&self, hdc: HDC, control: HWND) -> Option<LRESULT> {
         let active = self.nav.try_borrow().ok()?.active();
-        let side = [Side::Left, Side::Right]
-            .into_iter()
-            .find(|&s| self.view(s).path == control)?;
-        let (text, back) = if side == active {
-            (COLOR_HIGHLIGHTTEXT, COLOR_HIGHLIGHT)
+        let theme = self.theme.try_borrow().ok()?;
+        let palette = &theme.palette;
+        let view = self
+            .views
+            .iter()
+            .find(|v| v.path == control || v.status == control || v.prompt_label == control)?;
+        let (text, back, brush) = if view.path == control && view.side == active {
+            (
+                palette.bar_active_text,
+                palette.bar_active,
+                theme.brushes[0],
+            )
+        } else if view.path == control {
+            (palette.bar_text, palette.bar, theme.brushes[1])
         } else {
-            (COLOR_BTNTEXT, COLOR_BTNFACE)
+            (palette.bar_text, palette.bar, theme.brushes[2])
         };
-        // SAFETY: `hdc` is the control's DC for this message; system brushes
-        // are shared and never deleted.
+        // SAFETY: `hdc` is the control's DC for this message; the brush is
+        // owned by the theme and outlives the paint.
         unsafe {
-            SetTextColor(hdc, windows::Win32::Foundation::COLORREF(GetSysColor(text)));
-            SetBkColor(hdc, windows::Win32::Foundation::COLORREF(GetSysColor(back)));
-            Some(LRESULT(GetSysColorBrush(back).0 as isize))
+            SetTextColor(hdc, text);
+            SetBkColor(hdc, back);
         }
+        Some(LRESULT(brush.0 as isize))
+    }
+
+    /// Applies the preferences: shortcuts, menu, function-key bar and
+    /// colors. Reports shortcuts that could not be used.
+    fn apply_preferences(&self) {
+        let prefs = self.prefs.borrow().clone();
+        let (keymap, problems) = Keymap::with_overrides(&prefs.keys);
+        if !problems.is_empty() {
+            post_error(
+                self.hwnd.0 as usize,
+                format!(
+                    "Some shortcuts in the settings file were not used:\n\n{}",
+                    problems.join("\n")
+                ),
+            );
+        }
+        if let Ok(menu) = chrome::build_menu(&keymap, prefs.theme, prefs.function_keys) {
+            // SAFETY: the new bar replaces the old one, which is destroyed
+            // after it is no longer attached.
+            unsafe {
+                let old = GetMenu(self.hwnd);
+                let _ = SetMenu(self.hwnd, Some(menu));
+                if !old.is_invalid() {
+                    let _ = DestroyMenu(old);
+                }
+            }
+        }
+        self.strip.set_labels(&keymap);
+        self.strip.show(prefs.function_keys);
+        *self.keymap.borrow_mut() = keymap;
+        self.refresh_theme();
+    }
+
+    fn on_menu_command(&self, command: MenuCommand) {
+        let side = self.nav.try_borrow().map_or(Side::Left, |nav| nav.active());
+        match command {
+            MenuCommand::Action(action) => {
+                self.run_action(side, action);
+            }
+            MenuCommand::Theme(theme) => {
+                self.prefs.borrow_mut().theme = theme;
+                self.apply_preferences();
+            }
+            MenuCommand::ToggleFunctionKeys => {
+                let mut prefs = self.prefs.borrow_mut();
+                prefs.function_keys = !prefs.function_keys;
+                drop(prefs);
+                self.apply_preferences();
+            }
+            MenuCommand::EditSettings => {
+                // Save first, so the file shows this session; edits apply on
+                // Reload settings.
+                self.save_settings();
+                let target = self.hwnd.0 as usize;
+                shell::open(self.settings.path().to_path_buf(), move |message| {
+                    post_error(target, message)
+                });
+                return;
+            }
+            MenuCommand::ReloadSettings => {
+                if let Some(settings) = self.settings.read() {
+                    let file = Prefs::from(&settings);
+                    let before = self.on_disk.replace(file.clone());
+                    let mut prefs = self.prefs.borrow_mut();
+                    // Shortcuts and colors live in the file. Theme and bar are
+                    // also menu choices: take them only if the file changed them.
+                    prefs.keys = file.keys;
+                    prefs.extension_colors = file.extension_colors;
+                    if file.theme != before.theme {
+                        prefs.theme = file.theme;
+                    }
+                    if file.function_keys != before.function_keys {
+                        prefs.function_keys = file.function_keys;
+                    }
+                    drop(prefs);
+                    self.apply_preferences();
+                }
+            }
+        }
+        // Menus and buttons take focus; give it back to the panel.
+        let list = self
+            .nav
+            .try_borrow()
+            .map_or(self.views[0].list, |nav| self.view(nav.active()).list);
+        // SAFETY: moves focus to a live list of this thread.
+        let _ = unsafe { SetFocus(Some(list)) };
     }
 
     fn refresh_theme(&self) {
-        let theme = create_theme(self.dpi.get());
+        let theme = create_theme(self.dpi.get(), &self.prefs.borrow());
         for view in &self.views {
             view.set_font(theme.font);
+            view.apply_palette(&theme.palette);
         }
+        self.strip.set_font(theme.font);
         // Replacing drops the old theme, deleting fonts no control uses now.
         *self.theme.borrow_mut() = theme;
         self.rebuild_icons();
@@ -1067,6 +1242,18 @@ impl App {
             WM_SIZE => {
                 self.layout();
                 Some(LRESULT(0))
+            }
+            // The splitter gap and any uncovered edge take the bar color.
+            WM_ERASEBKGND => {
+                let theme = self.theme.try_borrow().ok()?;
+                let mut client = RECT::default();
+                // SAFETY: `wparam` is the DC for this message; the brush is
+                // owned by the theme.
+                unsafe {
+                    GetClientRect(self.hwnd, &mut client).ok()?;
+                    FillRect(HDC(wparam.0 as *mut _), &client, theme.brushes[1]);
+                }
+                Some(LRESULT(1))
             }
             // Windows may end the process after this without WM_DESTROY.
             WM_ENDSESSION if wparam.0 != 0 => {
@@ -1104,6 +1291,16 @@ impl App {
             }
             WM_CTLCOLORSTATIC => {
                 self.on_ctl_color_static(HDC(wparam.0 as *mut _), HWND(lparam.0 as *mut _))
+            }
+            // Menu items (lParam 0) and function-key buttons.
+            WM_COMMAND
+                if (wparam.0 >> 16) as u32 == 0
+                    && (lparam.0 == 0 || self.strip.contains(HWND(lparam.0 as *mut _))) =>
+            {
+                if let Some(command) = chrome::command_for(wparam.0 as u16) {
+                    self.on_menu_command(command);
+                }
+                Some(LRESULT(0))
             }
             WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => {
                 self.on_prompt_changed();
@@ -1226,7 +1423,7 @@ fn post_error(target: usize, message: String) {
     }
 }
 
-fn create_theme(dpi: u32) -> Theme {
+fn create_theme(dpi: u32, prefs: &Prefs) -> Theme {
     let mut metrics = NONCLIENTMETRICSW {
         cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
         ..Default::default()
@@ -1262,16 +1459,43 @@ fn create_theme(dpi: u32) -> Theme {
         )
     };
     let text_height = metrics.lfMessageFont.lfHeight.abs();
+    let high_contrast = contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0;
+    // High contrast always uses the system colors.
+    let palette = match prefs.theme {
+        ThemeChoice::Navigator if !high_contrast => Palette::navigator(),
+        _ => Palette::system(high_contrast),
+    };
+    let extension_colors = prefs
+        .extension_colors
+        .iter()
+        .flat_map(|color| {
+            let value = Palette::from_rgb(color.rgb);
+            color.extensions.iter().map(move |ext| (ext.clone(), value))
+        })
+        .collect();
+    // SAFETY: plain GDI object creation; the theme deletes them in Drop.
+    let brushes = [palette.bar_active, palette.bar, palette.bar]
+        .map(|color| unsafe { CreateSolidBrush(color) });
     Theme {
         font,
         bold,
         bar_height: text_height + text_height / 2 + 8 * dpi as i32 / 96,
-        high_contrast: contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0,
+        high_contrast,
+        palette,
+        extension_colors,
+        brushes,
     }
 }
 
 impl Drop for Theme {
     fn drop(&mut self) {
+        for brush in self.brushes {
+            if !brush.is_invalid() {
+                // SAFETY: the brushes were created by `create_theme`; paints
+                // that use them have finished.
+                let _ = unsafe { DeleteObject(brush.into()) };
+            }
+        }
         for font in [self.font, self.bold] {
             if !font.is_invalid() {
                 // SAFETY: the fonts were created by `create_theme` and no
@@ -1568,5 +1792,16 @@ fn merge_effects(into: &mut Effects, other: Effects) {
     into.active_changed |= other.active_changed;
     if other.launch.is_some() {
         into.launch = other.launch;
+    }
+}
+
+impl From<&Settings> for Prefs {
+    fn from(settings: &Settings) -> Self {
+        Self {
+            theme: settings.theme,
+            function_keys: settings.function_keys,
+            keys: settings.keys.clone(),
+            extension_colors: settings.extension_colors.clone(),
+        }
     }
 }

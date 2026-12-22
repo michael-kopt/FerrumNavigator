@@ -9,6 +9,7 @@
 
 pub mod entry;
 pub mod icon_kind;
+pub mod keymap;
 pub mod loader;
 pub mod location;
 pub mod mask;

@@ -24,6 +24,29 @@ pub struct Settings {
     pub split: f32,
     pub window: Option<WindowPlacement>,
     pub panels: [PanelSettings; 2],
+    pub theme: ThemeChoice,
+    pub function_keys: bool,
+    /// `key.<action>=<chords>` overrides, in file order (see `keymap`).
+    pub keys: Vec<(String, String)>,
+    pub extension_colors: Vec<ExtensionColor>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThemeChoice {
+    /// The Windows colors (always used in high contrast).
+    #[default]
+    System,
+    /// Charcoal, silver, teal and yellow.
+    Navigator,
+}
+
+/// `color=#rrggbb ext ext …`: names with these extensions use the color.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionColor {
+    /// 0xRRGGBB.
+    pub rgb: u32,
+    /// Lower case, without the dot.
+    pub extensions: Vec<String>,
 }
 
 impl Default for Settings {
@@ -33,6 +56,10 @@ impl Default for Settings {
             split: 0.5,
             window: None,
             panels: Default::default(),
+            theme: ThemeChoice::System,
+            function_keys: true,
+            keys: Vec::new(),
+            extension_colors: Vec::new(),
         }
     }
 }
@@ -108,6 +135,21 @@ impl Settings {
                 }
             }
             "window" => self.window = parse_window(value).or(self.window),
+            "theme" => match value {
+                "system" => self.theme = ThemeChoice::System,
+                "navigator" => self.theme = ThemeChoice::Navigator,
+                _ => {}
+            },
+            "function_keys" => match value {
+                "0" => self.function_keys = false,
+                "1" => self.function_keys = true,
+                _ => {}
+            },
+            "color" => self.extension_colors.extend(parse_extension_color(value)),
+            _ if key.starts_with("key.") => {
+                self.keys
+                    .push((key["key.".len()..].to_owned(), value.to_owned()));
+            }
             _ => {
                 let Some((side, key)) = key.split_once('.') else {
                     return;
@@ -147,6 +189,21 @@ impl Settings {
                 w.height,
                 u8::from(w.maximized)
             ));
+        }
+        text.push_str(match self.theme {
+            ThemeChoice::System => "theme=system\n",
+            ThemeChoice::Navigator => "theme=navigator\n",
+        });
+        text.push_str(&format!("function_keys={}\n", u8::from(self.function_keys)));
+        for color in &self.extension_colors {
+            text.push_str(&format!(
+                "color=#{:06x} {}\n",
+                color.rgb,
+                color.extensions.join(" ")
+            ));
+        }
+        for (action, chords) in &self.keys {
+            text.push_str(&format!("key.{action}={chords}\n"));
         }
         for side in [Side::Left, Side::Right] {
             let panel = &self.panels[side.index()];
@@ -220,6 +277,20 @@ fn parse_tab(value: &str) -> Option<SavedTab> {
     })
 }
 
+fn parse_extension_color(value: &str) -> Option<ExtensionColor> {
+    let mut parts = value.split_whitespace();
+    let hex = parts.next()?.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let rgb = u32::from_str_radix(hex, 16).ok()?;
+    let extensions: Vec<String> = parts
+        .map(|ext| ext.trim_start_matches('.').to_lowercase())
+        .filter(|ext| !ext.is_empty())
+        .collect();
+    (!extensions.is_empty()).then_some(ExtensionColor { rgb, extensions })
+}
+
 fn parse_window(value: &str) -> Option<WindowPlacement> {
     let numbers: Vec<i32> = value
         .split_whitespace()
@@ -270,6 +341,13 @@ impl SettingsFile {
 
     pub fn backup_path(&self) -> PathBuf {
         self.sibling(".bak")
+    }
+
+    /// The settings on disk now, without falling back or moving anything:
+    /// used to keep preferences edited in the file while the app runs.
+    pub fn read(&self) -> Option<Settings> {
+        let text = fs::read_to_string(&self.path).ok()?;
+        Settings::parse(&text)
     }
 
     /// Reads the settings, falling back to the backup and then the defaults.
@@ -359,6 +437,16 @@ mod tests {
             active_tab: 1,
             columns: vec![60, 90, 140],
         };
+        settings.theme = ThemeChoice::Navigator;
+        settings.function_keys = false;
+        settings.keys = vec![
+            ("edit_path".into(), "Alt+D, Ctrl+L".into()),
+            ("filter".into(), String::new()),
+        ];
+        settings.extension_colors = vec![ExtensionColor {
+            rgb: 0x00c0_4000,
+            extensions: vec!["exe".into(), "cmd".into()],
+        }];
         settings.panels[1].tabs.push(SavedTab {
             location: PathBuf::from(r"D:\"),
             sort: Sort {
@@ -377,7 +465,8 @@ mod tests {
 
     #[test]
     fn malformed_and_unknown_lines_are_ignored() {
-        let text = "version=1\nactive=middle\nsplit=7\nwindow=1 2 3\nleft.tab=name asc relative\n\
+        let text = "version=1\nactive=middle\nsplit=7\nwindow=1 2 3\ntheme=neon\ncolor=red exe\n\
+                    color=#12345 exe\ncolor=#123456\ncolor=#00FF00 .Rs TXT\nleft.tab=name asc relative\n\
                     left.tab=bogus asc C:\\x\nleft.tab=name asc C:\\ok\nleft.columns=60 x 90\n\
                     future.key=1\nno equals sign\nend\n";
         let settings = Settings::parse(text).unwrap();
@@ -386,6 +475,14 @@ mod tests {
         assert_eq!(settings.window, None);
         assert_eq!(settings.panels[0].tabs.len(), 1);
         assert_eq!(settings.panels[0].columns, Vec::<i32>::new());
+        assert_eq!(settings.theme, ThemeChoice::System);
+        assert_eq!(
+            settings.extension_colors,
+            vec![ExtensionColor {
+                rgb: 0x00ff00,
+                extensions: vec!["rs".into(), "txt".into()],
+            }]
+        );
     }
 
     #[test]
