@@ -10,6 +10,7 @@
 pub mod entry;
 pub mod icon_kind;
 pub mod loader;
+pub mod mask;
 pub mod metrics;
 pub mod navigator;
 pub mod panel;
@@ -19,7 +20,7 @@ pub mod text;
 pub use entry::{Attributes, Entry, EntryKind};
 pub use icon_kind::IconKind;
 pub use loader::{DirChange, Enumerator, Side, StdEnumerator, Waker, WatchGuard, Watcher};
-pub use navigator::{Command, Effects, Navigator};
+pub use navigator::{Command, Effects, History, Navigator, Place};
 pub use panel::{LoadState, Panel, Row, Totals, Update, ViewChange};
 pub use sort::{Sort, SortKey};
 

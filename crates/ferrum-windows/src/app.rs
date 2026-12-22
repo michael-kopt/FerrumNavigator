@@ -10,7 +10,7 @@
 //! of a model call, never while messages are sent to controls.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -34,23 +34,27 @@ use windows::Win32::UI::HiDpi::{
     SystemParametersInfoForDpi,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
-    VK_DOWN, VK_END, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_ADD, VK_BACK,
+    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME, VK_INSERT,
+    VK_LEFT, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT,
+    VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA,
-    GetClientRect, GetMessageTime, GetMessageW, GetWindowLongPtrW, HTCLIENT, IDC_ARROW, IDC_SIZEWE,
-    LoadCursorW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MSG, MessageBoxW, NONCLIENTMETRICSW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS,
-    STN_CLICKED, SW_SHOWDEFAULT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetMessageTime,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW, IDC_SIZEWE, LoadCursorW,
+    MB_ICONERROR, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED, MF_STRING, MSG, MessageBoxW,
+    NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETHIGHCONTRAST,
+    SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_SHOWDEFAULT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOLORCHANGE, WM_THEMECHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    SystemParametersInfoW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx,
+    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_NOTIFY, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -72,6 +76,12 @@ const INITIAL_WIDTH: i32 = 1200;
 const INITIAL_HEIGHT: i32 = 760;
 /// Splitter gap at 96 DPI.
 const SPLITTER: i32 = 6;
+/// Typed characters further apart than this start a new type-ahead prefix.
+const TYPE_AHEAD_RESET: std::time::Duration = std::time::Duration::from_millis(1000);
+/// History menu ids: back places are HISTORY_BACK + steps, forward places
+/// HISTORY_FORWARD + steps.
+const HISTORY_BACK: usize = 1000;
+const HISTORY_FORWARD: usize = 2000;
 
 /// Creates the main window and runs the message loop until it closes.
 pub fn run() -> Result<u8> {
@@ -139,6 +149,27 @@ struct App {
     dragging: Cell<bool>,
     separator: String,
     icons: RefCell<IconCache>,
+    /// The open inline prompt, if any.
+    prompt: Cell<Option<(Side, PromptKind)>>,
+    /// The last mask used for marking, offered again next time.
+    last_mask: RefCell<String>,
+    type_ahead: RefCell<TypeAhead>,
+    /// Set when a key was handled, so the character it produces is not
+    /// also taken as type-ahead.
+    skip_char: Cell<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    Filter,
+    Mark,
+    Unmark,
+}
+
+#[derive(Debug, Default)]
+struct TypeAhead {
+    text: String,
+    at: Option<Instant>,
 }
 
 impl App {
@@ -151,6 +182,7 @@ impl App {
         ];
         for view in &views {
             subclass_list(view, hwnd);
+            subclass_prompt(view, hwnd);
         }
         let theme = create_theme(dpi);
         for view in &views {
@@ -184,6 +216,10 @@ impl App {
             dragging: Cell::new(false),
             separator: crate::format::thousands_separator(),
             icons: RefCell::new(IconCache::new(IconMode::from_env(), hwnd)),
+            prompt: Cell::new(None),
+            last_mask: RefCell::new("*.*".to_owned()),
+            type_ahead: RefCell::default(),
+            skip_char: Cell::new(false),
         })
     }
 
@@ -343,6 +379,48 @@ impl App {
         // SAFETY: reads the keyboard state of the current message.
         let held = |vk: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(vk.0)) } < 0;
         let (ctrl, shift, alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
+        let special = match (key, ctrl, shift, alt) {
+            (VK_LEFT, false, false, true) => Some(Command::HistoryBack(1)),
+            (VK_RIGHT, false, false, true) => Some(Command::HistoryForward(1)),
+            (VK_DOWN, false, false, true) => {
+                self.show_history_menu(side);
+                return true;
+            }
+            (VK_S, true, false, false) => {
+                self.open_prompt(side, PromptKind::Filter);
+                return true;
+            }
+            (VK_ADD, false, false, false) => {
+                self.open_prompt(side, PromptKind::Mark);
+                return true;
+            }
+            (VK_SUBTRACT, false, false, false) => {
+                self.open_prompt(side, PromptKind::Unmark);
+                return true;
+            }
+            (VK_MULTIPLY, false, include_folders, false) => {
+                Some(Command::InvertMarks { include_folders })
+            }
+            (VK_ESCAPE, false, false, false) => {
+                // Esc removes an active quick filter.
+                let filtered = self
+                    .nav
+                    .try_borrow()
+                    .is_ok_and(|nav| nav.panel(side).filter().is_some());
+                if !filtered {
+                    return false;
+                }
+                self.execute(Command::Activate(side));
+                self.edit_model(|nav| nav.set_filter(""));
+                return true;
+            }
+            _ => None,
+        };
+        if let Some(command) = special {
+            self.execute(Command::Activate(side));
+            self.execute(command);
+            return true;
+        }
         if alt || shift {
             return false;
         }
@@ -368,6 +446,173 @@ impl App {
         self.execute(Command::Activate(side));
         self.execute(command);
         true
+    }
+
+    /// Runs a model call that is not a plain `Command` and applies its
+    /// effects.
+    fn edit_model(&self, call: impl FnOnce(&mut Navigator) -> Effects) {
+        let Ok(mut nav) = self.nav.try_borrow_mut() else {
+            return;
+        };
+        let effects = call(&mut nav);
+        drop(nav);
+        self.apply(effects);
+    }
+
+    /// Type-ahead: printable characters typed within a second of each other
+    /// form a prefix; repeating one letter cycles through its matches.
+    fn on_char(&self, side: Side, ch: char) {
+        let (prefix, next) = {
+            let mut typed = self.type_ahead.borrow_mut();
+            if typed.at.is_none_or(|at| at.elapsed() > TYPE_AHEAD_RESET) {
+                typed.text.clear();
+            }
+            typed.text.extend(ch.to_lowercase());
+            typed.at = Some(Instant::now());
+            let mut chars = typed.text.chars();
+            let first = chars.next().unwrap_or(ch);
+            let repeated = typed.text.chars().count() > 1 && chars.all(|c| c == first);
+            if repeated {
+                (first.to_string(), true)
+            } else {
+                (typed.text.clone(), false)
+            }
+        };
+        self.execute(Command::Activate(side));
+        self.edit_model(|nav| nav.jump_to_prefix(&prefix, next));
+    }
+
+    fn open_prompt(&self, side: Side, kind: PromptKind) {
+        self.execute(Command::Activate(side));
+        let text = match kind {
+            PromptKind::Filter => self
+                .nav
+                .try_borrow()
+                .ok()
+                .and_then(|nav| nav.panel(side).filter().map(str::to_owned))
+                .unwrap_or_default(),
+            PromptKind::Mark | PromptKind::Unmark => self.last_mask.borrow().clone(),
+        };
+        let label = match kind {
+            PromptKind::Filter => "Filter:",
+            PromptKind::Mark => "Mark:",
+            PromptKind::Unmark => "Unmark:",
+        };
+        self.prompt.set(Some((side, kind)));
+        self.view(side).show_prompt(label, &text);
+    }
+
+    /// Closes the open prompt. A filter applies as it is typed, so accepting
+    /// keeps it and cancelling removes it; a mask applies on accept only.
+    /// `restore_focus` is false while focus is already moving elsewhere.
+    fn close_prompt(&self, accept: bool, restore_focus: bool) {
+        let Some((side, kind)) = self.prompt.take() else {
+            return;
+        };
+        let view = self.view(side);
+        let text = view.prompt_text();
+        if restore_focus {
+            // Focus first: hiding a focused window would strand the keyboard.
+            // SAFETY: moves focus to a live list of this thread.
+            let _ = unsafe { SetFocus(Some(view.list)) };
+        }
+        view.hide_prompt();
+        match (kind, accept) {
+            (PromptKind::Filter, true) => {}
+            (PromptKind::Filter, false) => self.edit_model(|nav| nav.set_filter("")),
+            (PromptKind::Mark | PromptKind::Unmark, true) => {
+                *self.last_mask.borrow_mut() = text.clone();
+                let mark = kind == PromptKind::Mark;
+                self.edit_model(|nav| nav.mark_by_mask(&text, mark));
+            }
+            (PromptKind::Mark | PromptKind::Unmark, false) => {}
+        }
+    }
+
+    /// The quick filter follows the text as it is typed.
+    fn on_prompt_changed(&self) {
+        if let Some((side, PromptKind::Filter)) = self.prompt.get() {
+            let text = self.view(side).prompt_text();
+            self.edit_model(|nav| nav.set_filter(&text));
+        }
+    }
+
+    /// Alt+Down: the panel's history as a menu under its path bar.
+    fn show_history_menu(&self, side: Side) {
+        self.execute(Command::Activate(side));
+        let (back, forward, current) = {
+            let Ok(nav) = self.nav.try_borrow() else {
+                return;
+            };
+            let history = nav.history(side);
+            let paths = |places: &[ferrum_core::Place]| -> Vec<PathBuf> {
+                places.iter().map(|p| p.path.clone()).collect()
+            };
+            (
+                paths(&history.back),
+                paths(&history.forward),
+                nav.panel(side).location().map(Path::to_path_buf),
+            )
+        };
+        if back.is_empty() && forward.is_empty() {
+            return;
+        }
+        let label = |path: &Path| -> HSTRING {
+            // Ampersands would turn into mnemonics.
+            HSTRING::from(path.display().to_string().replace('&', "&&"))
+        };
+        let mut bar = RECT::default();
+        // SAFETY: builds, shows and destroys a popup menu owned by this
+        // thread; the path bar is a live window. No model borrow is held
+        // while the menu runs its modal loop.
+        let chosen = unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            // Farthest forward place at the top, oldest back place at the bottom.
+            for (i, path) in forward.iter().enumerate() {
+                let steps = forward.len() - i;
+                let _ = AppendMenuW(menu, MF_STRING, HISTORY_FORWARD + steps, &label(path));
+            }
+            if let Some(current) = &current {
+                let _ = AppendMenuW(menu, MF_STRING | MF_CHECKED | MF_GRAYED, 0, &label(current));
+            }
+            for (i, path) in back.iter().enumerate().rev() {
+                let steps = back.len() - i;
+                let _ = AppendMenuW(menu, MF_STRING, HISTORY_BACK + steps, &label(path));
+            }
+            // Start on the previous place, so Enter goes back one: the menu
+            // loop reads these keys before any typed by the user. (Keyboard
+            // navigation also stops on the greyed current place.)
+            let previous = forward.len() + usize::from(current.is_some());
+            for _ in 0..=previous {
+                let _ = PostMessageW(
+                    Some(self.hwnd),
+                    WM_KEYDOWN,
+                    WPARAM(VK_DOWN.0.into()),
+                    LPARAM(0),
+                );
+            }
+            let _ = GetWindowRect(self.view(side).path, &mut bar);
+            let chosen = TrackPopupMenuEx(
+                menu,
+                (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+                bar.left,
+                bar.bottom,
+                self.hwnd,
+                None,
+            )
+            .0 as usize;
+            let _ = DestroyMenu(menu);
+            chosen
+        };
+        let command = match chosen {
+            0 => return,
+            id if id > HISTORY_FORWARD => Command::HistoryForward(id - HISTORY_FORWARD),
+            id if id > HISTORY_BACK => Command::HistoryBack(id - HISTORY_BACK),
+            _ => return,
+        };
+        self.execute(command);
     }
 
     fn on_mouse_down(&self, side: Side, lparam: LPARAM, open: bool) {
@@ -509,6 +754,10 @@ impl App {
             }
             WM_CTLCOLORSTATIC => {
                 self.on_ctl_color_static(HDC(wparam.0 as *mut _), HWND(lparam.0 as *mut _))
+            }
+            WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => {
+                self.on_prompt_changed();
+                Some(LRESULT(0))
             }
             WM_COMMAND if (wparam.0 >> 16) as u32 == STN_CLICKED => {
                 let control = HWND(lparam.0 as *mut _);
@@ -696,8 +945,7 @@ fn subclass_list(view: &PanelView, main: HWND) {
 }
 
 /// Owns the list's input so native selection and focus only change through
-/// the model: keys and clicks become commands; typing is ignored until quick
-/// search exists.
+/// the model: keys and clicks become commands; typing jumps by name.
 unsafe extern "system" fn list_proc(
     hwnd: HWND,
     msg: u32,
@@ -722,10 +970,18 @@ unsafe extern "system" fn list_proc(
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(list_proc), id) };
             default()
         }
+        // Alt chords (history) arrive as system keys; unhandled ones keep
+        // their system meaning (Alt+F4, menu access).
+        (WM_SYSKEYDOWN, Some(app)) => {
+            let handled = app.on_key(side, VIRTUAL_KEY(wparam.0 as u16));
+            app.skip_char.set(handled);
+            if handled { LRESULT(0) } else { default() }
+        }
         (WM_KEYDOWN, Some(app)) => {
             let key = VIRTUAL_KEY(wparam.0 as u16);
             let started = Instant::now();
             let handled = app.on_key(side, key);
+            app.skip_char.set(handled);
             if handled && metrics::enabled() {
                 // SAFETY: plain reads of the message clock.
                 let queued = unsafe { GetTickCount().wrapping_sub(GetMessageTime() as u32) };
@@ -743,7 +999,16 @@ unsafe extern "system" fn list_proc(
                 default()
             }
         }
-        (WM_CHAR, _) => LRESULT(0),
+        (WM_CHAR, Some(app)) => {
+            if !app.skip_char.replace(false)
+                && let Some(ch) = char::from_u32(wparam.0 as u32)
+                && !ch.is_control()
+            {
+                app.on_char(side, ch);
+            }
+            LRESULT(0)
+        }
+        (WM_CHAR, None) => LRESULT(0),
         (WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN, Some(app)) => {
             app.on_mouse_down(side, lparam, false);
             LRESULT(0)
@@ -755,6 +1020,55 @@ unsafe extern "system" fn list_proc(
         (WM_SETFOCUS, Some(app)) => {
             let result = default();
             app.execute(Command::Activate(side));
+            result
+        }
+        _ => default(),
+    }
+}
+
+fn subclass_prompt(view: &PanelView, main: HWND) {
+    // SAFETY: installs a subclass on a live edit; it is removed in the
+    // edit's WM_NCDESTROY.
+    let _ = unsafe { SetWindowSubclass(view.prompt, Some(prompt_proc), 0, main.0 as usize) };
+}
+
+/// Enter accepts the prompt, Esc cancels it; leaving it accepts a filter
+/// and drops a mask.
+unsafe extern "system" fn prompt_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    main: usize,
+) -> LRESULT {
+    // SAFETY: as in `list_proc`.
+    let app = unsafe { GetWindowLongPtrW(HWND(main as *mut _), GWLP_USERDATA) } as *const App;
+    // SAFETY: when non-null, the App outlives every child window.
+    let app = unsafe { app.as_ref() };
+    let default = || {
+        // SAFETY: forwards the unmodified message along the subclass chain.
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    };
+    match (msg, app) {
+        (WM_NCDESTROY, _) => {
+            // SAFETY: removes the subclass installed by `subclass_prompt`.
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(prompt_proc), id) };
+            default()
+        }
+        (WM_KEYDOWN, Some(app))
+            if matches!(VIRTUAL_KEY(wparam.0 as u16), VK_RETURN | VK_ESCAPE) =>
+        {
+            app.close_prompt(VIRTUAL_KEY(wparam.0 as u16) == VK_RETURN, true);
+            LRESULT(0)
+        }
+        // Enter and Esc would beep in a single-line edit.
+        (WM_CHAR, _) if matches!(wparam.0, 0x0d | 0x1b) => LRESULT(0),
+        (WM_KILLFOCUS, Some(app)) => {
+            let result = default();
+            if let Some((_, kind)) = app.prompt.get() {
+                app.close_prompt(kind == PromptKind::Filter, false);
+            }
             result
         }
         _ => default(),

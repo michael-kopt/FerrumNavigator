@@ -1,0 +1,219 @@
+//! File name masks, as used for marking by mask and the quick filter.
+//!
+//! Syntax (Total Commander conventions):
+//! - Patterns are separated by `;`, for example `*.rs;*.toml`.
+//! - `*` matches any run of characters, `?` exactly one.
+//! - `*.*` matches every name, with or without a dot (Windows convention).
+//! - Patterns after `|` exclude: `*.*|*.bak` is everything but backups.
+//! - A pattern ending in `\` or `/` applies to folders only; other patterns
+//!   apply to files only. `*\` therefore selects every folder.
+//!
+//! Matching is case-insensitive.
+
+use crate::entry::Entry;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pattern {
+    /// Case-folded pattern characters.
+    chars: Vec<char>,
+    folders: bool,
+}
+
+impl Pattern {
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let (body, folders) = match text.strip_suffix(['\\', '/']) {
+            Some(body) => (body, true),
+            None => (text, false),
+        };
+        if body.is_empty() && !folders {
+            return None;
+        }
+        let body = if body.is_empty() || body == "*.*" {
+            "*"
+        } else {
+            body
+        };
+        Some(Self {
+            chars: body.to_lowercase().chars().collect(),
+            folders,
+        })
+    }
+
+    fn matches(&self, name: &[char], is_dir: bool) -> bool {
+        self.folders == is_dir && wildcard(&self.chars, name)
+    }
+}
+
+/// A parsed mask. Empty masks match nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Mask {
+    include: Vec<Pattern>,
+    exclude: Vec<Pattern>,
+}
+
+impl Mask {
+    pub fn parse(text: &str) -> Self {
+        let (include, exclude) = text.split_once('|').unwrap_or((text, ""));
+        let patterns = |part: &str| part.split(';').filter_map(Pattern::parse).collect();
+        Self {
+            include: patterns(include),
+            exclude: patterns(exclude),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty()
+    }
+
+    /// Whether `name` (of a folder when `is_dir`) is selected by the mask.
+    pub fn matches_name(&self, name: &str, is_dir: bool) -> bool {
+        let name: Vec<char> = name.to_lowercase().chars().collect();
+        self.include.iter().any(|p| p.matches(&name, is_dir))
+            && !self.exclude.iter().any(|p| p.matches(&name, is_dir))
+    }
+
+    pub fn matches(&self, entry: &Entry) -> bool {
+        self.matches_name(entry.sort_key(), entry.is_dir())
+    }
+}
+
+/// What the quick filter shows: names containing the text, or matching it
+/// as a mask when it has wildcards. Applies to files and folders alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filter {
+    text: String,
+    pattern: Vec<char>,
+}
+
+impl Filter {
+    /// `None` for empty text: no filter.
+    pub fn new(text: &str) -> Option<Self> {
+        if text.is_empty() {
+            return None;
+        }
+        let folded = text.to_lowercase();
+        let pattern = if folded.contains(['*', '?']) {
+            folded
+        } else {
+            format!("*{folded}*")
+        };
+        Some(Self {
+            text: text.to_owned(),
+            pattern: pattern.chars().collect(),
+        })
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn matches(&self, entry: &Entry) -> bool {
+        let name: Vec<char> = entry.sort_key().chars().collect();
+        wildcard(&self.pattern, &name)
+    }
+}
+
+/// Wildcard match with `*` and `?`. Linear-time backtracking on the last
+/// star, so pathological patterns cannot blow up.
+fn wildcard(pattern: &[char], name: &[char]) -> bool {
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                star = Some((p, n));
+                p += 1;
+            }
+            Some(&c) if c == '?' || c == name[n] => {
+                p += 1;
+                n += 1;
+            }
+            _ => match star {
+                Some((sp, sn)) => {
+                    p = sp + 1;
+                    n = sn + 1;
+                    star = Some((sp, sn + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcards_match_whole_names() {
+        let w = |p: &str, n: &str| {
+            wildcard(
+                &p.chars().collect::<Vec<_>>(),
+                &n.chars().collect::<Vec<_>>(),
+            )
+        };
+        assert!(w("*.rs", "main.rs"));
+        assert!(!w("*.rs", "main.rsx"));
+        assert!(w("a?c", "abc"));
+        assert!(!w("a?c", "ac"));
+        assert!(w("*a*b*", "xxaxxbxx"));
+        assert!(w("*", ""));
+        assert!(!w("", "x"));
+        assert!(w("*.tar.gz", "backup.tar.gz"));
+    }
+
+    #[test]
+    fn masks_apply_to_files_unless_they_end_in_a_slash() {
+        let mask = Mask::parse("*.rs;*.TOML");
+        assert!(mask.matches_name("Main.RS", false));
+        assert!(mask.matches_name("cargo.toml", false));
+        assert!(
+            !mask.matches_name("src.rs", true),
+            "folders need a trailing slash"
+        );
+        assert!(!mask.matches_name("readme.md", false));
+
+        let folders = Mask::parse("*\\");
+        assert!(folders.matches_name("src", true));
+        assert!(!folders.matches_name("main.rs", false));
+    }
+
+    #[test]
+    fn star_dot_star_matches_names_without_a_dot() {
+        let mask = Mask::parse("*.*");
+        assert!(mask.matches_name("Makefile", false));
+        assert!(mask.matches_name("a.b", false));
+    }
+
+    #[test]
+    fn exclusions_follow_the_bar() {
+        let mask = Mask::parse("*.*|*.bak;~*");
+        assert!(mask.matches_name("notes.txt", false));
+        assert!(!mask.matches_name("notes.bak", false));
+        assert!(!mask.matches_name("~lock.txt", false));
+        assert!(Mask::parse("").is_empty());
+        assert!(Mask::parse(" ; ").is_empty());
+    }
+
+    #[test]
+    fn filter_is_a_substring_unless_it_has_wildcards() {
+        let entry = |name: &str| {
+            Entry::new(
+                name.into(),
+                crate::entry::EntryKind::File,
+                0,
+                None,
+                crate::entry::Attributes::default(),
+            )
+        };
+        let filter = Filter::new("PORT").unwrap();
+        assert!(filter.matches(&entry("Report.pdf")));
+        assert!(!filter.matches(&entry("notes.txt")));
+        let mask = Filter::new("*.pdf").unwrap();
+        assert!(mask.matches(&entry("report.PDF")));
+        assert!(!mask.matches(&entry("pdf.txt")));
+        assert!(Filter::new("").is_none());
+    }
+}

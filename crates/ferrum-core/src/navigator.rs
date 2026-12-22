@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::loader::{Enumerator, LoadEvent, Loader, Side, Waker, Watcher};
+use crate::mask::Mask;
 use crate::panel::{OpenAction, Panel, ViewChange};
 use crate::sort::SortKey;
 
@@ -29,6 +30,12 @@ pub enum Command {
     Activate(Side),
     SortBy(SortKey),
     Refresh,
+    /// Goes back or forward this many places in the active panel's history.
+    HistoryBack(usize),
+    HistoryForward(usize),
+    InvertMarks {
+        include_folders: bool,
+    },
 }
 
 /// What the frontend must update after a command or a batch of results.
@@ -46,9 +53,27 @@ impl Effects {
     }
 }
 
+/// Places kept per panel in each direction.
+const HISTORY_LIMIT: usize = 64;
+
+/// A visited location and the entry the cursor was on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub path: PathBuf,
+    pub focus: Option<OsString>,
+}
+
+/// Back and forward stacks; the most recent place is last.
+#[derive(Debug, Default)]
+pub struct History {
+    pub back: Vec<Place>,
+    pub forward: Vec<Place>,
+}
+
 #[derive(Debug)]
 pub struct Navigator {
     panels: [Panel; 2],
+    history: [History; 2],
     active: Side,
     loader: Loader,
 }
@@ -62,6 +87,7 @@ impl Navigator {
     ) -> Self {
         Self {
             panels: [Panel::new(), Panel::new()],
+            history: Default::default(),
             active: Side::Left,
             loader: Loader::new(enumerator, watcher, waker),
         }
@@ -75,9 +101,82 @@ impl Navigator {
         self.active
     }
 
+    pub fn history(&self, side: Side) -> &History {
+        &self.history[side.index()]
+    }
+
     /// Shows `path` in a panel, with the cursor on `focus` once it arrives.
+    /// The place being left goes into the panel's history.
     pub fn navigate(&mut self, side: Side, path: PathBuf, focus: Option<OsString>) -> Effects {
+        if let Some(current) = self.place(side)
+            && current.path != path
+        {
+            let history = &mut self.history[side.index()];
+            history.back.push(current);
+            if history.back.len() > HISTORY_LIMIT {
+                history.back.remove(0);
+            }
+            history.forward.clear();
+        }
         self.load(side, path, focus, false)
+    }
+
+    fn place(&self, side: Side) -> Option<Place> {
+        let panel = self.panel(side);
+        Some(Place {
+            path: panel.location()?.to_path_buf(),
+            focus: panel.cursor_name(),
+        })
+    }
+
+    /// Moves `steps` places back (or forward) in a panel's history.
+    fn step_history(&mut self, side: Side, back: bool, steps: usize) -> Effects {
+        let Some(current) = self.place(side) else {
+            return Effects::default();
+        };
+        let history = &mut self.history[side.index()];
+        let (source, target_stack) = if back {
+            (&mut history.back, &mut history.forward)
+        } else {
+            (&mut history.forward, &mut history.back)
+        };
+        let mut target: Option<Place> = None;
+        for _ in 0..steps.max(1) {
+            let Some(place) = source.pop() else { break };
+            // The place we leave, then every place we pass, go the other way.
+            target_stack.push(target.replace(place).unwrap_or_else(|| current.clone()));
+        }
+        match target {
+            Some(place) => self.load(side, place.path, place.focus, false),
+            None => Effects::default(),
+        }
+    }
+
+    /// Quick filter for the active panel; empty text removes it.
+    pub fn set_filter(&mut self, text: &str) -> Effects {
+        let side = self.active;
+        let change = self.panels[side.index()].set_filter(text);
+        let mut effects = Effects::default();
+        effects.panel(side).merge(change);
+        effects
+    }
+
+    /// Marks or unmarks the active panel's entries that match `mask`.
+    pub fn mark_by_mask(&mut self, mask: &str, mark: bool) -> Effects {
+        let side = self.active;
+        let change = self.panels[side.index()].mark_by_mask(&Mask::parse(mask), mark);
+        let mut effects = Effects::default();
+        effects.panel(side).merge(change);
+        effects
+    }
+
+    /// Type-ahead in the active panel (see `Panel::jump_to_prefix`).
+    pub fn jump_to_prefix(&mut self, prefix: &str, next: bool) -> Effects {
+        let side = self.active;
+        let change = self.panels[side.index()].jump_to_prefix(prefix, next);
+        let mut effects = Effects::default();
+        effects.panel(side).merge(change);
+        effects
     }
 
     fn load(
@@ -122,6 +221,9 @@ impl Navigator {
                     None => Effects::default(),
                 };
             }
+            Command::InvertMarks { include_folders } => panel.invert_marks(include_folders),
+            Command::HistoryBack(steps) => return self.step_history(side, true, steps),
+            Command::HistoryForward(steps) => return self.step_history(side, false, steps),
             Command::SwitchPanel => return self.activate(side.other()),
             Command::Activate(target) => return self.activate(target),
         };
@@ -255,6 +357,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn history_goes_back_and_forward_to_the_same_entries() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/".into(), None);
+        nav.navigate(Side::Right, "/".into(), None);
+        settle(&mut nav, &rx);
+        nav.execute(Command::Open); // "/" -> /docs (cursor on docs)
+        settle(&mut nav, &rx);
+        nav.execute(Command::CursorDown); // .., old
+        nav.execute(Command::Open); // -> /docs/old
+        settle(&mut nav, &rx);
+        assert_eq!(nav.history(Side::Left).back.len(), 2);
+
+        nav.execute(Command::HistoryBack(1));
+        settle(&mut nav, &rx);
+        let left = nav.panel(Side::Left);
+        assert_eq!(left.location(), Some(Path::new("/docs")));
+        assert_eq!(left.cursor_name(), Some("old".into()));
+
+        nav.execute(Command::HistoryBack(1));
+        settle(&mut nav, &rx);
+        assert_eq!(nav.panel(Side::Left).location(), Some(Path::new("/")));
+        assert_eq!(nav.panel(Side::Left).cursor_name(), Some("docs".into()));
+        assert!(nav.history(Side::Left).back.is_empty());
+        assert!(nav.execute(Command::HistoryBack(1)).panels[0].is_empty());
+
+        nav.execute(Command::HistoryForward(2));
+        settle(&mut nav, &rx);
+        assert_eq!(
+            nav.panel(Side::Left).location(),
+            Some(Path::new("/docs/old"))
+        );
+        let history = nav.history(Side::Left);
+        assert_eq!((history.back.len(), history.forward.len()), (2, 0));
+
+        // A new navigation after going back drops the forward places.
+        nav.execute(Command::HistoryBack(1));
+        settle(&mut nav, &rx);
+        nav.execute(Command::GoParent);
+        settle(&mut nav, &rx);
+        assert!(nav.history(Side::Left).forward.is_empty());
+        assert_eq!(nav.history(Side::Right).back.len(), 0, "per panel");
+    }
+
+    #[test]
+    fn refresh_and_reopening_the_same_place_add_no_history() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/".into(), None);
+        settle(&mut nav, &rx);
+        nav.execute(Command::Refresh);
+        settle(&mut nav, &rx);
+        nav.navigate(Side::Left, "/".into(), None);
+        settle(&mut nav, &rx);
+        assert!(nav.history(Side::Left).back.is_empty());
+    }
     #[test]
     fn enter_and_backspace_restore_the_cursor() {
         let (mut nav, rx) = navigator();

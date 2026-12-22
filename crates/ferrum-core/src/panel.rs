@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::entry::Entry;
+use crate::mask::{Filter, Mask};
 use crate::metrics;
 use crate::sort::{Sort, SortKey};
 
@@ -123,6 +124,9 @@ pub struct Panel {
     pending_marks: HashSet<String>,
     /// Updates that arrived while the listing was still streaming.
     deferred: Vec<Update>,
+    /// Quick filter: only matching entries are in `order`, counted in the
+    /// totals and offered as targets.
+    filter: Option<Filter>,
     sort: Sort,
     request: RequestId,
     state: LoadState,
@@ -148,6 +152,7 @@ impl Panel {
             pending_focus: None,
             pending_marks: HashSet::new(),
             deferred: Vec::new(),
+            filter: None,
             sort: Sort::default(),
             request: 0,
             state: LoadState::Idle,
@@ -180,6 +185,16 @@ impl Panel {
 
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    pub fn filter(&self) -> Option<&str> {
+        self.filter.as_ref().map(Filter::text)
+    }
+
+    fn visible(&self, index: usize) -> bool {
+        self.filter
+            .as_ref()
+            .is_none_or(|filter| filter.matches(&self.entries[index]))
     }
 
     fn has_parent_row(&self) -> bool {
@@ -257,14 +272,17 @@ impl Panel {
         focus: Option<OsString>,
         keep_marks: bool,
     ) -> (RequestId, ViewChange) {
+        // A refresh keeps marks (also of entries the filter hides) and the
+        // filter; a new location starts clean.
         self.pending_marks = if keep_marks {
-            self.marked_rows()
-                .filter_map(|row| match self.row(row) {
-                    Some(Row::Entry { entry, .. }) => Some(entry.sort_key().to_owned()),
-                    _ => None,
-                })
+            self.entries
+                .iter()
+                .zip(&self.marked)
+                .filter(|(_, marked)| **marked)
+                .map(|(entry, _)| entry.sort_key().to_owned())
                 .collect()
         } else {
+            self.filter = None;
             HashSet::new()
         };
         self.request += 1;
@@ -309,14 +327,8 @@ impl Panel {
         let start = self.entries.len();
         for entry in batch {
             let marked = self.pending_marks.remove(entry.sort_key());
-            if entry.is_dir() {
-                self.totals.dirs += 1;
-            } else {
-                self.totals.files += 1;
-                self.totals.bytes += entry.size();
-            }
-            if marked {
-                adjust_mark_totals(&mut self.totals, &entry, true);
+            if self.filter.as_ref().is_none_or(|f| f.matches(&entry)) {
+                add_totals(&mut self.totals, &entry, marked);
             }
             self.entries.push(entry);
             self.marked.push(marked);
@@ -481,12 +493,7 @@ impl Panel {
         self.entries = entries;
         self.marked = marked;
 
-        let sort = self.sort;
-        let entries = &self.entries;
-        self.order = (0..entries.len() as u32).collect();
-        self.order
-            .sort_by(|&a, &b| sort.compare(&entries[a as usize], &entries[b as usize]));
-        self.recount();
+        self.rebuild_order();
 
         let last = self.row_count().saturating_sub(1);
         self.cursor = cursor_key
@@ -513,18 +520,25 @@ impl Panel {
         }
     }
 
+    /// Rebuilds the view order from every visible entry and recounts.
+    fn rebuild_order(&mut self) {
+        let sort = self.sort;
+        let mut order: Vec<u32> = (0..self.entries.len())
+            .filter(|&i| self.visible(i))
+            .map(|i| i as u32)
+            .collect();
+        let entries = &self.entries;
+        order.sort_by(|&a, &b| sort.compare(&entries[a as usize], &entries[b as usize]));
+        self.order = order;
+        self.recount();
+    }
+
+    /// Totals of the visible entries.
     fn recount(&mut self) {
         let mut totals = Totals::default();
-        for (entry, &marked) in self.entries.iter().zip(&self.marked) {
-            if entry.is_dir() {
-                totals.dirs += 1;
-            } else {
-                totals.files += 1;
-                totals.bytes += entry.size();
-            }
-            if marked {
-                adjust_mark_totals(&mut totals, entry, true);
-            }
+        for &i in &self.order {
+            let i = i as usize;
+            add_totals(&mut totals, &self.entries[i], self.marked[i]);
         }
         self.totals = totals;
     }
@@ -534,7 +548,10 @@ impl Panel {
     fn merge_new(&mut self, start: usize, end: usize) {
         let sort = self.sort;
         let entries = &self.entries;
-        let mut fresh: Vec<u32> = (start as u32..end as u32).collect();
+        let mut fresh: Vec<u32> = (start..end)
+            .filter(|&i| self.visible(i))
+            .map(|i| i as u32)
+            .collect();
         fresh.sort_by(|&a, &b| sort.compare(&entries[a as usize], &entries[b as usize]));
 
         let mut merged = Vec::with_capacity(self.order.len() + fresh.len());
@@ -636,6 +653,103 @@ impl Panel {
         }
     }
 
+    /// Shows only entries matching `text` (see `mask::Filter`); empty text
+    /// shows everything. The cursor stays on its entry while it is visible,
+    /// otherwise it moves to the first entry.
+    pub fn set_filter(&mut self, text: &str) -> ViewChange {
+        let filter = Filter::new(text);
+        if filter == self.filter {
+            return ViewChange::default();
+        }
+        let cursor_entry = self.entry_index_at(self.cursor);
+        self.filter = filter;
+        self.rebuild_order();
+        let before = self.cursor;
+        self.cursor = cursor_entry
+            .and_then(|index| self.row_of_entry(index))
+            .unwrap_or_else(|| {
+                // First entry, or the parent row when nothing matches.
+                self.row_offset().min(self.row_count().saturating_sub(1))
+            });
+        ViewChange {
+            layout: true,
+            status: true,
+            cursor_from: (before != self.cursor).then_some(before),
+            ..ViewChange::default()
+        }
+    }
+
+    /// Marks (or unmarks) every visible entry the mask selects.
+    pub fn mark_by_mask(&mut self, mask: &Mask, mark: bool) -> ViewChange {
+        let mut changed = false;
+        for &i in &self.order {
+            let i = i as usize;
+            if self.marked[i] != mark && mask.matches(&self.entries[i]) {
+                self.marked[i] = mark;
+                adjust_mark_totals(&mut self.totals, &self.entries[i], mark);
+                changed = true;
+            }
+        }
+        self.bulk_mark_change(changed)
+    }
+
+    /// Inverts the marks of visible files, and of folders too when
+    /// `include_folders` is set (unmarking folders otherwise left marked).
+    pub fn invert_marks(&mut self, include_folders: bool) -> ViewChange {
+        let mut changed = false;
+        for &i in &self.order {
+            let i = i as usize;
+            let entry = &self.entries[i];
+            let mark = if entry.is_dir() && !include_folders {
+                false
+            } else {
+                !self.marked[i]
+            };
+            if self.marked[i] != mark {
+                self.marked[i] = mark;
+                adjust_mark_totals(&mut self.totals, entry, mark);
+                changed = true;
+            }
+        }
+        self.bulk_mark_change(changed)
+    }
+
+    fn bulk_mark_change(&self, changed: bool) -> ViewChange {
+        // Many rows may have changed: re-mirror every mark at once.
+        ViewChange {
+            layout: changed,
+            status: changed,
+            ..ViewChange::default()
+        }
+    }
+
+    /// Type-ahead: moves the cursor to the first entry whose name starts
+    /// with `prefix`, searching from the cursor row (or the row after it
+    /// when `next`) and wrapping around. Leaves the cursor alone when no
+    /// name matches.
+    pub fn jump_to_prefix(&mut self, prefix: &str, next: bool) -> ViewChange {
+        let prefix = prefix.to_lowercase();
+        let rows = self.row_count();
+        if prefix.is_empty() || rows == 0 {
+            return ViewChange::default();
+        }
+        let start = self.cursor + usize::from(next);
+        let found = (0..rows).map(|step| (start + step) % rows).find(|&row| {
+            self.entry_index_at(row)
+                .is_some_and(|i| self.entries[i].sort_key().starts_with(&prefix))
+        });
+        match found {
+            Some(row) => self.move_cursor_to(row),
+            None => ViewChange::default(),
+        }
+    }
+
+    /// The cursor entry's name, used to come back to it later.
+    pub fn cursor_name(&self) -> Option<OsString> {
+        self.entry_index_at(self.cursor)
+            .map(|i| self.entries[i].name().to_os_string())
+    }
+
     /// What Enter does on the cursor row.
     pub fn open_cursor(&self) -> OpenAction {
         let Some(location) = &self.location else {
@@ -673,6 +787,18 @@ impl Panel {
             .entry_index_at(self.cursor)
             .map(|i| self.entries[i].name().to_os_string());
         Some((location, focus))
+    }
+}
+
+fn add_totals(totals: &mut Totals, entry: &Entry, marked: bool) {
+    if entry.is_dir() {
+        totals.dirs += 1;
+    } else {
+        totals.files += 1;
+        totals.bytes += entry.size();
+    }
+    if marked {
+        adjust_mark_totals(totals, entry, true);
     }
 }
 
@@ -743,6 +869,129 @@ mod tests {
         panel
     }
 
+    fn sample() -> Panel {
+        loaded(
+            "/p",
+            vec![
+                dir("src"),
+                dir("docs"),
+                file("main.rs", 10),
+                file("lib.rs", 20),
+                file("Cargo.toml", 30),
+                file("readme.md", 40),
+            ],
+        )
+    }
+
+    #[test]
+    fn filter_hides_rows_and_totals_but_keeps_hidden_marks() {
+        let mut panel = sample();
+        // .., docs, src, Cargo.toml, lib.rs, main.rs, readme.md
+        panel.set_cursor(4); // lib.rs
+        panel.toggle_mark_and_advance(); // marks lib.rs
+        panel.set_cursor(6); // readme.md
+        panel.toggle_mark_and_advance();
+
+        let change = panel.set_filter(".rs");
+        assert!(change.layout && change.status);
+        assert_eq!(names(&panel), ["..", "lib.rs", "main.rs"]);
+        assert_eq!(panel.filter(), Some(".rs"));
+        let totals = panel.totals();
+        assert_eq!((totals.files, totals.dirs, totals.bytes), (2, 0, 30));
+        assert_eq!((totals.marked_files, totals.marked_bytes), (1, 20));
+        assert_eq!(panel.targets().len(), 1, "hidden marks are not targets");
+        assert_eq!(
+            cursor_name(&panel),
+            "lib.rs",
+            "cursor moved to the first entry"
+        );
+
+        panel.set_filter("");
+        assert_eq!(panel.row_count(), 7);
+        assert_eq!(panel.totals().marked_files, 2, "hidden mark is back");
+    }
+
+    #[test]
+    fn filter_with_wildcards_is_a_mask_and_keeps_the_cursor_entry() {
+        let mut panel = sample();
+        panel.set_cursor(5); // main.rs
+        panel.set_filter("m*");
+        assert_eq!(names(&panel), ["..", "main.rs"]);
+        assert_eq!(cursor_name(&panel), "main.rs");
+        panel.set_filter("nothing-matches");
+        assert_eq!(names(&panel), [".."]);
+        assert_eq!(panel.cursor(), 0);
+    }
+
+    #[test]
+    fn filter_survives_refresh_and_updates_but_not_navigation() {
+        let mut panel = sample();
+        panel.set_filter("*.md");
+        let (path, focus) = panel.refresh_action().unwrap();
+        let (request, _) = panel.begin_load(path, focus, true);
+        panel
+            .apply_batch(request, vec![file("readme.md", 1), file("main.rs", 1)])
+            .unwrap();
+        panel.finish_load(request, None).unwrap();
+        assert_eq!(names(&panel), ["..", "readme.md"]);
+        assert_eq!(panel.totals().files, 1);
+
+        panel.apply_update(request, update(vec![file("notes.md", 5)], &[]));
+        assert_eq!(names(&panel), ["..", "notes.md", "readme.md"]);
+
+        panel.begin_load("/elsewhere".into(), None, false);
+        assert_eq!(panel.filter(), None);
+    }
+
+    #[test]
+    fn masks_mark_and_unmark_files_only_unless_asked() {
+        let mut panel = sample();
+        let change = panel.mark_by_mask(&Mask::parse("*.rs"), true);
+        assert!(change.layout && change.status);
+        assert_eq!(panel.totals().marked_files, 2);
+
+        panel.mark_by_mask(&Mask::parse("*.*"), true);
+        let totals = panel.totals();
+        assert_eq!((totals.marked_files, totals.marked_dirs), (4, 0));
+
+        panel.mark_by_mask(&Mask::parse("*\\"), true);
+        assert_eq!(panel.totals().marked_dirs, 2);
+
+        panel.mark_by_mask(&Mask::parse("main.*"), false);
+        assert_eq!(panel.totals().marked_files, 3);
+        assert!(panel.mark_by_mask(&Mask::parse("nothing"), true).is_empty());
+    }
+
+    #[test]
+    fn invert_marks_files_and_optionally_folders() {
+        let mut panel = sample();
+        panel.mark_by_mask(&Mask::parse("*.rs;*\\"), true);
+        panel.invert_marks(false);
+        let totals = panel.totals();
+        assert_eq!((totals.marked_files, totals.marked_dirs), (2, 0));
+        assert_eq!(totals.marked_bytes, 70, "Cargo.toml and readme.md");
+        panel.invert_marks(true);
+        let totals = panel.totals();
+        assert_eq!((totals.marked_files, totals.marked_dirs), (2, 2));
+    }
+
+    #[test]
+    fn type_ahead_jumps_by_prefix_and_cycles() {
+        let mut panel = sample();
+        // .., docs, src, Cargo.toml, lib.rs, main.rs, readme.md
+        panel.jump_to_prefix("M", false);
+        assert_eq!(cursor_name(&panel), "main.rs");
+        panel.jump_to_prefix("ma", false);
+        assert_eq!(cursor_name(&panel), "main.rs", "still matches: stays");
+        panel.jump_to_prefix("s", false);
+        assert_eq!(cursor_name(&panel), "src", "wraps around");
+        panel.jump_to_prefix("r", true);
+        assert_eq!(cursor_name(&panel), "readme.md");
+        panel.jump_to_prefix("r", true);
+        assert_eq!(cursor_name(&panel), "readme.md", "only match: stays");
+        assert!(panel.jump_to_prefix("zzz", false).is_empty());
+        assert_eq!(cursor_name(&panel), "readme.md");
+    }
     #[test]
     fn root_has_no_parent_row() {
         let panel = loaded("/", vec![file("a", 1)]);

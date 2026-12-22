@@ -27,21 +27,24 @@ use windows::Win32::System::SystemServices::{
 };
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDIS_SELECTED,
-    CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, HDF_SORTDOWN,
-    HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMW, HDM_SETITEMW, HEADER_CONTROL_FORMAT_FLAGS,
-    HIMAGELIST, I_IMAGENONE, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT,
-    LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE, LVIF_STATE,
-    LVIF_TEXT, LVIR_BOUNDS, LVIS_CUT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE,
-    LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETITEMRECT, LVM_INSERTCOLUMNW,
-    LVM_REDRAWITEMS, LVM_SETCALLBACKMASK, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SUBITEMHITTEST, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
-    LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW, NMLVDISPINFOW, WC_LISTVIEWW, WC_STATICW,
+    CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, EM_SETSEL,
+    HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMW, HDM_SETITEMW,
+    HEADER_CONTROL_FORMAT_FLAGS, HIMAGELIST, I_IMAGENONE, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT,
+    LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO,
+    LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_CUT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
+    LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETITEMRECT,
+    LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETCALLBACKMASK, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
+    LVM_SUBITEMHITTEST, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT,
+    LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW,
+    NMLVDISPINFOW, WC_EDITW, WC_LISTVIEWW, WC_STATICW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetClientRect, HMENU, MoveWindow, SendMessageW, SetWindowTextW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, ES_AUTOHSCROLL, GetClientRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
+    MoveWindow, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PWSTR, Result};
 
@@ -103,6 +106,11 @@ pub struct PanelView {
     pub path: HWND,
     pub list: HWND,
     pub status: HWND,
+    /// The inline prompt (quick filter, mark by mask) that takes the status
+    /// line's place while open. The label names the edit for screen
+    /// readers.
+    pub prompt_label: HWND,
+    pub prompt: HWND,
 }
 
 impl PanelView {
@@ -145,6 +153,22 @@ impl PanelView {
             SS_NOPREFIX.0 | SS_LEFTNOWORDWRAP.0 | SS_CENTERIMAGE.0,
             2,
         )?;
+        let prompt_label = child(
+            WC_STATICW,
+            WINDOW_EX_STYLE::default(),
+            SS_NOPREFIX.0 | SS_LEFTNOWORDWRAP.0 | SS_CENTERIMAGE.0,
+            3,
+        )?;
+        let prompt = child(
+            WC_EDITW,
+            WS_EX_CLIENTEDGE,
+            WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            4,
+        )?;
+        for hidden in [prompt_label, prompt] {
+            // SAFETY: hides a live child window until the prompt opens.
+            let _ = unsafe { ShowWindow(hidden, SW_HIDE) };
+        }
 
         let extended = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
         send(
@@ -170,11 +194,19 @@ impl PanelView {
             path,
             list,
             status,
+            prompt_label,
+            prompt,
         })
     }
 
     pub fn set_font(&self, font: HFONT) {
-        for hwnd in [self.path, self.list, self.status] {
+        for hwnd in [
+            self.path,
+            self.list,
+            self.status,
+            self.prompt_label,
+            self.prompt,
+        ] {
             send(hwnd, WM_SETFONT, font.0 as usize, 1);
         }
     }
@@ -186,6 +218,17 @@ impl PanelView {
             let _ = MoveWindow(self.path, x, 0, width, bar, true);
             let _ = MoveWindow(self.list, x, bar, width, list_height, true);
             let _ = MoveWindow(self.status, x, bar + list_height, width, bar, true);
+            // The prompt shares the status row: a label, then the edit.
+            let label = (width / 4).min(bar * 4);
+            let _ = MoveWindow(self.prompt_label, x, bar + list_height, label, bar, true);
+            let _ = MoveWindow(
+                self.prompt,
+                x + label,
+                bar + list_height,
+                (width - label).max(0),
+                bar,
+                true,
+            );
         }
         self.fit_name_column();
     }
@@ -301,10 +344,11 @@ impl PanelView {
             self.redraw(cursor);
         }
         if change.status || change.layout {
-            let line = format!(
-                " {}",
-                text::status_line(&panel.totals(), panel.state(), separator)
-            );
+            let status = text::status_line(&panel.totals(), panel.state(), separator);
+            let line = match panel.filter() {
+                Some(filter) => format!(" Filter \u{201C}{filter}\u{201D} \u{2014} {status}"),
+                None => format!(" {status}"),
+            };
             // SAFETY: `self.status` is a live static control.
             let _ = unsafe { SetWindowTextW(self.status, &HSTRING::from(line)) };
         }
@@ -353,6 +397,43 @@ impl PanelView {
         send(self.list, LVM_SETCALLBACKMASK, LVIS_CUT.0 as usize, 0);
         // SAFETY: repaints a live list.
         let _ = unsafe { InvalidateRect(Some(self.list), None, false) };
+    }
+
+    /// Opens the inline prompt with `label` and `text` (selected), in place
+    /// of the status line, and moves focus into it.
+    pub fn show_prompt(&self, label: &str, text: &str) {
+        // SAFETY: updates, shows and focuses live child windows.
+        unsafe {
+            let _ = SetWindowTextW(self.prompt_label, &HSTRING::from(format!(" {label}")));
+            let _ = SetWindowTextW(self.prompt, &HSTRING::from(text));
+            let _ = ShowWindow(self.status, SW_HIDE);
+            let _ = ShowWindow(self.prompt_label, SW_SHOW);
+            let _ = ShowWindow(self.prompt, SW_SHOW);
+            let _ = SetFocus(Some(self.prompt));
+        }
+        send(self.prompt, EM_SETSEL, 0, -1);
+    }
+
+    /// Closes the prompt and shows the status line again. Focus is the
+    /// caller's to move.
+    pub fn hide_prompt(&self) {
+        // SAFETY: hides and shows live child windows.
+        unsafe {
+            let _ = ShowWindow(self.prompt, SW_HIDE);
+            let _ = ShowWindow(self.prompt_label, SW_HIDE);
+            let _ = ShowWindow(self.status, SW_SHOW);
+        }
+    }
+
+    /// The text typed into the prompt.
+    pub fn prompt_text(&self) -> String {
+        // SAFETY: reads the text of a live edit control into a sized buffer.
+        unsafe {
+            let length = GetWindowTextLengthW(self.prompt).max(0) as usize;
+            let mut buffer = vec![0u16; length + 1];
+            let copied = GetWindowTextW(self.prompt, &mut buffer).max(0) as usize;
+            String::from_utf16_lossy(&buffer[..copied])
+        }
     }
 
     /// Repaints the rows after new icons arrived.
