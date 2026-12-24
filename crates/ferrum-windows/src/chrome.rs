@@ -20,6 +20,9 @@ const THEME_NAVIGATOR: u16 = 4002;
 const TOGGLE_FUNCTION_KEYS: u16 = 4003;
 const EDIT_SETTINGS: u16 = 4004;
 const RELOAD_SETTINGS: u16 = 4005;
+const TOGGLE_UPDATES: u16 = 4006;
+const CHECK_UPDATES: u16 = 4007;
+const SHOW_UPDATE: u16 = 4008;
 
 /// What a menu item or strip button asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +32,21 @@ pub enum MenuCommand {
     ToggleFunctionKeys,
     EditSettings,
     ReloadSettings,
+    /// Whether to look for a newer version at each start.
+    ToggleUpdates,
+    CheckUpdates,
+    /// About the newer version that was found.
+    ShowUpdate,
+}
+
+/// What the menus show besides the shortcuts.
+#[derive(Debug, Clone, Copy)]
+pub struct MenuState<'a> {
+    pub theme: ThemeChoice,
+    pub function_keys: bool,
+    pub update_check: bool,
+    /// A newer version, for an item of its own in the bar.
+    pub newer: Option<&'a str>,
 }
 
 pub fn command_for(id: u16) -> Option<MenuCommand> {
@@ -38,6 +56,9 @@ pub fn command_for(id: u16) -> Option<MenuCommand> {
         TOGGLE_FUNCTION_KEYS => Some(MenuCommand::ToggleFunctionKeys),
         EDIT_SETTINGS => Some(MenuCommand::EditSettings),
         RELOAD_SETTINGS => Some(MenuCommand::ReloadSettings),
+        TOGGLE_UPDATES => Some(MenuCommand::ToggleUpdates),
+        CHECK_UPDATES => Some(MenuCommand::CheckUpdates),
+        SHOW_UPDATE => Some(MenuCommand::ShowUpdate),
         _ => Action::ALL
             .get(usize::from(id.checked_sub(ACTION_BASE)?))
             .map(|&action| MenuCommand::Action(action)),
@@ -65,7 +86,13 @@ enum Item {
 
 /// The compact menu bar. Menu text shows the effective shortcut after a
 /// tab, so remapped keys are visible where commands are found.
-pub fn build_menu(keymap: &Keymap, theme: ThemeChoice, function_keys: bool) -> Result<HMENU> {
+pub fn build_menu(keymap: &Keymap, state: MenuState) -> Result<HMENU> {
+    let MenuState {
+        theme,
+        function_keys,
+        update_check,
+        newer,
+    } = state;
     use Action as A;
     use Item::{Action as Do, Choice, Separator};
     let menus: [(&str, Vec<Item>); 6] = [
@@ -102,6 +129,10 @@ pub fn build_menu(keymap: &Keymap, theme: ThemeChoice, function_keys: bool) -> R
                 Do(A::UnmarkByMask),
                 Do(A::InvertMarks),
                 Do(A::InvertMarksAll),
+                Separator,
+                Do(A::Compare),
+                Do(A::CompareContents),
+                Do(A::Synchronize),
                 Separator,
                 Do(A::QuickFilter),
             ],
@@ -153,6 +184,9 @@ pub fn build_menu(keymap: &Keymap, theme: ThemeChoice, function_keys: bool) -> R
             vec![
                 Choice(EDIT_SETTINGS, "&Edit settings file", false),
                 Choice(RELOAD_SETTINGS, "&Reload settings", false),
+                Separator,
+                Choice(TOGGLE_UPDATES, "&Look for updates at start", update_check),
+                Choice(CHECK_UPDATES, "Look for updates &now", false),
             ],
         ),
     ];
@@ -193,6 +227,10 @@ pub fn build_menu(keymap: &Keymap, theme: ThemeChoice, function_keys: bool) -> R
                 }
             }
             AppendMenuW(bar, MF_POPUP, popup.0 as usize, &HSTRING::from(title))?;
+        }
+        if let Some(version) = newer {
+            let text = HSTRING::from(format!("Version {version} is a&vailable"));
+            AppendMenuW(bar, MF_STRING, usize::from(SHOW_UPDATE), &text)?;
         }
         Ok(bar)
     }

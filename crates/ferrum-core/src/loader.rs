@@ -70,6 +70,14 @@ pub trait Enumerator: Send + Sync + 'static {
         let _ = (dir, go_on);
     }
 
+    /// The checksum (CRC-32) of a file in an archive; `None` for ordinary
+    /// files, which are read instead. This may have to unpack, so `go_on` is
+    /// asked from time to time; when it returns `false` that is an error.
+    fn checksum(&self, path: &Path, go_on: &dyn Fn() -> bool) -> io::Result<Option<u32>> {
+        let _ = (path, go_on);
+        Ok(None)
+    }
+
     /// Set when `dir` is an archive or a folder in one.
     fn inside_archive(&self, dir: &Path) -> Option<Inside> {
         let _ = dir;

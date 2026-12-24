@@ -110,6 +110,15 @@ pub struct Archives {
     open: Mutex<Vec<Arc<Archive>>>,
     /// Where WinRAR is, as the settings have it.
     winrar: Mutex<String>,
+    /// Of the files in TAR archives, which have none themselves. The latest
+    /// is last.
+    sums: Mutex<Vec<Sums>>,
+}
+
+struct Sums {
+    archive: PathBuf,
+    stamp: Stamp,
+    by_order: Arc<Vec<Option<u32>>>,
 }
 
 impl std::fmt::Debug for Archives {
@@ -125,6 +134,7 @@ impl Archives {
             local,
             open: Mutex::default(),
             winrar: Mutex::default(),
+            sums: Mutex::default(),
         }
     }
 
@@ -188,6 +198,37 @@ impl Archives {
         }
         open.push(archive.clone());
         Ok(archive)
+    }
+
+    /// The checksums of all files in a TAR archive, kept for the next one.
+    fn tar_sums(
+        &self,
+        archive: &Archive,
+        files: &crate::tar::Files,
+        each: &mut Sink,
+    ) -> io::Result<Arc<Vec<Option<u32>>>> {
+        let known = |sums: &[Sums]| {
+            sums.iter()
+                .find(|s| s.archive == archive.path() && s.stamp == archive.stamp())
+                .map(|s| s.by_order.clone())
+        };
+        let lock = || self.sums.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = known(&lock()) {
+            return Ok(found);
+        }
+        let _unchanged = open_unchanged(archive.path(), archive.stamp())?;
+        let by_order = Arc::new(files.checksums(archive.path(), each)?);
+        let mut sums = lock();
+        sums.retain(|s| s.archive != archive.path());
+        if sums.len() >= KEPT {
+            sums.remove(0);
+        }
+        sums.push(Sums {
+            archive: archive.path().to_path_buf(),
+            stamp: archive.stamp(),
+            by_order: by_order.clone(),
+        });
+        Ok(by_order)
     }
 
     /// File `inside` the archive.
@@ -257,6 +298,34 @@ impl Enumerator for Archives {
             // An error comes again when it is listed.
             let _ = self.index_slowly(&archive, go_on);
         }
+    }
+
+    fn checksum(&self, path: &Path, go_on: &dyn Fn() -> bool) -> io::Result<Option<u32>> {
+        let Some((archive, inside)) = within(path) else {
+            return Ok(None);
+        };
+        let (archive, member, _) = self.find(&archive, &inside)?;
+        if let Some(crc) = archive.known_crc(&member)? {
+            return Ok(Some(crc));
+        }
+        let mut each = |_: &[u8]| {
+            if go_on() {
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "Stopped."))
+            }
+        };
+        if let (Some(Files::Tar(files)), Some(order)) = (&archive.packed, member.order) {
+            let sums = self.tar_sums(&archive, files, &mut each)?;
+            let sum = sums.get(order as usize).copied().flatten();
+            return sum.map(Some).ok_or_else(crate::packed::unsupported_kind);
+        }
+        let mut crc = 0;
+        self.unpack(&archive, &member, &mut |piece| {
+            crc = crc32(crc, piece);
+            each(piece)
+        })?;
+        Ok(Some(crc))
     }
 
     fn inside_archive(&self, dir: &Path) -> Option<Inside> {
@@ -353,6 +422,10 @@ impl<O: FileOps> Enumerator for Extracting<O> {
 
     fn prepare(&self, dir: &Path, go_on: &mut dyn FnMut(u8) -> bool) {
         self.archives.prepare(dir, go_on);
+    }
+
+    fn checksum(&self, path: &Path, go_on: &dyn Fn() -> bool) -> io::Result<Option<u32>> {
+        self.archives.checksum(path, go_on)
     }
 
     fn inside_archive(&self, dir: &Path) -> Option<Inside> {

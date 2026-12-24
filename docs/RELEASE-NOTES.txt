@@ -1,0 +1,49 @@
+FERRUM NAVIGATOR - RELEASE NOTES
+
+VERSION 1.0
+
+The first release.
+
+  - Two panels with tabs, history, quick filter, marks and masks. Folders with
+    100,000 files stay quick. Changes by other programs show by themselves.
+  - Viewer for text and binary files of any size; F4 opens your editor.
+  - Copy, move, rename, delete to the Recycle Bin. You decide about conflicts
+    before anything is written. A file gets its name only when it is complete.
+  - Branch view: all files below a folder in one list.
+  - Multi-rename with a preview, saved rules and undo.
+  - ZIP archives as folders: browse, view, unpack, pack, add.
+  - TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST and 7z: browse, view, unpack. RAR
+    too; unpacking it needs an installed WinRAR.
+  - Compare two panels, or synchronize two folder trees one way or both ways.
+  - Find files by name, text, size and date.
+
+
+WHAT IS NOT SUPPORTED
+
+Archives
+  - Passwords, in any format.
+  - Changing or deleting files in an archive. Adding works for ZIP only.
+  - Making TAR, 7z or RAR archives.
+  - ZIP files packed by methods other than Deflate, such as LZMA or AES.
+  - PPMd in 7z. RAR archives in several parts, and self-extracting ones.
+  - Symbolic links and sparse files in archives are not unpacked; the program
+    says which.
+  - Viewing a file over 256 MB in place, but for ZIP and plain TAR.
+  - Finding files inside archives.
+  - An archive that another program changes shows the change after Ctrl+R.
+
+Files
+  - The owner and the auditing rules of a file are not copied. Permissions,
+    sparse storage and hard links are kept only if you ask for it when
+    copying.
+  - Links are copied as links or left out, never followed.
+  - Windows cannot delete a file on a network share when its path is longer than
+    260 characters. The program says so and leaves the file. Paths that long do
+    not fit in the Recycle Bin either.
+
+Screen readers
+  - Panels, lists and fields are read out, marked files as selected. The text in
+    the F3 viewer is not; F4 opens the file in your editor.
+
+Comparing with an archive uses the checksums in the archive. It does not show
+that the packed data itself is damaged.

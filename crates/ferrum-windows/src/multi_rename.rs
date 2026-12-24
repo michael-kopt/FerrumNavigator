@@ -47,6 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
+use crate::accessible;
 use crate::copy_ops::WindowsOps;
 use crate::format::local_day;
 use crate::transfer;
@@ -354,9 +355,13 @@ fn create(window: Window) -> Result<HWND> {
                 None,
             )
         };
-        if let Err(error) = made {
-            close();
-            return Err(error);
+        match made {
+            Ok(list) if id == ID_LIST => accessible::name(list, "Preview"),
+            Ok(_) => {}
+            Err(error) => {
+                close();
+                return Err(error);
+            }
         }
     }
     if let Some(window) = window_of(hwnd) {

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::archive::{Inside, is_archive_name, may_be_inside};
 use crate::branch::{BranchOptions, Found, Listing, Scan};
+use crate::compare;
 use crate::entry::Entry;
 use crate::mask::{Filter, Mask};
 use crate::metrics;
@@ -948,6 +949,29 @@ impl Panel {
             }
         }
         self.bulk_mark_change(changed)
+    }
+
+    /// Every entry, also those the filter hides.
+    pub(crate) fn compare_items(&self) -> Vec<compare::Item> {
+        self.entries.iter().map(compare::Item::from).collect()
+    }
+
+    /// Marks exactly the visible entries with these paths. Returns also how
+    /// many of them the filter hides, which are not marked.
+    pub(crate) fn mark_only(&mut self, paths: &HashSet<PathBuf>) -> (ViewChange, usize) {
+        let mut hidden = 0;
+        let mut changed = false;
+        for i in 0..self.entries.len() {
+            let mut mark = !paths.is_empty() && paths.contains(&self.entries[i].path());
+            if mark && !self.visible(i) {
+                hidden += 1;
+                mark = false;
+            }
+            changed |= self.marked[i] != mark;
+            self.marked[i] = mark;
+        }
+        self.recount();
+        (self.bulk_mark_change(changed), hidden)
     }
 
     /// Takes the marks off the named entries and those listed below them.

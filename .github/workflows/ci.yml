@@ -38,4 +38,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fn-windows-x64
-          path: dist/
+          path: |
+            dist/*.zip
+            dist/*.sha256

@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::entry::Attributes;
 use crate::packed::{CHUNK, Each, GoOn, Item, Run, Session, Sink, stopped, unsupported_kind};
 use crate::unzip::Compression;
+use crate::zip::crc32;
 use crate::zip::{damaged, decode_name};
 
 const BLOCK: usize = 512;
@@ -351,6 +352,37 @@ impl Files {
     pub fn place(&self, order: u32) -> Option<(u64, u64)> {
         let slot = self.list.get(order as usize)?;
         (self.how == Compression::None && slot.plain).then_some((slot.start, slot.size))
+    }
+
+    /// The checksums of all files, for which a compressed archive is read
+    /// once from start to end. `None` for what is no plain file.
+    pub fn checksums(&self, archive: &Path, each: &mut Sink) -> io::Result<Vec<Option<u32>>> {
+        let mut orders: Vec<usize> = (0..self.list.len())
+            .filter(|&order| self.list[order].plain)
+            .collect();
+        // Hard links have the place of an earlier file.
+        orders.sort_by_key(|&order| (self.list[order].start, self.list[order].size));
+        let mut found = vec![None; self.list.len()];
+        let mut session = Session::default();
+        let mut last = None;
+        for order in orders {
+            let slot = self.list[order];
+            let place = (slot.start, slot.size);
+            let crc = match last {
+                Some((same, crc)) if same == place => crc,
+                _ => {
+                    let mut crc = 0;
+                    self.unpack(archive, &mut session, order as u32, &mut |piece| {
+                        crc = crc32(crc, piece);
+                        each(piece)
+                    })?;
+                    crc
+                }
+            };
+            last = Some((place, crc));
+            found[order] = Some(crc);
+        }
+        Ok(found)
     }
 
     pub fn unpack(

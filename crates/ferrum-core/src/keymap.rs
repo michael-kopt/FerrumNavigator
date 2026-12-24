@@ -45,6 +45,11 @@ pub enum Action {
     BranchView,
     BranchOptions,
     MultiRename,
+    /// Marks what differs between the two panels.
+    Compare,
+    CompareContents,
+    /// The window that compares two folder trees.
+    Synchronize,
     Unpack,
     Pack,
     View,
@@ -56,7 +61,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 40] = [
+    pub const ALL: [Action; 43] = [
         Action::Open,
         Action::GoParent,
         Action::SwitchPanel,
@@ -98,6 +103,9 @@ impl Action {
         Action::MultiRename,
         Action::Unpack,
         Action::Pack,
+        Action::Compare,
+        Action::CompareContents,
+        Action::Synchronize,
     ];
 
     /// The name used in the settings file (`key.<id>=…`).
@@ -148,6 +156,9 @@ impl Action {
             Action::BranchView => ("branch_view", "Branch view"),
             Action::BranchOptions => ("branch_options", "Branch view options"),
             Action::MultiRename => ("multi_rename", "Multi-rename"),
+            Action::Compare => ("compare", "Compare panels"),
+            Action::CompareContents => ("compare_contents", "Compare panels by contents"),
+            Action::Synchronize => ("synchronize", "Synchronize folders"),
             Action::Pack => ("pack", "Pack files"),
             Action::Unpack => ("unpack", "Unpack archive"),
             Action::View => ("view", "View"),
@@ -368,6 +379,9 @@ impl Default for Keymap {
             (Chord::ctrl(0x42), A::BranchView),
             (Chord::ctrl_shift(0x42), A::BranchOptions),
             (Chord::ctrl(0x4D), A::MultiRename),
+            (Chord::shift(0x71), A::Compare),
+            (Chord::ctrl(0x71), A::CompareContents),
+            (Chord::ctrl_shift(0x53), A::Synchronize),
             (Chord::alt(0x74), A::Pack),
             (Chord::alt(0x78), A::Unpack),
             (Chord::new(0x73), A::Edit),
@@ -531,5 +545,31 @@ mod tests {
             "the readable chord still applies"
         );
         assert_eq!(map.action(Chord::new(0x74)), Some(Action::Refresh));
+    }
+
+    #[test]
+    fn the_guide_lists_every_shortcut() {
+        let guide = include_str!("../../../docs/SHORTCUTS.txt");
+        let table = guide.split("COMMANDS").nth(1).unwrap();
+        let table = table.split("FIXED KEYS").next().unwrap();
+        let keymap = Keymap::default();
+        let mut listed = Vec::new();
+        for line in table.lines().filter(|l| !l.trim().is_empty()).skip(1) {
+            let (keys, rest) = line.split_once("  ").unwrap();
+            let id = rest.split_whitespace().last().unwrap();
+            let action = Action::from_id(id).unwrap_or_else(|| panic!("{line}"));
+            let chords: Vec<String> = keymap.chords(action).map(|c| c.to_string()).collect();
+            let expected = if action == Action::Exit {
+                "Alt+F4".to_owned()
+            } else {
+                chords.join(", ")
+            };
+            assert_eq!(keys, expected, "{id}");
+            listed.push(id);
+        }
+        for action in Action::ALL {
+            let count = listed.iter().filter(|id| **id == action.id()).count();
+            assert_eq!(count, 1, "{}", action.id());
+        }
     }
 }

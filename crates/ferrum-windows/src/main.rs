@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod accessible;
 mod app;
 mod chrome;
 #[cfg(windows)]
@@ -25,6 +26,7 @@ mod icons;
 mod multi_rename;
 #[cfg(windows)]
 mod panel_view;
+mod probe;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
@@ -32,7 +34,11 @@ mod shell_items;
 #[cfg(windows)]
 mod shell_ops;
 #[cfg(windows)]
+mod sync_window;
+#[cfg(windows)]
 mod transfer;
+#[cfg(windows)]
+mod update_check;
 #[cfg(windows)]
 mod viewer;
 #[cfg(windows)]

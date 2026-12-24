@@ -32,6 +32,8 @@ pub enum Task {
     Move,
     /// Writes a new archive, which then takes the place of the old one.
     Pack,
+    /// Makes two folder trees alike; steps may go either way.
+    Sync,
     /// Multi-rename; its temporary names hold the items themselves.
     Rename,
 }
@@ -81,6 +83,7 @@ impl Journal {
             Task::Copy => "copy",
             Task::Move => "move",
             Task::Pack => "pack",
+            Task::Sync => "sync",
             Task::Rename => "rename",
         };
         let started = SystemTime::now()
@@ -104,6 +107,7 @@ impl Journal {
             Step::Rename { source, target, .. } => ("rename", Some(source), target),
             Step::FinishFolder { source, target } => ("finish", Some(source), target),
             Step::RemoveFolder { source } => ("remove", None, source),
+            Step::Recycle { target, .. } => ("recycle", None, target),
         };
         let source = source.map(|s| s.display().to_string()).unwrap_or_default();
         // One write per line, so that a crash cannot leave half of one.
@@ -279,6 +283,7 @@ fn parse_header<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Option<Header>
         "copy" => Task::Copy,
         "move" => Task::Move,
         "pack" => Task::Pack,
+        "sync" => Task::Sync,
         "rename" => Task::Rename,
         _ => return None,
     };
@@ -315,6 +320,7 @@ impl Interrupted {
         let what = match header.task {
             Task::Copy => "Copying",
             Task::Move => "Moving",
+            Task::Sync => "Synchronizing",
             Task::Pack => {
                 return format!(
                     "Packing was interrupted.\n\nFrom: {}\nTo a ZIP archive in: {}\nStarted: {}\n\n\
@@ -327,8 +333,12 @@ impl Interrupted {
             }
             Task::Rename => return Self::rename_text(renamed, header, &when),
         };
+        let (from, to) = match header.task {
+            Task::Sync => ("Left", "Right"),
+            _ => ("From", "To"),
+        };
         let mut text = format!(
-            "{what} was interrupted.\n\nFrom: {}\nTo: {}\nStarted: {}\nSteps done: {} of {}",
+            "{what} was interrupted.\n\n{from}: {}\n{to}: {}\nStarted: {}\nSteps done: {} of {}",
             header.from.display(),
             header.to.display(),
             when(header.started),
@@ -427,6 +437,15 @@ impl Interrupted {
                     target.display()
                 )
             }
+            "recycle" => format!(
+                "This was being moved to the Recycle Bin, and is {}:\n{}",
+                if there(target) {
+                    "still there"
+                } else {
+                    "gone now"
+                },
+                target.display()
+            ),
             _ => format!("The last folder was:\n{}", target.display()),
         }
     }
@@ -507,6 +526,40 @@ mod tests {
 
     fn when(_: SystemTime) -> String {
         "today".to_owned()
+    }
+
+    #[test]
+    fn a_synchronization_cut_short_names_both_sides_and_the_deletion() {
+        let t = Temp::new("sync");
+        let record = Record {
+            task: Task::Sync,
+            ..t.record()
+        };
+        let target = t.0.join("dst").join("gone");
+        let mut journal = Journal::create(&record, "cd-1", 2).unwrap();
+        let step = Step::Recycle {
+            target: target.clone(),
+            kind: crate::plan::NodeKind::File,
+            stamp: Stamp {
+                size: 1,
+                modified: None,
+            },
+            inside: Vec::new(),
+        };
+        journal.begin(0, &step).unwrap();
+        drop(journal);
+        let found = interrupted(&record.dir);
+        assert_eq!(found[0].header.as_ref().unwrap().task, Task::Sync);
+        let text = found[0].text(&[], when);
+        for part in [
+            "Synchronizing was interrupted",
+            "Left: ",
+            "Right: ",
+            "Recycle Bin, and is gone now",
+            &target.display().to_string(),
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
     }
 
     #[test]

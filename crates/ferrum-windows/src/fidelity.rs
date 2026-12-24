@@ -256,6 +256,16 @@ pub fn identity(path: &Path) -> io::Result<(u32, Option<FileId>)> {
     }
 }
 
+/// Tells a folder from others: its real path, and the volume, since another
+/// disk may get the same drive letter.
+pub fn place(folder: &Path) -> String {
+    let real = folder.canonicalize();
+    let path = real.as_deref().unwrap_or(folder).display().to_string();
+    let volume = identity(folder).ok().and_then(|(_, id)| id);
+    let volume = volume.map_or(0, |(volume, _)| volume);
+    format!("{volume:x} {}", path.to_lowercase())
+}
+
 /// Makes an open, empty file sparse.
 pub fn set_sparse(file: &File) -> io::Result<()> {
     let mut returned = 0;

@@ -1,0 +1,111 @@
+FERRUM NAVIGATOR - SHORTCUTS
+
+The third column is the name of the command in the settings file, where a
+shortcut can be changed (Options > Edit settings file, then Options > Reload
+settings):
+
+    key.copy=F5, Ctrl+Shift+C
+    key.new_folder=
+
+The first line gives a command two shortcuts, the second one leaves a command
+without any. The menus always show the first shortcut in effect.
+
+
+COMMANDS
+
+Keys                    Command                                 Name
+
+Enter                   Open a folder, an archive or a file     open
+Backspace               Go to the parent folder                 parent
+Tab                     Go to the other panel                   switch_panel
+Ctrl+L                  Type a path to go to                    edit_path
+Alt+F1                  Choose the drive of the left panel      drive_left
+Alt+F2                  Choose the drive of the right panel     drive_right
+Alt+Left                Back                                    back
+Alt+Right               Forward                                 forward
+Alt+Down                List of folders visited                 history
+Ctrl+R                  Read the folder again                   refresh
+
+Ctrl+T                  New tab                                 new_tab
+Ctrl+W                  Close the tab                           close_tab
+Ctrl+Tab                Next tab                                next_tab
+Ctrl+Shift+Tab          Previous tab                            previous_tab
+
+Insert                  Mark, and go to the next item           toggle_mark
+Num+                    Mark by mask                            mark_mask
+Num-                    Unmark by mask                          unmark_mask
+Num*                    Invert the marks of files               invert_marks
+Shift+Num*              Invert the marks of folders too         invert_marks_all
+Ctrl+S                  Quick filter                            filter
+
+Ctrl+F3                 Sort by name                            sort_name
+Ctrl+F4                 Sort by extension                       sort_extension
+Ctrl+F5                 Sort by date                            sort_modified
+Ctrl+F6                 Sort by size                            sort_size
+Ctrl+B                  Branch view: all files below, and back  branch_view
+Ctrl+Shift+B            Branch view with depth and exclusions   branch_options
+
+F3                      View                                    view
+F4                      Edit                                    edit
+F5                      Copy                                    copy
+F6                      Move                                    move
+F7                      New folder                              new_folder
+F8, Delete              Move to the Recycle Bin                 delete
+Shift+F8, Shift+Delete  Delete permanently                      delete_permanently
+Shift+F6                Rename                                  rename
+Ctrl+M                  Rename many items by rules              multi_rename
+Alt+F5                  Pack into a ZIP archive                 pack
+Alt+F9                  Unpack archives                         unpack
+
+Alt+F7                  Find files                              find_files
+Shift+F2                Compare the panels, mark differences    compare
+Ctrl+F2                 The same, by contents                   compare_contents
+Ctrl+Shift+S            Synchronize two folder trees            synchronize
+Shift+F10, Menu         Explorer's menu for the marked items    context_menu
+Alt+F4                  Exit                                    exit
+
+
+FIXED KEYS
+
+In the panels
+  Up, Down, PageUp, PageDown, Home, End   Move the cursor
+  Letters and digits                      Jump to the first matching name
+  Esc                                     Stop what is running; drop the filter
+  F10                                     Menu bar
+
+Commands work on the marked items, or on the one under the cursor when
+nothing is marked.
+
+In the viewer (F3)
+  H or 3, 1       Hexadecimal, text
+  W               Wrap long lines
+  E               Next text encoding
+  F7, Ctrl+F      Find
+  F3, Shift+F3    Next, previous match
+  Esc             Stop the search; close
+
+In the windows for finding, renaming and synchronizing
+  Alt+letter      The field or button with that letter underlined
+  Enter           Start; in the list of found files, go to the file
+  F3              View the selected file (finding, synchronizing)
+  Shift+F3        View the right one of the two files (synchronizing)
+  F4              Edit the selected file (finding)
+  Del, Ctrl+A     Propose to delete, select all (synchronizing)
+  Esc             Stop what is running; close
+
+
+MASKS
+
+  *.jpg;*.png     Several patterns
+  *.*|*.bak       Everything but what follows the |
+  src\            A pattern that ends in \ is for folders
+
+
+RULES FOR RENAMING MANY ITEMS (Ctrl+M)
+
+  [N] [E] [P]     Name, extension, name of the parent folder
+  [N2-5]          Characters 2 to 5 of the name
+  [C]             Counter; [C:3] with three digits, [C10+5:3] from 10 in
+                  steps of 5
+  [Y] [M] [D]     Year, month and day of the last change
+  [[ ]]           The brackets themselves

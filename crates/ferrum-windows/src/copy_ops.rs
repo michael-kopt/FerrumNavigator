@@ -214,6 +214,10 @@ impl FileOps for WindowsOps {
         fidelity::identity(path)
     }
 
+    fn recycle(&self, path: &Path) -> io::Result<()> {
+        crate::shell_ops::recycle(path)
+    }
+
     fn case_sensitive(&self, dir: &Path) -> bool {
         fidelity::case_sensitive(dir)
     }

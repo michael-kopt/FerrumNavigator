@@ -66,6 +66,22 @@ impl Mask {
         self.include.is_empty()
     }
 
+    /// For lists of files with their folders: whether an item stays. Files
+    /// must match an include pattern, if there are any; folders only must
+    /// not be excluded.
+    pub fn keeps(&self, name: &str, is_dir: bool) -> bool {
+        let name: Vec<char> = name.to_lowercase().chars().collect();
+        let mut files = self.include.iter().filter(|p| !p.folders).peekable();
+        (is_dir || files.peek().is_none() || files.any(|p| p.matches(&name, false)))
+            && !self.exclude.iter().any(|p| p.matches(&name, is_dir))
+    }
+
+    /// Whether [`Mask::keeps`] takes only files with certain names.
+    pub fn limits_files(&self) -> bool {
+        let mut files = self.include.iter().filter(|p| !p.folders).peekable();
+        files.peek().is_some() && !files.any(|p| p.chars == ['*'])
+    }
+
     /// Whether any include pattern names folders (ends in `\`).
     pub fn has_folder_patterns(&self) -> bool {
         self.include.iter().any(|p| p.folders)
@@ -200,6 +216,19 @@ mod tests {
         assert!(!mask.matches_name("~lock.txt", false));
         assert!(Mask::parse("").is_empty());
         assert!(Mask::parse(" ; ").is_empty());
+    }
+
+    #[test]
+    fn keeps_leaves_folders_in_unless_they_are_excluded() {
+        let mask = Mask::parse("*.txt|old*;.git\\");
+        assert!(mask.keeps("a.TXT", false) && !mask.keeps("a.rs", false));
+        assert!(!mask.keeps("old.txt", false) && mask.keeps("old", true));
+        assert!(mask.keeps("src", true) && !mask.keeps(".git", true));
+        assert!(mask.limits_files());
+        for all in ["", "|*.bak", "*.*", "*.txt;*"] {
+            let mask = Mask::parse(all);
+            assert!(mask.keeps("x", false) && !mask.limits_files(), "{all}");
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@
 
 pub mod archive;
 pub mod branch;
+pub mod compare;
 pub mod entry;
 pub mod fileops;
 pub mod icon_kind;
@@ -31,9 +32,13 @@ pub mod search;
 pub mod settings;
 mod seven;
 pub mod sort;
+pub mod sync;
+pub mod sync_memory;
+pub mod sync_plan;
 mod tar;
 pub mod text;
 mod unzip;
+pub mod update;
 pub mod viewer;
 pub mod zip;
 
@@ -51,7 +56,7 @@ pub const APP_NAME: &str = "Ferrum Navigator";
 /// Version of the core, taken from the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Title for the main window, e.g. `Ferrum Navigator 0.1.0`.
+/// Title for the main window, e.g. `Ferrum Navigator 1.0.0`.
 pub fn main_window_title() -> String {
     format!("{APP_NAME} {VERSION}")
 }

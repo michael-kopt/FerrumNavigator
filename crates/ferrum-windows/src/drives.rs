@@ -1,5 +1,7 @@
 //! The drives offered by Alt+F1 / Alt+F2.
 
+use std::path::Path;
+
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::core::HSTRING;
 
@@ -61,6 +63,17 @@ pub fn list() -> Vec<Drive> {
         .collect()
 }
 
+/// Whether `path` is on a share or a network drive. Does not ask the server.
+pub fn is_remote(path: &Path) -> bool {
+    match ferrum_core::location::drive_letter(path) {
+        // SAFETY: the root is a valid NUL-terminated string.
+        Some(letter) => unsafe {
+            GetDriveTypeW(&HSTRING::from(format!("{letter}:\\"))) == DRIVE_REMOTE
+        },
+        None => path.to_string_lossy().starts_with(r"\\"),
+    }
+}
+
 fn volume_label(root: &HSTRING) -> Option<String> {
     let mut name = [0u16; 261];
     // SAFETY: `root` is NUL-terminated; the buffer length is passed by slice.
@@ -73,6 +86,13 @@ fn volume_label(root: &HSTRING) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shares_are_remote_and_the_system_drive_is_not() {
+        assert!(is_remote(Path::new(r"\\server\share\folder")));
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        assert!(!is_remote(Path::new(&format!("{system}\\Windows"))));
+    }
 
     #[test]
     fn the_system_drive_is_listed_with_its_mnemonic() {

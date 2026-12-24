@@ -37,6 +37,13 @@ pub struct Settings {
     /// Unpacking more than this many GB, or files, asks first.
     pub unpack_ask_gb: u64,
     pub unpack_ask_files: u64,
+    /// Dates this many seconds apart count as the same when comparing.
+    pub compare_seconds: u64,
+    /// Ask at the start, once a day, whether there is a newer version.
+    pub update_check: bool,
+    /// When that was last done, in seconds since 1970, and the version found.
+    pub update_checked: u64,
+    pub update_found: String,
     /// What the branch view lists (see [`crate::BranchOptions`]).
     pub branch: String,
     /// Saved rules of the multi-rename window.
@@ -74,6 +81,10 @@ impl Default for Settings {
             winrar: String::new(),
             unpack_ask_gb: 10,
             unpack_ask_files: 100_000,
+            compare_seconds: 2,
+            update_check: false,
+            update_checked: 0,
+            update_found: String::new(),
             branch: String::new(),
             rename_presets: Vec::new(),
             keys: Vec::new(),
@@ -171,6 +182,13 @@ impl Settings {
             "unpack_ask_files" => {
                 self.unpack_ask_files = value.parse().unwrap_or(self.unpack_ask_files);
             }
+            "compare_seconds" => {
+                self.compare_seconds = value.parse().unwrap_or(self.compare_seconds);
+            }
+            // Only a clear yes: it goes to the network.
+            "update_check" => self.update_check = value == "1",
+            "update_checked" => self.update_checked = value.parse().unwrap_or(0),
+            "update_found" => value.clone_into(&mut self.update_found),
             "branch" => value.clone_into(&mut self.branch),
             "rename_preset" => self.rename_presets.extend(Preset::parse(value)),
             "color" => self.extension_colors.extend(parse_extension_color(value)),
@@ -227,6 +245,10 @@ impl Settings {
         text.push_str(&format!("winrar={}\n", self.winrar));
         text.push_str(&format!("unpack_ask_gb={}\n", self.unpack_ask_gb));
         text.push_str(&format!("unpack_ask_files={}\n", self.unpack_ask_files));
+        text.push_str(&format!("compare_seconds={}\n", self.compare_seconds));
+        text.push_str(&format!("update_check={}\n", u8::from(self.update_check)));
+        text.push_str(&format!("update_checked={}\n", self.update_checked));
+        text.push_str(&format!("update_found={}\n", self.update_found));
         text.push_str(&format!("branch={}\n", self.branch));
         for preset in &self.rename_presets {
             text.push_str(&format!("rename_preset={}\n", preset.to_line()));
@@ -505,6 +527,7 @@ mod tests {
         settings.winrar = r"D:\Some Folder\WinRAR\".into();
         settings.unpack_ask_gb = 3;
         settings.unpack_ask_files = 7;
+        settings.compare_seconds = 3601;
         settings.editor = r#""C:\Program Files\Notepad++\notepad++.exe" -n1 "%1""#.into();
         settings.keys = vec![
             ("edit_path".into(), "Alt+D, Ctrl+L".into()),

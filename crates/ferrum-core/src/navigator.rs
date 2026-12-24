@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::branch::{BranchOptions, Found, Listing, after_rename, relative_to};
+use crate::compare::{Comparison, Listed};
 use crate::loader::{Enumerator, LoadEvent, Loader, Side, Waker, Watcher};
 use crate::location;
 use crate::mask::Mask;
@@ -607,6 +608,68 @@ impl Navigator {
         effects
     }
 
+    /// What the two panels show, to compare it; or why it cannot be.
+    pub fn compared(&self) -> Result<[Listed; 2], String> {
+        let [left, right] = &self.panels;
+        for panel in [left, right] {
+            match panel.state() {
+                LoadState::Complete => {}
+                LoadState::Loading => {
+                    return Err("A panel is still being read. Compare when it is done.".into());
+                }
+                LoadState::Stopped => {
+                    return Err("A branch view was stopped before it was complete.".into());
+                }
+                LoadState::Idle | LoadState::Failed(_) => {
+                    return Err("Both panels must show a folder.".into());
+                }
+            }
+            if matches!(panel.branch(), Some(Listing::Found(_))) {
+                return Err("Search results cannot be compared, only folders.".into());
+            }
+        }
+        if left.branch() != right.branch() {
+            return Err(
+                "To compare branch views, open one with the same options in both panels.".into(),
+            );
+        }
+        let (Some(l), Some(r)) = (left.location(), right.location()) else {
+            return Err("Both panels must show a folder.".into());
+        };
+        if relative_to(l, r).is_some_and(|rest| rest.as_os_str().is_empty()) {
+            return Err("Both panels show the same folder.".into());
+        }
+        Ok([(left, l), (right, r)].map(|(panel, root)| Listed {
+            root: root.to_path_buf(),
+            items: panel.compare_items(),
+            in_archive: panel.in_archive(),
+            gaps: panel.scan().is_some_and(|scan| scan.unreadable > 0),
+        }))
+    }
+
+    /// Marks what a comparison of `sides` found. Returns also how many
+    /// items the quick filters hide. `None` when the panels do not show the
+    /// same any more.
+    pub fn mark_compared(
+        &mut self,
+        sides: [Listed; 2],
+        found: &Comparison,
+    ) -> Option<(Effects, usize)> {
+        let now = self.compared().ok()?;
+        if !sides.into_iter().zip(now).all(|(a, b)| a.same_as(b)) {
+            return None;
+        }
+        let mut effects = Effects::default();
+        let mut hidden = 0;
+        for side in [Side::Left, Side::Right] {
+            let marks = &found.marks[side.index()];
+            let (change, more) = self.panels[side.index()].mark_only(marks);
+            effects.panel(side).merge(change);
+            hidden += more;
+        }
+        Some((effects, hidden))
+    }
+
     /// Type-ahead in the active panel (see `Panel::jump_to_prefix`).
     pub fn jump_to_prefix(&mut self, prefix: &str, next: bool) -> Effects {
         let side = self.active;
@@ -1200,6 +1263,40 @@ mod tests {
             Some(Path::new("/docs"))
         );
     }
+    #[test]
+    fn a_comparison_marks_both_panels_unless_they_changed() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/".into(), None);
+        assert!(nav.compared().is_err(), "still loading");
+        nav.navigate(Side::Right, "/".into(), None);
+        settle(&mut nav, &rx);
+        assert!(nav.compared().unwrap_err().contains("same folder"));
+        nav.navigate(Side::Right, "/docs".into(), None);
+        settle(&mut nav, &rx);
+
+        let sides = nav.compared().unwrap();
+        let options = crate::compare::Options {
+            tolerance: Default::default(),
+            contents: false,
+        };
+        let go = Default::default();
+        let found =
+            crate::compare::compare(&sides, options, &crate::StdEnumerator, &go, &mut |_| {})
+                .unwrap();
+        nav.set_filter("readme");
+        let (effects, hidden) = nav.mark_compared(sides.clone(), &found).unwrap();
+        assert!(effects.panels[0].layout && effects.panels[1].layout);
+        assert_eq!(hidden, 1, "docs");
+        assert_eq!(nav.panel(Side::Left).target_names(), ["readme.txt"]);
+        assert_eq!(nav.panel(Side::Right).marked_rows().count(), 2);
+
+        nav.set_filter("");
+        assert_eq!(nav.panel(Side::Left).marked_rows().count(), 1);
+        nav.navigate(Side::Left, "/docs".into(), None);
+        settle(&mut nav, &rx);
+        assert!(nav.mark_compared(sides, &found).is_none());
+    }
+
     #[test]
     fn enter_and_backspace_restore_the_cursor() {
         let (mut nav, rx) = navigator();

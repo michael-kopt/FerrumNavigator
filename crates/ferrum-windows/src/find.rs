@@ -52,10 +52,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
+use crate::accessible;
 use crate::format;
 use crate::format::local_midnight;
 use crate::fs_enum::FindFileEnumerator;
 use crate::panel_view::Palette;
+use crate::probe;
 use crate::viewer;
 
 /// To the main window: lParam is a `Box<PathBuf>`; show that file in the
@@ -340,6 +342,7 @@ fn create(palette: Palette, separator: &str, main: HWND) -> Result<HWND> {
             ID_STATUS,
         ))?;
         drop(make);
+        accessible::name(list, "Files found");
 
         let extended = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
         SendMessageW(
@@ -471,12 +474,12 @@ extern "system" fn list_proc(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-fn set_text(hwnd: HWND, text: &str) {
+pub(crate) fn set_text(hwnd: HWND, text: &str) {
     // SAFETY: sets the text of a live window; the string outlives the call.
     let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(text)) };
 }
 
-fn get_text(hwnd: HWND) -> String {
+pub(crate) fn get_text(hwnd: HWND) -> String {
     // SAFETY: reads the text of a live window into a buffer of its length.
     unsafe {
         let len = GetWindowTextLengthW(hwnd).max(0) as usize;
@@ -486,7 +489,7 @@ fn get_text(hwnd: HWND) -> String {
     }
 }
 
-fn checked(hwnd: HWND) -> bool {
+pub(crate) fn checked(hwnd: HWND) -> bool {
     // SAFETY: asks a live check box for its state.
     unsafe { SendMessageW(hwnd, BM_GETCHECK, None, None) }.0 == 1
 }
@@ -741,7 +744,10 @@ impl Finder {
             self.warn(c.root, "Type the folder to search in.");
             return None;
         }
-        if let Some(missing) = roots.iter().find(|r| !r.is_absolute() || !r.is_dir()) {
+        if let Some(missing) = roots
+            .iter()
+            .find(|r| !r.is_absolute() || probe::is_no_folder(r))
+        {
             self.warn(
                 c.root,
                 &format!("This folder was not found:\n{}", missing.display()),

@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::entry::Entry;
 use crate::journal::{self, Journal, Record};
 use crate::loader::{Enumerator, Waker};
-use crate::plan::{NodeKind, Stamp, Step, Steps, Totals};
+use crate::plan::{Inside, NodeKind, Stamp, Step, Steps, Totals, kind_of};
 
 /// FAT keeps times to two seconds.
 const TIME_TOLERANCE: Duration = Duration::from_secs(2);
@@ -164,6 +165,13 @@ pub trait FileOps: Enumerator {
 
     /// Removes a link, not what it leads to.
     fn remove_link(&self, path: &Path) -> io::Result<()>;
+
+    /// Moves an item to the Recycle Bin, a link without what it leads to.
+    /// Never deletes for good unless the user agrees to that.
+    fn recycle(&self, path: &Path) -> io::Result<()> {
+        let _ = path;
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,6 +198,8 @@ pub enum JobError {
     /// The file to replace is not the one that was approved.
     TargetChanged,
     TargetExists,
+    /// The item to delete is not what it was, or for a folder, this in it.
+    DeleteChanged(Option<PathBuf>),
     Verify(&'static str),
     Io(io::ErrorKind, String),
 }
@@ -212,6 +222,16 @@ impl std::fmt::Display for JobError {
             JobError::SourceChanged => "The source changed after the operation was planned.",
             JobError::TargetChanged => "The file to replace changed after you approved it.",
             JobError::TargetExists => "Something with this name appeared at the destination.",
+            JobError::DeleteChanged(None) => {
+                "It changed after the comparison, so it was not deleted."
+            }
+            JobError::DeleteChanged(Some(inside)) => {
+                return write!(
+                    f,
+                    "Not deleted, because this in it is new or changed: {}",
+                    inside.display()
+                );
+            }
             JobError::Verify(what) => return write!(f, "The copy does not match: {what}."),
             JobError::Io(_, message) => message,
         })
@@ -275,7 +295,7 @@ impl Report {
     pub fn text(&self) -> String {
         const SHOWN: usize = 200;
         let done = &self.done;
-        let count = done.files + done.links + done.renames;
+        let count = done.files + done.links + done.renames + done.recycled;
         let mut text = format!(
             "{} {} done{}.",
             count,
@@ -554,7 +574,7 @@ impl<'a> Runner<'a> {
                 | Step::Rename { source, .. }
                 | Step::FinishFolder { source, .. }
                 | Step::RemoveFolder { source } => (source, 0),
-                Step::MakeFolder { target, .. } => (target, 0),
+                Step::MakeFolder { target, .. } | Step::Recycle { target, .. } => (target, 0),
             };
             self.shared.lock().progress = Progress {
                 steps: index,
@@ -586,6 +606,7 @@ impl<'a> Runner<'a> {
     pub fn blocked(&self, step: &Step) -> bool {
         match step {
             Step::RemoveFolder { source } => self.unmoved.contains(source),
+            Step::Recycle { .. } => false,
             Step::MakeFolder { target, .. }
             | Step::CopyFile { target, .. }
             | Step::CopyLink { target, .. }
@@ -638,6 +659,7 @@ impl<'a> Runner<'a> {
                 | Step::Rename { source, target, .. }
                 | Step::FinishFolder { source, target } => (Some(source.clone()), target),
                 Step::RemoveFolder { source } => (Some(source.clone()), source),
+                Step::Recycle { target, .. } => (None, target),
             };
             let failure = Failure {
                 source,
@@ -789,6 +811,80 @@ impl<'a> Runner<'a> {
             Step::RemoveFolder { source } => {
                 let removed = self.ops.remove_folder(source).map_err(JobError::from);
                 self.keep_on_error(source, removed);
+            }
+            Step::Recycle {
+                target,
+                kind,
+                stamp,
+                inside,
+            } => self.recycle(target, *kind, *stamp, inside)?,
+        }
+        Ok(())
+    }
+
+    fn recycle(
+        &mut self,
+        target: &Path,
+        kind: NodeKind,
+        stamp: Stamp,
+        inside: &[Inside],
+    ) -> Result<(), Halt> {
+        let metadata = match real_metadata(target) {
+            Ok(metadata) => metadata,
+            // Someone else deleted it.
+            Err(JobError::SourceGone) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let changed = JobError::DeleteChanged(None);
+        let is_link = metadata.file_type().is_symlink();
+        match kind {
+            NodeKind::File => drop(self.check_file(target, Some(stamp), changed)?),
+            NodeKind::Link if is_link => {}
+            NodeKind::Folder if metadata.is_dir() && !is_link => {
+                self.check_inside(target, inside)?;
+            }
+            _ => return Err(changed.into()),
+        }
+        self.ops.recycle(target)?;
+        if real_metadata(target).is_ok() {
+            return Err(io::Error::other("It is still there.").into());
+        }
+        self.report.done.recycled += 1 + inside.len() as u64;
+        Ok(())
+    }
+
+    /// Whether a folder holds nothing but what is `known`. What is gone
+    /// meanwhile does not matter.
+    fn check_inside(&self, folder: &Path, known: &[Inside]) -> Result<(), Halt> {
+        let known: HashMap<&Path, &Inside> = known.iter().map(|i| (&*i.path, i)).collect();
+        let mut pending = vec![PathBuf::new()];
+        while let Some(below) = pending.pop() {
+            let dir = folder.join(&below);
+            let mut entries = Vec::new();
+            self.ops.enumerate(&dir, &mut |entry| {
+                entries.push(entry);
+                if self.shared.cancelled() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })?;
+            if self.shared.cancelled() {
+                return Err(Halt::Cancelled);
+            }
+            for entry in entries {
+                let path = below.join(entry.name());
+                let changed = || JobError::DeleteChanged(Some(path.clone()));
+                let kind = kind_of(&dir, &entry)?;
+                let then = known.get(&*path).filter(|i| i.kind == kind);
+                let then = then.ok_or_else(changed)?;
+                match kind {
+                    NodeKind::File if Stamp::of(&entry) != then.stamp => {
+                        self.check_file(&folder.join(&path), Some(then.stamp), changed())?;
+                    }
+                    NodeKind::Folder => pending.push(path),
+                    _ => {}
+                }
             }
         }
         Ok(())
@@ -1080,7 +1176,6 @@ pub(crate) mod tests {
     use crate::plan::{Choice, Destination, Links, Operation, Planner, Request, Unpack};
     use std::ffi::{OsStr, OsString};
     use std::fs;
-    use std::ops::ControlFlow;
 
     type Hook = Box<dyn Fn(&str, &Path) -> io::Result<()> + Send + Sync>;
 
@@ -1180,6 +1275,14 @@ pub(crate) mod tests {
         }
         fn remove_link(&self, _path: &Path) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
+        }
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            (self.hook)("recycle", path)?;
+            if path.is_dir() {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_file(path)
+            }
         }
     }
 

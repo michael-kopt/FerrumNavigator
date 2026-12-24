@@ -593,6 +593,18 @@ impl Archive {
         self.find(inside).map(entry)
     }
 
+    /// The checksum the archive has for a file, when there is one.
+    pub(crate) fn known_crc(&self, member: &Member) -> io::Result<Option<u32>> {
+        if self.packed.is_some() {
+            return Ok(self.crc_of(member));
+        }
+        // These may have none, and then it says 0.
+        if member.encrypted || member.method == 99 {
+            return Err(crate::packed::encrypted());
+        }
+        Ok(Some(member.crc))
+    }
+
     /// The checksum of a file in another format, when there is one.
     pub(crate) fn crc_of(&self, member: &Member) -> Option<u32> {
         self.packed.as_ref()?.crc(member.order?)

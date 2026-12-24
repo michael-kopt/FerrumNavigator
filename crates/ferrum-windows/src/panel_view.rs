@@ -17,6 +17,7 @@ use std::collections::HashMap;
 
 use ferrum_core::{Entry, Panel, Row, Side, SortKey, ViewChange, text};
 
+use crate::accessible;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Graphics::Gdi::{
@@ -269,6 +270,7 @@ impl PanelView {
             TCS_FOCUSNEVER,
             6,
         )?;
+        accessible::name(path_edit, "Path");
         for hidden in [prompt_label, prompt, path_edit, tabs] {
             // SAFETY: hides a live child window until the prompt opens.
             let _ = unsafe { ShowWindow(hidden, SW_HIDE) };

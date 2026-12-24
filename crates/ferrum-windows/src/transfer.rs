@@ -10,7 +10,8 @@
 //!
 //! Until the job runs the main window is disabled, as under a dialog; after
 //! that the panels can be used. Short jobs never show progress. A rename
-//! starts at step 2 without a window, which appears only when needed.
+//! starts at step 2 without a window, which appears only when needed. So
+//! does a synchronization, which was reviewed in its own window.
 //!
 //! Threading contract: everything here runs on the UI thread. Workers leave
 //! a message in the mailbox and post `WM_APP_MAIL`; jobs post `WM_APP_JOB`.
@@ -32,6 +33,7 @@ use ferrum_core::plan::{
     self, Choice, Conflict, Destination, Links, NodeKind, Operation, Plan, PlanError, Planner,
     Refusal, Request, Steps, Unpack,
 };
+use ferrum_core::sync_plan;
 use ferrum_core::text::{group_digits, human_bytes};
 use ferrum_core::{Enumerator, Waker, fileops};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -68,11 +70,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
+use crate::accessible;
 use crate::copy_ops::{WindowsOps, same_volume};
 use crate::format;
 
 /// To the main window: lParam is a `Box<Finished>`.
 pub const WM_APP_TRANSFERRED: u32 = WM_APP + 40;
+/// To the window that called `synchronize`: it ended. wParam is one of
+/// the `SYNC_` values.
+pub const WM_APP_SYNCED: u32 = WM_APP + 71;
+/// Nothing was changed.
+pub const SYNC_NOT_RUN: usize = 0;
+pub const SYNC_DONE: usize = 1;
+/// Something was left out, failed or stopped.
+pub const SYNC_PARTLY: usize = 2;
 /// From a worker: the mailbox has something.
 const ONLY_ZIP: &str = "Files can only be put into ZIP archives, not into others.";
 const WM_APP_MAIL: u32 = WM_APP + 41;
@@ -280,6 +291,15 @@ enum Page {
 struct Transfer {
     hwnd: HWND,
     main: HWND,
+    /// The window it belongs to: the main window or, for a synchronization,
+    /// the one that shows the comparison.
+    owner: HWND,
+    /// This is a synchronization.
+    sync: bool,
+    /// The owner still has to be told how the synchronization ended.
+    untold: Cell<bool>,
+    /// Items were left out before it began.
+    left_out: Cell<bool>,
     separator: String,
     sources: Sources,
     /// Where the items go, for refreshing and the progress text.
@@ -376,7 +396,7 @@ pub fn temporary_question(job: &Interrupted) -> String {
 
 /// Asks where to copy or move `sources`, offering `suggested`.
 pub fn ask(main: HWND, separator: &str, sources: Sources, suggested: &str) -> Result<()> {
-    let transfer = create(main, separator, sources)?;
+    let transfer = create(main, main, separator, sources)?;
     set_text(transfer.control(ID_TARGET), suggested);
     // Contents scattered over a folder are hard to collect again.
     transfer.send(ID_OWN_FOLDER, BM_SETCHECK, 1, 0);
@@ -387,7 +407,48 @@ pub fn ask(main: HWND, separator: &str, sources: Sources, suggested: &str) -> Re
 
 /// Starts without asking, for a rename.
 pub fn start(main: HWND, separator: &str, sources: Sources, to: Destination) -> Result<()> {
-    create(main, separator, sources)?.begin(to, Links::Keep, None);
+    create(main, main, separator, sources)?.begin(to, Links::Keep, None);
+    Ok(())
+}
+
+/// Carries out a reviewed comparison for the window `owner`, which gets
+/// `WM_APP_SYNCED` afterwards.
+pub fn synchronize(main: HWND, owner: HWND, separator: &str, plan: sync_plan::Plan) -> Result<()> {
+    let [left, right] = plan.roots().clone();
+    let sources = Sources {
+        operation: Operation::Copy,
+        folder: left,
+        names: Vec::new(),
+        incomplete: false,
+        unpacking: None,
+        packing: None,
+    };
+    let transfer = create(main, owner, separator, sources)?;
+    set_text(transfer.hwnd, "Synchronize");
+    transfer.target.replace(right);
+    transfer.work(move || {
+        let ready = plan.steps();
+        if ready.left_out.is_empty() {
+            return Mail::Ready(Ok((ready.steps, None)));
+        }
+        let mut lines = String::new();
+        for (path, why) in ready.left_out.iter().take(REFUSALS) {
+            lines.push_str(&format!("\n{}: {why}", path.display()));
+        }
+        if ready.left_out.len() > REFUSALS {
+            let more = ready.left_out.len() - REFUSALS;
+            lines.push_str(&format!("\nand {more} more"));
+        }
+        let changed = "changed after the comparison";
+        Mail::Ready(if ready.steps.steps.is_empty() {
+            Err(format!("the folders {changed}.\n{lines}"))
+        } else {
+            let question = format!(
+                "Some folders {changed}. These items are left out:{lines}\n\nGo on with the rest?"
+            );
+            Ok((ready.steps, Some(question)))
+        })
+    });
     Ok(())
 }
 
@@ -435,7 +496,7 @@ fn each<T>(call: impl Fn(&Transfer) -> T) -> Vec<T> {
     open.into_iter().filter_map(transfer_of).map(call).collect()
 }
 
-fn create<'a>(main: HWND, separator: &str, sources: Sources) -> Result<&'a Transfer> {
+fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Result<&'a Transfer> {
     // SAFETY: a null module name returns the running executable's handle.
     let instance = unsafe { GetModuleHandleW(None)? };
     let title = match sources.operation {
@@ -456,7 +517,7 @@ fn create<'a>(main: HWND, separator: &str, sources: Sources) -> Result<&'a Trans
             0,
             0,
             0,
-            Some(main),
+            Some(owner),
             None,
             Some(instance.into()),
             None,
@@ -546,13 +607,24 @@ fn create<'a>(main: HWND, separator: &str, sources: Sources) -> Result<&'a Trans
                 Some(instance.into()),
                 None,
             )?;
+            match id {
+                ID_LIST => accessible::name(control, "Files in the way"),
+                ID_BAR => accessible::name(control, "Progress"),
+                ID_REPORT => accessible::name(control, "Report"),
+                _ => {}
+            }
             controls.push((id, control));
         }
         (hwnd, controls)
     };
+    let sync = owner != main;
     let transfer = Box::new(Transfer {
         hwnd,
         main,
+        owner,
+        sync,
+        untold: Cell::new(sync),
+        left_out: Cell::new(false),
         separator: separator.to_owned(),
         target: RefCell::new(sources.folder.clone()),
         sources,
@@ -658,14 +730,16 @@ fn describe(kind: NodeKind, stamp: plan::Stamp) -> String {
     }
 }
 
+/// How many left out items a question lists.
+const REFUSALS: usize = 8;
+
 fn refusals(refused: &[Refusal]) -> String {
-    const SHOWN: usize = 8;
     let mut text = String::new();
-    for refusal in refused.iter().take(SHOWN) {
+    for refusal in refused.iter().take(REFUSALS) {
         text.push_str(&format!("\n{}: {}", refusal.path.display(), refusal.reason));
     }
-    if refused.len() > SHOWN {
-        text.push_str(&format!("\nand {} more", refused.len() - SHOWN));
+    if refused.len() > REFUSALS {
+        text.push_str(&format!("\nand {} more", refused.len() - REFUSALS));
     }
     text
 }
@@ -777,11 +851,21 @@ impl Transfer {
         // SAFETY: calls on live windows of this thread.
         unsafe {
             if GetForegroundWindow() == self.hwnd {
-                let _ = SetForegroundWindow(self.main);
+                let _ = SetForegroundWindow(self.owner);
             }
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        self.tell(SYNC_NOT_RUN);
         post(self.hwnd.0 as usize, WM_APP_GONE);
+    }
+
+    /// Tells the owner, once, how the synchronization ended.
+    fn tell(&self, how: usize) {
+        if self.untold.replace(false) {
+            // SAFETY: posting to a destroyed window fails harmlessly.
+            let _ =
+                unsafe { PostMessageW(Some(self.owner), WM_APP_SYNCED, WPARAM(how), LPARAM(0)) };
+        }
     }
 
     fn set_modal(&self, on: bool) {
@@ -935,7 +1019,7 @@ impl Transfer {
             let owner = if IsWindowVisible(self.hwnd).as_bool() {
                 self.hwnd
             } else {
-                self.main
+                self.owner
             };
             MessageBoxW(
                 Some(owner),
@@ -1156,6 +1240,7 @@ impl Transfer {
             return self.close();
         }
         if let Ok((_, Some(question))) = &result {
+            self.left_out.set(self.sync);
             let go_on = self.ask(question);
             if !go_on || self.cancel.load(Ordering::Relaxed) {
                 return self.close();
@@ -1172,6 +1257,7 @@ impl Transfer {
                 dir: dir.clone(),
                 task: match into {
                     Some(_) => journal::Task::Pack,
+                    None if self.sync => journal::Task::Sync,
                     None => self.sources.operation.into(),
                 },
                 from: self.sources.folder.clone(),
@@ -1226,7 +1312,7 @@ impl Transfer {
         );
         self.guard.set(None);
         // SAFETY: reads which window has the input.
-        if unsafe { GetForegroundWindow() } == self.main {
+        if unsafe { GetForegroundWindow() } == self.owner {
             self.guard.set(Some(Instant::now()));
         }
         self.show(Page::Question);
@@ -1252,6 +1338,11 @@ impl Transfer {
                 Vec::new()
             },
             renamed: self.renamed.borrow_mut().take().filter(|_| clean),
+        });
+        self.tell(if report.is_clean() && !self.left_out.get() {
+            SYNC_DONE
+        } else {
+            SYNC_PARTLY
         });
         let nothing = report.done == Default::default();
         if report.is_clean() || (report.cancelled && nothing && report.leftovers.is_empty()) {
@@ -1329,6 +1420,11 @@ impl Transfer {
         };
         set_text(self.control(ID_DETAIL), &detail);
         if !self.cancel.load(Ordering::Relaxed) {
+            if self.sync {
+                // Items go both ways, or to the Recycle Bin.
+                let current = progress.current.display().to_string();
+                return set_text(self.control(ID_LABEL), &current);
+            }
             let name = progress.current.file_name().unwrap_or_default();
             set_text(
                 self.control(ID_LABEL),
@@ -1392,7 +1488,7 @@ impl Transfer {
         let first = self.control(first);
         self.last_focus.set(Some(first));
         // Progress must not take the keyboard from whoever has it.
-        let take = page != Page::Progress && (front == self.main || front == self.hwnd);
+        let take = page != Page::Progress && (front == self.owner || front == self.hwnd);
         // SAFETY: shows, raises and focuses this thread's live windows.
         unsafe {
             if take || page == Page::Ask {
@@ -1407,7 +1503,7 @@ impl Transfer {
                     // Working elsewhere: ask for attention instead.
                     let _ = FlashWindowEx(&FLASHWINFO {
                         cbSize: size_of::<FLASHWINFO>() as u32,
-                        hwnd: self.main,
+                        hwnd: self.owner,
                         dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
                         uCount: 3,
                         dwTimeout: 0,
@@ -1678,12 +1774,12 @@ impl Transfer {
         }
     }
 
-    /// Over the middle of the main window.
+    /// Over the middle of its owner.
     fn center(&self) {
         let (mut near, mut own) = (RECT::default(), RECT::default());
         // SAFETY: out-parameters for live windows of this thread.
         unsafe {
-            let _ = GetWindowRect(self.main, &mut near);
+            let _ = GetWindowRect(self.owner, &mut near);
             let _ = GetWindowRect(self.hwnd, &mut own);
             let x = near.left + (near.right - near.left - (own.right - own.left)) / 2;
             let y = near.top + (near.bottom - near.top - (own.bottom - own.top)) / 3;

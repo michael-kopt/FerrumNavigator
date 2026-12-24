@@ -10,7 +10,9 @@
 //! `FOF_NOCONFIRMATION` only skips the shell's own "are you sure", which
 //! the app has already asked.
 
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -19,10 +21,12 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::{PDOPS_RUNNING, PDOPSTATUS};
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING,
     FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink,
-    IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY,
+    IFileOperationProgressSink_Impl, IOperationsProgressDialog, IOperationsProgressDialog_Impl,
+    IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY, SPACTION,
     TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
@@ -43,6 +47,24 @@ pub enum Outcome {
     Failed(String),
 }
 
+/// The main window, which owns the shell's dialogs for `recycle`.
+static OWNER: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_owner(main: HWND) {
+    OWNER.store(main.0 as usize, Ordering::Relaxed);
+}
+
+/// Moves one item to the Recycle Bin and waits for it. For worker threads
+/// that do not use COM otherwise.
+pub fn recycle(path: &Path) -> io::Result<()> {
+    let owner = HWND(OWNER.load(Ordering::Relaxed) as *mut _);
+    match run(owner, &[path.to_path_buf()], DeleteMode::Recycle, true) {
+        Outcome::Done => Ok(()),
+        Outcome::Stopped => Err(io::Error::other("It was not deleted.")),
+        Outcome::Failed(message) => Err(io::Error::other(message)),
+    }
+}
+
 /// Deletes `paths` on a new thread; `done` runs on that thread afterwards.
 /// The shell's own dialogs (progress, errors, the permanent-delete warning)
 /// are owned by `owner`.
@@ -55,20 +77,21 @@ pub fn delete(
     let owner = owner.0 as usize;
     let spawned = thread::Builder::new()
         .name("shell-delete".to_owned())
-        .spawn(move || done(run(HWND(owner as *mut _), &paths, mode)));
+        .spawn(move || done(run(HWND(owner as *mut _), &paths, mode, false)));
     // A thread that cannot start deletes nothing; there is no one to tell
     // but the user, who sees the items stay.
     drop(spawned);
 }
 
-fn run(owner: HWND, paths: &[PathBuf], mode: DeleteMode) -> Outcome {
+/// `quiet`: the caller shows the progress. Warnings still come.
+fn run(owner: HWND, paths: &[PathBuf], mode: DeleteMode, quiet: bool) -> Outcome {
     // SAFETY: COM is initialised for this new thread and balanced below;
     // every interface is released before CoUninitialize.
     unsafe {
         if CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_err() {
             return Outcome::Failed("Could not start the shell.".to_owned());
         }
-        let outcome = perform(owner, paths, mode);
+        let outcome = perform(owner, paths, mode, quiet);
         CoUninitialize();
         outcome
     }
@@ -76,7 +99,7 @@ fn run(owner: HWND, paths: &[PathBuf], mode: DeleteMode) -> Outcome {
 
 /// # Safety
 /// COM must be initialised (STA) on this thread.
-unsafe fn perform(owner: HWND, paths: &[PathBuf], mode: DeleteMode) -> Outcome {
+unsafe fn perform(owner: HWND, paths: &[PathBuf], mode: DeleteMode, quiet: bool) -> Outcome {
     let flags = match mode {
         DeleteMode::Recycle => {
             FOF_NOCONFIRMATION.0 | FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0 | FOF_WANTNUKEWARNING.0
@@ -93,6 +116,10 @@ unsafe fn perform(owner: HWND, paths: &[PathBuf], mode: DeleteMode) -> Outcome {
             if mode == DeleteMode::Recycle {
                 let sink: IFileOperationProgressSink = Guard(refused.clone()).into();
                 operation.Advise(&sink)?;
+            }
+            if quiet {
+                let progress: IOperationsProgressDialog = NoProgress.into();
+                operation.SetProgressDialog(&progress)?;
             }
             for path in paths {
                 let item: IShellItem =
@@ -119,7 +146,74 @@ unsafe fn perform(owner: HWND, paths: &[PathBuf], mode: DeleteMode) -> Outcome {
     match result {
         Ok(false) => Outcome::Done,
         Ok(true) => Outcome::Stopped,
+        // The shell then says that the file does not exist.
+        Err(_) if paths.iter().any(|path| too_long_for_shell(path)) => Outcome::Failed(
+            "Windows cannot delete this here, because its path on the network is longer than \
+             260 characters.\n\nNothing was deleted. Give a folder above it a shorter name \
+             first."
+                .to_owned(),
+        ),
         Err(error) => Outcome::Failed(format!("Could not delete:\n{}", error.message())),
+    }
+}
+
+/// The shell takes long paths on a drive, but not on a share.
+fn too_long_for_shell(path: &Path) -> bool {
+    let text = path.as_os_str();
+    text.len() >= 260 && text.to_string_lossy().starts_with(r"\\")
+}
+
+/// Takes the place of the shell's progress window, which would come to the
+/// front for every item. Unlike `FOF_SILENT` it leaves everything else as it
+/// is, the warning before deleting for good above all.
+#[implement(IOperationsProgressDialog)]
+struct NoProgress;
+
+impl IOperationsProgressDialog_Impl for NoProgress_Impl {
+    fn StartProgressDialog(&self, _: HWND, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn StopProgressDialog(&self) -> Result<()> {
+        Ok(())
+    }
+    fn SetOperation(&self, _: SPACTION) -> Result<()> {
+        Ok(())
+    }
+    fn SetMode(&self, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> Result<()> {
+        Ok(())
+    }
+    fn UpdateLocations(
+        &self,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn GetMilliseconds(&self, elapsed: *mut u64, remaining: *mut u64) -> Result<()> {
+        for time in [elapsed, remaining] {
+            if !time.is_null() {
+                // SAFETY: the shell passes out-parameters that are valid for
+                // the call.
+                unsafe { *time = 0 };
+            }
+        }
+        Ok(())
+    }
+    fn GetOperationStatus(&self) -> Result<PDOPSTATUS> {
+        Ok(PDOPS_RUNNING)
     }
 }
 

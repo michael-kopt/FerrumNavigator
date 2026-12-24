@@ -342,6 +342,24 @@ pub enum Step {
     FinishFolder { source: PathBuf, target: PathBuf },
     /// Remove a moved folder, only if it is empty by now.
     RemoveFolder { source: PathBuf },
+    /// Move to the Recycle Bin, a folder with everything in it, but only if
+    /// it still is what the user agreed to delete.
+    Recycle {
+        target: PathBuf,
+        kind: NodeKind,
+        /// Matters for files only.
+        stamp: Stamp,
+        /// Everything in the folder, by the path below it.
+        inside: Vec<Inside>,
+    },
+}
+
+/// Something in a folder to delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inside {
+    pub path: PathBuf,
+    pub kind: NodeKind,
+    pub stamp: Stamp,
 }
 
 /// What a job is about to do, for progress and the summary.
@@ -356,6 +374,8 @@ pub struct Totals {
     pub bytes: u64,
     /// Conflicts resolved by leaving the item out.
     pub skipped: u64,
+    /// Items moved to the Recycle Bin, with those in folders.
+    pub recycled: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -439,7 +459,7 @@ fn real_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn kind_of(dir: &Path, entry: &Entry) -> io::Result<NodeKind> {
+pub(crate) fn kind_of(dir: &Path, entry: &Entry) -> io::Result<NodeKind> {
     // Not every reparse point is a link: cloud and deduplicated files have
     // one too, and read like ordinary files.
     if entry.attributes().reparse_point
@@ -1401,6 +1421,7 @@ mod tests {
                     ),
                     Step::FinishFolder { target, .. } => format!("finish {}", rel(target)),
                     Step::RemoveFolder { source } => format!("rmdir {}", rel(source)),
+                    Step::Recycle { target, .. } => format!("recycle {}", rel(target)),
                 })
                 .collect()
         }

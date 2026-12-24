@@ -15,10 +15,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ferrum_core::Enumerator;
 use ferrum_core::archive::Archives;
+use ferrum_core::compare::{self, Comparison, Listed};
 use ferrum_core::fileops::{self, NewFolder};
 use ferrum_core::journal::Interrupted;
 use ferrum_core::keymap::{Action, Chord, Keymap};
@@ -29,6 +30,7 @@ use ferrum_core::settings::{
     ExtensionColor, Loaded, SavedTab, Settings, SettingsFile, ThemeChoice, WindowPlacement,
     editor_command,
 };
+use ferrum_core::update::{self, Version};
 use ferrum_core::zip::Content;
 use ferrum_core::{
     BranchOptions, Command, Effects, Found, Navigator, Panel, Row, Side, SortKey, TabState,
@@ -70,10 +72,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetMenu,
     GetMessageTime, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTCLIENT,
     IDC_ARROW, IDC_SIZEWE, IDYES, IsIconic, IsZoomed, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR,
-    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_STRING, MSG,
-    MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_RESTORE, SW_SHOWDEFAULT,
-    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED,
+    MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_RESTORE,
+    SW_SHOWDEFAULT, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetMenu,
     SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage,
@@ -87,7 +89,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
-use crate::chrome::{self, FunctionStrip, MenuCommand};
+use crate::chrome::{self, FunctionStrip, MenuCommand, MenuState};
 use crate::copy_ops::WindowsOps;
 use crate::drives;
 use crate::drop_target::{self, Dropped};
@@ -96,10 +98,13 @@ use crate::fs_enum::FindFileEnumerator;
 use crate::icons::{IconCache, IconMode, WM_APP_ICONS, destroy_list};
 use crate::multi_rename;
 use crate::panel_view::{Palette, PanelView, Theme, column_sort_key};
+use crate::probe;
 use crate::shell;
 use crate::shell_items;
 use crate::shell_ops::{self, DeleteMode, Outcome};
+use crate::sync_window;
 use crate::transfer::{self, Finished, IntoArchive, Sources, Unpacking as FromArchive};
+use crate::update_check::{self, Checked, WM_APP_UPDATE};
 use crate::viewer::{self, Subject};
 use crate::watch::DirectoryWatcher;
 
@@ -114,10 +119,16 @@ const WM_APP_ERROR: u32 = WM_APP + 2;
 const WM_APP_DELETED: u32 = WM_APP + 4;
 /// lParam is a `Box<Unpacked>`.
 const WM_APP_UNPACKED: u32 = WM_APP + 5;
+/// lParam is a `Box<Compared>`.
+const WM_APP_COMPARED: u32 = WM_APP + 6;
+/// wParam is how much of the files was compared, in percent.
+const WM_APP_COMPARING: u32 = WM_APP + 7;
 
 /// Initial window size at 96 DPI.
 const INITIAL_WIDTH: i32 = 1200;
 const INITIAL_HEIGHT: i32 = 760;
+/// How often a running comparison says how far it is.
+const PROGRESS: Duration = Duration::from_millis(250);
 /// Splitter gap at 96 DPI.
 const SPLITTER: i32 = 6;
 /// Typed characters further apart than this start a new type-ahead prefix.
@@ -145,6 +156,7 @@ pub fn run() -> Result<u8> {
     viewer::register_class()?;
     find::register_class()?;
     multi_rename::register_class()?;
+    sync_window::register_class()?;
     transfer::register_class()?;
     let result = create_main_window(instance).and_then(|hwnd| {
         let file = settings_file();
@@ -225,16 +237,23 @@ fn settings_file() -> SettingsFile {
 }
 
 /// A saved location that no longer exists falls back to its nearest
-/// existing parent. Network paths are left alone: checking them can block,
-/// and a failed load says what is wrong.
+/// existing parent. Places on the network are left alone, so that a tab is
+/// not lost because a server is off: the panel then says what is wrong.
 fn existing_location(path: &Path) -> Option<PathBuf> {
-    if path.to_string_lossy().starts_with(r"\\") {
+    if drives::is_remote(path) {
         return Some(path.to_path_buf());
     }
-    if ferrum_core::archive::locate(path).is_some() {
-        return Some(path.to_path_buf());
-    }
-    path.ancestors().find(|p| p.is_dir()).map(Path::to_path_buf)
+    let saved = path.to_path_buf();
+    let found = probe::in_time(move || {
+        if ferrum_core::archive::locate(&saved).is_some() {
+            return Some(saved);
+        }
+        saved
+            .ancestors()
+            .find(|p| p.is_dir())
+            .map(Path::to_path_buf)
+    });
+    found.unwrap_or_else(|| Some(path.to_path_buf()))
 }
 
 struct App {
@@ -243,7 +262,12 @@ struct App {
     views: [PanelView; 2],
     archives: Arc<Archives>,
     /// A file in an archive being unpacked for the viewer.
-    unpacking: RefCell<Option<Unpacking>>,
+    unpacking: RefCell<Option<Background>>,
+    /// A check for a newer version runs, and the user waits for it.
+    updating: Cell<bool>,
+    update_asked: Cell<bool>,
+    /// The panels being compared.
+    comparing: RefCell<Option<Background>>,
     theme: RefCell<Theme>,
     dpi: Cell<u32>,
     split: Cell<f32>,
@@ -277,10 +301,17 @@ struct App {
 }
 
 /// Set `cancel` to stop.
-struct Unpacking {
+struct Background {
     side: Side,
     cancel: Arc<AtomicBool>,
 }
+
+type Compared = (
+    Arc<AtomicBool>,
+    [Listed; 2],
+    compare::Options,
+    std::io::Result<Comparison>,
+);
 
 /// The path of an unpacked file, and its content or what went wrong.
 type Unpacked = (Arc<AtomicBool>, PathBuf, std::io::Result<Content>);
@@ -296,6 +327,10 @@ struct Prefs {
     winrar: String,
     unpack_ask_gb: u64,
     unpack_ask_files: u64,
+    compare_seconds: u64,
+    update_check: bool,
+    update_checked: u64,
+    update_found: String,
     /// The branch view's options, as typed.
     branch: String,
     rename_presets: Vec<Preset>,
@@ -365,6 +400,9 @@ impl App {
             views,
             archives,
             unpacking: RefCell::new(None),
+            updating: Cell::default(),
+            update_asked: Cell::default(),
+            comparing: RefCell::new(None),
             theme: RefCell::new(theme),
             dpi: Cell::new(dpi),
             split: Cell::new(0.5),
@@ -534,6 +572,8 @@ impl App {
         let settings = self.settings.path();
         let dir = settings.parent().unwrap_or(settings).join("jobs");
         transfer::find_interrupted(self.hwnd, dir);
+        shell_ops::set_owner(self.hwnd);
+        self.check_when_due();
     }
 
     /// The session as it stands, for the settings file.
@@ -553,6 +593,15 @@ impl App {
             winrar: source.winrar,
             unpack_ask_gb: source.unpack_ask_gb,
             unpack_ask_files: source.unpack_ask_files,
+            compare_seconds: source.compare_seconds,
+            // Also when it was switched off in the file only.
+            update_check: if source.update_check == self.on_disk.borrow().update_check {
+                prefs.update_check
+            } else {
+                source.update_check
+            },
+            update_checked: prefs.update_checked,
+            update_found: prefs.update_found.clone(),
             branch: prefs.branch.clone(),
             rename_presets: prefs.rename_presets.clone(),
             ..Settings::default()
@@ -868,7 +917,7 @@ impl App {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.view(side)
             .show_message(&format!("Unpacking {name}\u{2026} (Esc stops)"));
-        self.unpacking.replace(Some(Unpacking {
+        self.unpacking.replace(Some(Background {
             side,
             cancel: cancel.clone(),
         }));
@@ -933,6 +982,110 @@ impl App {
         match content {
             Ok(content) => self.show_viewer(Subject::Member(path, Arc::new(content))),
             Err(error) => self.warn(&format!("Cannot view {}:\n{error}", path.display())),
+        }
+    }
+
+    /// Compares what the panels show on a thread, and then marks what
+    /// differs. Esc stops.
+    fn compare_panels(&self, side: Side, contents: bool) {
+        self.stop_comparing();
+        self.execute(Command::Activate(side));
+        let Ok(sides) = self.nav.try_borrow().map(|nav| nav.compared()) else {
+            return;
+        };
+        let sides = match sides {
+            Ok(sides) => sides,
+            Err(why) => return self.warn(&why),
+        };
+        let options = compare::Options {
+            tolerance: Duration::from_secs(self.prefs.borrow().compare_seconds),
+            contents,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.view(side)
+            .show_message("Comparing\u{2026} (Esc stops)");
+        self.comparing.replace(Some(Background {
+            side,
+            cancel: cancel.clone(),
+        }));
+        let archives = self.archives.clone();
+        let target = self.hwnd.0 as usize;
+        let started = std::thread::Builder::new()
+            .name("compare".to_owned())
+            .spawn(move || {
+                let mut told = Instant::now();
+                let found =
+                    compare::compare(&sides, options, &*archives, &cancel, &mut |percent| {
+                        if told.elapsed() < PROGRESS {
+                            return;
+                        }
+                        told = Instant::now();
+                        let main = Some(HWND(target as *mut _));
+                        let percent = WPARAM(usize::from(percent));
+                        // SAFETY: a plain message without pointers.
+                        let _ = unsafe { PostMessageW(main, WM_APP_COMPARING, percent, LPARAM(0)) };
+                    });
+                let compared: Compared = (cancel, sides, options, found);
+                let raw = Box::into_raw(Box::new(compared));
+                // SAFETY: on success the main window takes ownership of the
+                // box; on failure it is reclaimed here.
+                unsafe {
+                    let main = Some(HWND(target as *mut _));
+                    if PostMessageW(main, WM_APP_COMPARED, WPARAM(0), LPARAM(raw as isize)).is_err()
+                    {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+            });
+        if let Err(error) = started {
+            self.stop_comparing();
+            self.warn(&format!("Cannot compare the panels:\n{error}"));
+        }
+    }
+
+    /// Returns whether there was anything to stop.
+    fn stop_comparing(&self) -> bool {
+        let Some(comparing) = self.comparing.take() else {
+            return false;
+        };
+        comparing.cancel.store(true, Ordering::Relaxed);
+        self.restore_status(comparing.side);
+        true
+    }
+
+    fn on_compared(&self, (cancel, sides, options, found): Compared) {
+        // A stopped one may still arrive.
+        let current = self
+            .comparing
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(&c.cancel, &cancel));
+        if !current {
+            return;
+        }
+        self.stop_comparing();
+        let Ok(found) = found else {
+            return;
+        };
+        let marked = match self.nav.try_borrow_mut() {
+            Ok(mut nav) => nav.mark_compared(sides, &found),
+            Err(_) => None,
+        };
+        let Some((effects, hidden)) = marked else {
+            return self.warn(
+                "The panels changed while they were compared. Nothing was marked; compare again.",
+            );
+        };
+        self.apply(effects);
+        let text = found.text(options, hidden, &self.separator);
+        // SAFETY: owner and strings are valid for the call.
+        unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                &HSTRING::from(text),
+                &HSTRING::from(ferrum_core::APP_NAME),
+                MB_OK | MB_ICONINFORMATION,
+            );
         }
     }
 
@@ -1018,6 +1171,18 @@ impl App {
     }
 
     /// Asks a yes/no question; `risky` makes No the default.
+    fn inform(&self, message: &str) {
+        // SAFETY: owner and strings are valid for the call.
+        unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                &HSTRING::from(message),
+                &HSTRING::from(ferrum_core::APP_NAME),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+
     fn confirm(&self, message: &str, risky: bool) -> bool {
         let style = if risky {
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2
@@ -1474,7 +1639,7 @@ impl App {
             VK_HOME => Command::Home,
             VK_END => Command::End,
             VK_ESCAPE => {
-                if self.stop_unpacking() {
+                if self.stop_unpacking() || self.stop_comparing() {
                     return true;
                 }
                 self.execute(Command::Activate(side));
@@ -1603,6 +1768,30 @@ impl App {
             }
             A::Pack => {
                 self.pack_files(side);
+                return true;
+            }
+            A::Compare | A::CompareContents => {
+                self.compare_panels(side, action == A::CompareContents);
+                return true;
+            }
+            A::Synchronize => {
+                let folders = self.nav.try_borrow().ok().map(|nav| {
+                    [Side::Left, Side::Right].map(|side| {
+                        let location = nav.panel(side).location();
+                        location.map(Path::to_path_buf).unwrap_or_default()
+                    })
+                });
+                let tolerance = Duration::from_secs(self.prefs.borrow().compare_seconds);
+                let palette = self.theme.borrow().palette;
+                if let Some(folders) = folders {
+                    let settings = self.settings.path();
+                    let memory = settings.parent().unwrap_or(settings).join("sync");
+                    let separator = &self.separator;
+                    let archives = self.archives.clone();
+                    sync_window::open(
+                        folders, tolerance, palette, separator, memory, archives, self.hwnd,
+                    );
+                }
                 return true;
             }
             A::Unpack => {
@@ -1869,7 +2058,8 @@ impl App {
 
     /// Where a typed location leads: a folder, or a file's folder with the
     /// cursor on the file. `None` when nothing is there. Environment
-    /// variables such as `%USERPROFILE%` are expanded.
+    /// variables such as `%USERPROFILE%` are expanded. A place that does not
+    /// answer is taken for a folder: the panel then waits for it.
     fn resolve_typed_path(&self, side: Side, typed: &str) -> Option<(PathBuf, Option<OsString>)> {
         let typed = expand_environment(typed);
         let current = self
@@ -1878,15 +2068,18 @@ impl App {
             .ok()
             .and_then(|nav| nav.panel(side).location().map(Path::to_path_buf));
         let path = location::resolve_input(current.as_deref(), &typed)?;
-        if ferrum_core::archive::locate(&path).is_some() {
-            return Some((path, None));
-        }
-        let metadata = std::fs::metadata(&path).ok()?;
-        if metadata.is_dir() {
-            Some((path, None))
-        } else {
+        let asked = path.clone();
+        let is_file = probe::in_time(move || {
+            if ferrum_core::archive::locate(&asked).is_some() {
+                return Some(false);
+            }
+            std::fs::metadata(&asked).ok().map(|found| !found.is_dir())
+        });
+        if is_file.unwrap_or(Some(false))? {
             let name = path.file_name()?.to_os_string();
             Some((path.parent()?.to_path_buf(), Some(name)))
+        } else {
+            Some((path, None))
         }
     }
 
@@ -1960,10 +2153,10 @@ impl App {
             .map(|nav| nav.drive_target(side, letter))
             .unwrap_or_else(|_| location::drive_root(letter));
         // A remembered folder may be gone; fall back to the root.
-        let target = if target.is_dir() {
-            target
-        } else {
+        let target = if probe::is_no_folder(&target) {
             location::drive_root(letter)
+        } else {
+            target
         };
         self.execute(Command::Activate(side));
         self.edit_model(|nav| nav.navigate(side, target, None));
@@ -2177,7 +2370,15 @@ impl App {
                 ),
             );
         }
-        if let Ok(menu) = chrome::build_menu(&keymap, prefs.theme, prefs.function_keys) {
+        let newer = Version::parse(&prefs.update_found).filter(|version| version.is_newer());
+        let newer = newer.map(|version| version.to_string());
+        let state = MenuState {
+            theme: prefs.theme,
+            function_keys: prefs.function_keys,
+            update_check: prefs.update_check,
+            newer: newer.as_deref(),
+        };
+        if let Ok(menu) = chrome::build_menu(&keymap, state) {
             // SAFETY: the new bar replaces the old one, which is destroyed
             // after it is no longer attached.
             unsafe {
@@ -2210,6 +2411,15 @@ impl App {
                 drop(prefs);
                 self.apply_preferences();
             }
+            MenuCommand::ToggleUpdates => {
+                let mut prefs = self.prefs.borrow_mut();
+                prefs.update_check = !prefs.update_check;
+                drop(prefs);
+                self.apply_preferences();
+                self.check_when_due();
+            }
+            MenuCommand::CheckUpdates => self.check_for_update(true),
+            MenuCommand::ShowUpdate => self.show_update(),
             MenuCommand::EditSettings => {
                 // Save first, so the file shows this session; edits apply on
                 // Reload settings.
@@ -2234,8 +2444,12 @@ impl App {
                     prefs.winrar = file.winrar;
                     prefs.unpack_ask_gb = file.unpack_ask_gb;
                     prefs.unpack_ask_files = file.unpack_ask_files;
+                    prefs.compare_seconds = file.compare_seconds;
                     if file.theme != before.theme {
                         prefs.theme = file.theme;
+                    }
+                    if file.update_check != before.update_check {
+                        prefs.update_check = file.update_check;
                     }
                     if file.function_keys != before.function_keys {
                         prefs.function_keys = file.function_keys;
@@ -2257,6 +2471,67 @@ impl App {
             .map_or(self.views[0].list, |nav| self.view(nav.active()).list);
         // SAFETY: moves focus to a live list of this thread.
         let _ = unsafe { SetFocus(Some(list)) };
+    }
+
+    /// The check at the start, if it is wanted and a day has passed.
+    fn check_when_due(&self) {
+        let prefs = self.prefs.borrow();
+        let due = prefs.update_check && update::is_due(unix_now(), prefs.update_checked);
+        drop(prefs);
+        if due {
+            self.check_for_update(false);
+        }
+    }
+
+    fn check_for_update(&self, asked: bool) {
+        if self.updating.get() {
+            // The one that runs is then answered aloud.
+            self.update_asked.set(self.update_asked.get() || asked);
+            return;
+        }
+        self.update_asked.set(asked);
+        self.updating.set(update_check::start(self.hwnd, asked));
+    }
+
+    fn on_update_checked(&self, checked: Checked) {
+        self.updating.set(false);
+        let asked = checked.asked || self.update_asked.replace(false);
+        if let Ok(latest) = &checked.latest {
+            let mut prefs = self.prefs.borrow_mut();
+            prefs.update_checked = unix_now();
+            prefs.update_found = latest.map(|v| v.to_string()).unwrap_or_default();
+            drop(prefs);
+            self.apply_preferences();
+        }
+        if !asked {
+            // The menu bar shows a newer version; being offline is no news.
+            return;
+        }
+        match checked.latest {
+            Ok(Some(version)) if version.is_newer() => self.show_update(),
+            Ok(Some(_)) => self.inform(&format!(
+                "You have the latest version, {}.",
+                ferrum_core::VERSION
+            )),
+            Ok(None) => self.inform("No version has been published yet."),
+            Err(why) => self.warn(&format!("Could not look for a newer version:\n{why}")),
+        }
+    }
+
+    fn show_update(&self) {
+        let found = self.prefs.borrow().update_found.clone();
+        let question = format!(
+            "Version {found} is available. You have {}.\n\n\
+             Open the page with its notes and download in your browser? \
+             Nothing is downloaded or replaced by itself.",
+            ferrum_core::VERSION
+        );
+        if self.confirm(&question, false) {
+            let target = self.hwnd.0 as usize;
+            shell::open(PathBuf::from(update::page()), move |message| {
+                post_error(target, message)
+            });
+        }
     }
 
     fn refresh_theme(&self) {
@@ -2375,6 +2650,28 @@ impl App {
                 // lParam; ownership returns here.
                 let unpacked = unsafe { Box::from_raw(lparam.0 as *mut Unpacked) };
                 self.on_unpacked(*unpacked);
+                Some(LRESULT(0))
+            }
+            WM_APP_UPDATE => {
+                // SAFETY: posted only by `update_check`, which leaks the box
+                // into lParam; ownership returns here.
+                let checked = unsafe { Box::from_raw(lparam.0 as *mut Checked) };
+                self.on_update_checked(*checked);
+                Some(LRESULT(0))
+            }
+            WM_APP_COMPARED => {
+                // SAFETY: posted only by `compare_panels`, which leaks the
+                // box into lParam; ownership returns here.
+                let compared = unsafe { Box::from_raw(lparam.0 as *mut Compared) };
+                self.on_compared(*compared);
+                Some(LRESULT(0))
+            }
+            WM_APP_COMPARING => {
+                let side = self.comparing.borrow().as_ref().map(|c| c.side);
+                if let Some(side) = side {
+                    self.view(side)
+                        .show_message(&format!("Comparing contents: {}% (Esc stops)", wparam.0));
+                }
                 Some(LRESULT(0))
             }
             find::WM_APP_FEED => {
@@ -2512,6 +2809,7 @@ impl App {
             }
             WM_DESTROY => {
                 find::close();
+                sync_window::close();
                 multi_rename::close();
                 viewer::close_all();
                 self.save_settings();
@@ -2879,6 +3177,7 @@ fn message_loop() -> Result<u8> {
             0 => return Ok(u8::try_from(msg.wParam.0).unwrap_or(u8::MAX)),
             _ => {
                 if find::translate(&msg)
+                    || sync_window::translate(&msg)
                     || multi_rename::translate(&msg)
                     || transfer::translate(&msg)
                 {
@@ -2952,6 +3251,12 @@ fn merge_effects(into: &mut Effects, other: Effects) {
     }
 }
 
+/// Seconds since 1970.
+fn unix_now() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |time| time.as_secs())
+}
+
 impl From<&Settings> for Prefs {
     fn from(settings: &Settings) -> Self {
         Self {
@@ -2963,6 +3268,10 @@ impl From<&Settings> for Prefs {
             winrar: settings.winrar.clone(),
             unpack_ask_gb: settings.unpack_ask_gb,
             unpack_ask_files: settings.unpack_ask_files,
+            compare_seconds: settings.compare_seconds,
+            update_check: settings.update_check,
+            update_checked: settings.update_checked,
+            update_found: settings.update_found.clone(),
             branch: settings.branch.clone(),
             rename_presets: settings.rename_presets.clone(),
         }

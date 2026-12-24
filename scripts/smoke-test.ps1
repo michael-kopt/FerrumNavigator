@@ -1,9 +1,9 @@
 # M0 exit check: the staged executable opens a window and exits cleanly when closed.
-# Usage: .\scripts\smoke-test.ps1 [-Exe dist\fn.exe]
-param([string]$Exe = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\fn.exe'))
+# Usage: .\scripts\smoke-test.ps1 [-Exe <path to fn.exe>]
+param([string]$Exe = (Get-ChildItem (Join-Path (Split-Path -Parent $PSScriptRoot) "dist\fn-*-windows-x64\fn.exe") | Sort-Object LastWriteTime | Select-Object -Last 1))
 $ErrorActionPreference = 'Stop'
 
-if (-not (Test-Path $Exe)) { throw "Not found: $Exe (run scripts\package.ps1 first)" }
+if (-not $Exe -or -not (Test-Path $Exe)) { throw "Not found: $Exe (run scripts\package.ps1 first)" }
 
 $process = Start-Process -FilePath $Exe -PassThru
 try {
