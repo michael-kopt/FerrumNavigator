@@ -46,7 +46,8 @@ try {
     $sums | Set-Content "$stage\SHA256SUMS.txt" -Encoding ascii
     $zip = Join-Path $dist "$name.zip"
     Compress-Archive $stage $zip -Force
-    Sum (Get-Item $zip) | Set-Content "$zip.sha256" -Encoding ascii
+    # LF at the end, or sha256sum on other systems looks for a file "...zip\r".
+    "$(Sum (Get-Item $zip))`n" | Set-Content "$zip.sha256" -Encoding ascii -NoNewline
     Write-Host "Packed $zip ($([math]::Round((Get-Item $zip).Length / 1MB, 2)) MB)"
 }
 finally {

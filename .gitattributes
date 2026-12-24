@@ -3,3 +3,4 @@
 docs/*.txt text eol=crlf
 *.manifest text eol=crlf
 *.ttf binary
+*.png binary
