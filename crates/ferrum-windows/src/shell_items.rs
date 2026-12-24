@@ -247,6 +247,10 @@ mod tests {
             std::fs::write(root.join(folder).join("same.txt"), folder).unwrap();
         }
         std::fs::write(root.join("same.txt"), "not chosen").unwrap();
+        // The shell answers with long names and the case on the disk, however
+        // the temporary folder is spelled (`RUNNER~1`).
+        let real = std::fs::canonicalize(&root).unwrap();
+        let real = Path::new(real.to_str().unwrap().trim_start_matches(r"\\?\"));
         let names: Vec<OsString> = vec!["a\\same.txt".into(), "b\\same.txt".into()];
         // SAFETY: OLE is initialised on this thread for as long as the
         // objects live.
@@ -274,7 +278,7 @@ mod tests {
             OleUninitialize();
             dragged
         };
-        let expected: Vec<_> = names.iter().map(|name| root.join(name)).collect();
+        let expected: Vec<_> = names.iter().map(|name| real.join(name)).collect();
         let gone = expected.iter().all(|path| !path.exists());
         let kept = root.join("same.txt").exists();
         std::fs::remove_dir_all(&root).unwrap();
