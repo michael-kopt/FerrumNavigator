@@ -371,18 +371,11 @@ impl IconCache {
         }
     }
 
-    /// The image list index to paint for a row now. `highlight` is set for the cursor
-    /// bar. In the shell modes this asks for the real icon when it is not
+    /// The image list index to paint for a row now.
     /// known yet. `None` when icons are off.
-    pub fn icon(
-        &mut self,
-        side: Side,
-        location: Option<&Path>,
-        row: Row<'_>,
-        highlight: bool,
-    ) -> Option<i32> {
+    pub fn icon(&mut self, side: Side, location: Option<&Path>, row: Row<'_>) -> Option<i32> {
         self.list?;
-        let generic = glyphs::image_index(IconKind::for_row(row), is_link(row), highlight);
+        let generic = glyphs::image_index(IconKind::for_row(row), is_link(row));
         let (Some(worker), Row::Entry { entry, .. }) = (&self.worker, row) else {
             return Some(generic);
         };

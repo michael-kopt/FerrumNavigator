@@ -29,6 +29,8 @@ pub struct Settings {
     /// The font of the file lists, as `Name size`; see [`parse_font`].
     pub font: String,
     pub function_keys: bool,
+    /// Files that can be run come right after the folders.
+    pub programs_first: bool,
     /// `key.<action>=<chords>` overrides, in file order (see `keymap`).
     pub keys: Vec<(String, String)>,
     pub extension_colors: Vec<ExtensionColor>,
@@ -82,6 +84,7 @@ impl Default for Settings {
             theme: ThemeChoice::System,
             font: String::new(),
             function_keys: true,
+            programs_first: false,
             editor: String::new(),
             winrar: String::new(),
             unpack_ask_gb: 10,
@@ -181,6 +184,7 @@ impl Settings {
                 "1" => self.function_keys = true,
                 _ => {}
             },
+            "programs_first" => self.programs_first = value == "1",
             "font" => value.clone_into(&mut self.font),
             "editor" => value.clone_into(&mut self.editor),
             "winrar" => value.clone_into(&mut self.winrar),
@@ -251,6 +255,10 @@ impl Settings {
         });
         text.push_str(&format!("font={}\n", self.font));
         text.push_str(&format!("function_keys={}\n", u8::from(self.function_keys)));
+        text.push_str(&format!(
+            "programs_first={}\n",
+            u8::from(self.programs_first)
+        ));
         text.push_str(&format!("editor={}\n", self.editor));
         text.push_str(&format!("winrar={}\n", self.winrar));
         text.push_str(&format!("unpack_ask_gb={}\n", self.unpack_ask_gb));
@@ -548,6 +556,7 @@ mod tests {
         settings.theme = ThemeChoice::Dark;
         settings.font = "IBM Plex Mono 11".into();
         settings.function_keys = false;
+        settings.programs_first = true;
         settings.winrar = r"D:\Some Folder\WinRAR\".into();
         settings.unpack_ask_gb = 3;
         settings.unpack_ask_files = 7;

@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 
 use crate::entry::Entry;
+use crate::icon_kind::is_runnable;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -45,6 +46,19 @@ impl Sort {
                 descending: false,
             }
         }
+    }
+
+    /// As [`Sort::compare`], with the files that can be run between the folders
+    /// and the other files if `programs_first`. By folder, the folders stay
+    /// together.
+    pub fn compare_with(&self, programs_first: bool, a: &Entry, b: &Entry) -> Ordering {
+        if programs_first && self.key != SortKey::Folder && !a.is_dir() && !b.is_dir() {
+            let order = is_runnable(b.sort_ext()).cmp(&is_runnable(a.sort_ext()));
+            if order.is_ne() {
+                return order;
+            }
+        }
+        self.compare(a, b)
     }
 
     /// Total order: directories first, then the chosen key, then name, then
@@ -136,5 +150,25 @@ mod tests {
                 descending: false
             }
         );
+    }
+
+    #[test]
+    fn programs_come_right_after_folders_in_both_directions() {
+        let entries = [
+            entry("a.txt", EntryKind::File, 1),
+            entry("z.EXE", EntryKind::File, 2),
+            entry("docs", EntryKind::Directory, 0),
+            entry("build.ps1", EntryKind::File, 3),
+            entry("b.txt", EntryKind::File, 4),
+        ];
+        let names = |sort: Sort| {
+            let mut sorted: Vec<&Entry> = entries.iter().collect();
+            sorted.sort_by(|a, b| sort.compare_with(true, a, b));
+            let names = sorted.iter().map(|e| e.name().to_string_lossy());
+            names.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(names(Sort::default()), "docs build.ps1 z.EXE a.txt b.txt");
+        let descending = Sort::default().toggled(SortKey::Name);
+        assert_eq!(names(descending), "docs z.EXE build.ps1 b.txt a.txt");
     }
 }

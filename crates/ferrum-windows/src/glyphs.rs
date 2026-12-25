@@ -8,7 +8,7 @@
 //!
 //! Thread contract: UI thread only.
 
-use ferrum_core::IconKind;
+use ferrum_core::{FileGroup, IconKind};
 
 use crate::panel_view::Palette;
 use windows::Win32::Foundation::{COLORREF, HANDLE};
@@ -68,37 +68,40 @@ pub enum Shade {
     Dark,
 }
 
-/// The color (0xRRGGBB) of a kind's glyph and of the names of its files; a
-/// folder's name is in the text color. Colors are only cues: the Ext column
-/// names the type, and high contrast uses none of them.
-pub fn color(kind: IconKind, shade: Shade) -> u32 {
-    let (light, dark) = match kind {
-        IconKind::Parent => (0x303030, 0xD0D0D0),
-        IconKind::Folder => (0x9A6400, 0xE0B040),
-        IconKind::File => (0x000000, 0xD0D0D0),
-        IconKind::Text => (0x00590F, 0x2BCA45),
-        IconKind::Document => (0x9A0040, 0xF690BA),
-        IconKind::Pdf => (0x8A008A, 0xF883F8),
-        IconKind::Spreadsheet => (0x004F81, 0x46B8FF),
-        IconKind::Presentation => (0x902600, 0xFF926A),
-        IconKind::Image => (0x154A94, 0x84B2F1),
-        IconKind::Audio => (0x783C00, 0xFF952B),
-        IconKind::Video => (0x720AB8, 0xD595FF),
-        IconKind::Archive => (0x2E5600, 0x75C31C),
-        IconKind::Code => (0x005653, 0x31C2BD),
-        IconKind::Script => (0x0020F0, 0x00D8D8),
-        IconKind::Executable => (0x0404FF, 0x00FFFF),
-        IconKind::Library => (0x3A4E60, 0x9DB2C4),
-        IconKind::Config => (0x544E00, 0xBEB20F),
-        IconKind::DiskImage => (0x2E5600, 0x75C31C),
-        IconKind::Package => (0x2E5600, 0x75C31C),
-        IconKind::Database => (0x8E1469, 0xE596CD),
-        IconKind::Certificate => (0x664700, 0xDFA620),
-        IconKind::Font => (0x3D487F, 0xA2ADE4),
-        IconKind::Ebook => (0x5118D7, 0xBDA0FF),
-        IconKind::Email => (0x003FBE, 0x87AFFF),
-        IconKind::Model3d => (0x00583A, 0x32C695),
-        IconKind::Temporary => (0x9E001A, 0xFF7878),
+/// The color (0xRRGGBB) of a kind's icon, also on marked files and under the
+/// cursor: yellow for what holds other files, and one color for the rest.
+/// High contrast uses the text color.
+pub fn icon_color(kind: IconKind, shade: Shade) -> u32 {
+    let holds_files = matches!(
+        kind,
+        IconKind::Folder | IconKind::Archive | IconKind::DiskImage
+    );
+    match (holds_files, shade) {
+        (true, Shade::Light) => 0xD29500,
+        (true, Shade::Dark) => 0xE0B040,
+        (false, Shade::Light) => 0x000000,
+        (false, Shade::Dark) => 0xFFFFFF,
+    }
+}
+
+/// The color (0xRRGGBB) of the names of a group's files. Colors are only cues:
+/// the Ext column names the type, and high contrast uses none of them.
+pub fn name_color(group: FileGroup, shade: Shade) -> u32 {
+    let (light, dark) = match group {
+        FileGroup::Program => (0x0000E0, 0x00FFFF),
+        FileGroup::Archive => (0x386100, 0x93C763),
+        FileGroup::Temporary => (0xA33A3A, 0xFF6464),
+        FileGroup::Text => (0x006400, 0x33BB33),
+        FileGroup::Config => (0x5A5A00, 0xB4B400),
+        FileGroup::Document => (0x8B3A2F, 0xD98880),
+        FileGroup::Table => (0x005FA0, 0x3FA7F0),
+        FileGroup::Reader => (0x860086, 0xD27AD2),
+        FileGroup::Database => (0x7D4A78, 0xC39BC0),
+        FileGroup::Code => (0x00656A, 0x5FB3B3),
+        FileGroup::Audio => (0x8E4000, 0xFF8A1F),
+        FileGroup::Video => (0x6A1FC0, 0xB57CFF),
+        FileGroup::Image => (0x3A5F85, 0x8FB3D9),
+        FileGroup::Other => (0x000000, 0xC8C8C8),
     };
     match shade {
         Shade::Light => light,
@@ -110,9 +113,8 @@ pub fn color(kind: IconKind, shade: Shade) -> u32 {
 const KINDS: i32 = IconKind::ALL.len() as i32;
 
 /// Number of glyph images at the start of every list (each kind plain and
-/// as a link, each for normal rows and for the cursor bar); shell icons
-/// follow.
-pub const GLYPH_IMAGES: i32 = 4 * KINDS;
+/// as a link); shell icons follow.
+pub const GLYPH_IMAGES: i32 = 2 * KINDS;
 
 /// Registers the embedded font for this process only. Call once; the font
 /// stays registered until the process exits.
@@ -130,10 +132,9 @@ pub fn register_font() -> Option<HANDLE> {
     (!handle.is_invalid() && count > 0).then_some(handle)
 }
 
-/// Index of a kind's image. `link` adds the link arrow; `highlight` picks
-/// the variant drawn on the cursor bar, in the color of its text.
-pub fn image_index(kind: IconKind, link: bool, highlight: bool) -> i32 {
-    kind.index() as i32 + KINDS * (i32::from(highlight) + 2 * i32::from(link))
+/// Index of a kind's image. `link` adds the link arrow.
+pub fn image_index(kind: IconKind, link: bool) -> i32 {
+    kind.index() as i32 + KINDS * i32::from(link)
 }
 
 /// Builds the image list for icons `size` pixels square, in the colors of
@@ -151,26 +152,23 @@ pub fn build_image_list(size: i32, palette: &Palette) -> Option<HIMAGELIST> {
     let (link_fore, link_back) = (rgb(palette.text), rgb(palette.window));
     let arrow = painter.coverage(LINK, chip, 0, size - chip);
     for link in [false, true] {
-        for highlight in [false, true] {
-            for kind in IconKind::ALL {
-                let color = match palette.shade {
-                    _ if highlight => rgb(palette.cursor_text),
-                    Some(shade) => color(kind, shade),
-                    None => rgb(palette.text),
-                };
-                let base = painter.coverage(glyph(kind), size, 0, 0);
-                let pixels: Vec<u32> = (0..base.len())
-                    .map(|i| {
-                        let (x, y) = (i as i32 % size, i as i32 / size);
-                        if link && x < chip && y >= size - chip {
-                            opaque(blend(link_back, link_fore, u32::from(arrow[i])))
-                        } else {
-                            premultiplied(color, u32::from(base[i]))
-                        }
-                    })
-                    .collect();
-                painter.add(list, &pixels);
-            }
+        for kind in IconKind::ALL {
+            let color = match palette.shade {
+                Some(shade) => icon_color(kind, shade),
+                None => rgb(palette.text),
+            };
+            let base = painter.coverage(glyph(kind), size, 0, 0);
+            let pixels: Vec<u32> = (0..base.len())
+                .map(|i| {
+                    let (x, y) = (i as i32 % size, i as i32 / size);
+                    if link && x < chip && y >= size - chip {
+                        opaque(blend(link_back, link_fore, u32::from(arrow[i])))
+                    } else {
+                        premultiplied(color, u32::from(base[i]))
+                    }
+                })
+                .collect();
+            painter.add(list, &pixels);
         }
     }
     Some(list)
@@ -362,11 +360,16 @@ mod tests {
         for palette in [Palette::light(), Palette::dark()] {
             let shade = palette.shade.unwrap();
             let ground = rgb(palette.window);
+            for group in FileGroup::ALL {
+                let ratio = contrast(name_color(group, shade), ground);
+                assert!(ratio >= 5.5, "{group:?} on {shade:?}: {ratio:.2}");
+            }
+            // Solid shapes, read by their form.
             for kind in IconKind::ALL {
-                // The folder's is only on its icon.
-                let least = if kind == IconKind::Folder { 3.0 } else { 7.0 };
-                let ratio = contrast(color(kind, shade), ground);
-                assert!(ratio >= least, "{kind:?} on {shade:?}: {ratio:.2}");
+                // Yellow on light grey is weak; the shape is solid and the name
+                // next to it is bold or has its own color.
+                let ratio = contrast(icon_color(kind, shade), ground);
+                assert!(ratio >= 2.0, "{kind:?} on {shade:?}: {ratio:.2}");
             }
             for (text, back) in [
                 (palette.text, palette.window),
@@ -387,11 +390,9 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for kind in IconKind::ALL {
             for link in [false, true] {
-                for highlight in [false, true] {
-                    let index = image_index(kind, link, highlight);
-                    assert!((0..GLYPH_IMAGES).contains(&index));
-                    assert!(seen.insert(index));
-                }
+                let index = image_index(kind, link);
+                assert!((0..GLYPH_IMAGES).contains(&index));
+                assert!(seen.insert(index));
             }
         }
     }

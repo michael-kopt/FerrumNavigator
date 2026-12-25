@@ -171,6 +171,8 @@ pub struct Panel {
     /// totals and offered as targets.
     filter: Option<Filter>,
     sort: Sort,
+    /// Files that can be run come right after the folders.
+    programs_first: bool,
     request: RequestId,
     state: LoadState,
     totals: Totals,
@@ -202,6 +204,7 @@ impl Panel {
             deferred: Vec::new(),
             filter: None,
             sort: Sort::default(),
+            programs_first: false,
             request: 0,
             state: LoadState::Idle,
             totals: Totals::default(),
@@ -780,13 +783,15 @@ impl Panel {
 
     /// Rebuilds the view order from every visible entry and recounts.
     fn rebuild_order(&mut self) {
-        let sort = self.sort;
+        let (sort, programs) = (self.sort, self.programs_first);
         let mut order: Vec<u32> = (0..self.entries.len())
             .filter(|&i| self.visible(i))
             .map(|i| i as u32)
             .collect();
         let entries = &self.entries;
-        order.sort_by(|&a, &b| sort.compare(&entries[a as usize], &entries[b as usize]));
+        order.sort_by(|&a, &b| {
+            sort.compare_with(programs, &entries[a as usize], &entries[b as usize])
+        });
         self.order = order;
         self.recount();
     }
@@ -804,20 +809,22 @@ impl Panel {
     /// Sorts `entries[start..end]` and merges them into `order`. Linear in the
     /// panel size, so streaming batches never trigger a full re-sort.
     fn merge_new(&mut self, start: usize, end: usize) {
-        let sort = self.sort;
+        let (sort, programs) = (self.sort, self.programs_first);
         let entries = &self.entries;
         let mut fresh: Vec<u32> = (start..end)
             .filter(|&i| self.visible(i))
             .map(|i| i as u32)
             .collect();
-        fresh.sort_by(|&a, &b| sort.compare(&entries[a as usize], &entries[b as usize]));
+        fresh.sort_by(|&a, &b| {
+            sort.compare_with(programs, &entries[a as usize], &entries[b as usize])
+        });
 
         let mut merged = Vec::with_capacity(self.order.len() + fresh.len());
         let (mut i, mut j) = (0, 0);
         while i < self.order.len() && j < fresh.len() {
             let (a, b) = (self.order[i], fresh[j]);
             if sort
-                .compare(&entries[a as usize], &entries[b as usize])
+                .compare_with(programs, &entries[a as usize], &entries[b as usize])
                 .is_le()
             {
                 merged.push(a);
@@ -873,7 +880,22 @@ impl Panel {
     /// Insert: toggles the mark on the cursor entry and moves down one row.
     /// On the parent row it only moves.
     pub fn toggle_mark_and_advance(&mut self) -> ViewChange {
-        let row = self.cursor;
+        let mut change = self.toggle_mark(self.cursor);
+        change.merge(self.cursor_down(1));
+        change
+    }
+
+    /// Shows files that can be run right after the folders, or not.
+    pub fn set_programs_first(&mut self, on: bool) -> ViewChange {
+        if self.programs_first == on {
+            return ViewChange::default();
+        }
+        self.programs_first = on;
+        self.resort()
+    }
+
+    /// Toggles the mark of the entry in `row`; the cursor stays.
+    pub fn toggle_mark(&mut self, row: usize) -> ViewChange {
         let mut change = ViewChange::default();
         if let Some(index) = self.entry_index_at(row) {
             let now_marked = !self.marked[index];
@@ -882,18 +904,22 @@ impl Panel {
             change.marks.push(row);
             change.status = true;
         }
-        change.merge(self.cursor_down(1));
         change
     }
 
     pub fn set_sort(&mut self, key: SortKey) -> ViewChange {
+        self.sort = self.sort.toggled(key);
+        self.resort()
+    }
+
+    fn resort(&mut self) -> ViewChange {
         let started = Instant::now();
         let cursor_entry = self.entry_index_at(self.cursor);
-        self.sort = self.sort.toggled(key);
-        let sort = self.sort;
+        let (sort, programs) = (self.sort, self.programs_first);
         let entries = &self.entries;
-        self.order
-            .sort_by(|&a, &b| sort.compare(&entries[a as usize], &entries[b as usize]));
+        self.order.sort_by(|&a, &b| {
+            sort.compare_with(programs, &entries[a as usize], &entries[b as usize])
+        });
         let before = self.cursor;
         if let Some(index) = cursor_entry {
             self.cursor = self.row_of_entry(index).unwrap_or(0);

@@ -44,7 +44,7 @@ pub mod zip;
 
 pub use branch::{BranchOptions, Found, Listing, Scan};
 pub use entry::{Attributes, Entry, EntryKind};
-pub use icon_kind::IconKind;
+pub use icon_kind::{FileGroup, IconKind};
 pub use loader::{DirChange, Enumerator, Side, StdEnumerator, Waker, WatchGuard, Watcher};
 pub use navigator::{Command, Effects, History, Navigator, Place};
 pub use panel::{LoadState, Panel, Row, TabState, Totals, Update, ViewChange};

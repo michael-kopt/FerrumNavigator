@@ -28,6 +28,7 @@ const TOGGLE_UPDATES: u16 = 4006;
 const CHECK_UPDATES: u16 = 4007;
 const SHOW_UPDATE: u16 = 4008;
 const THEME_LIGHT: u16 = 4009;
+const PROGRAMS_FIRST: u16 = 4010;
 
 /// What a menu item or strip button asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +36,7 @@ pub enum MenuCommand {
     Action(Action),
     Theme(ThemeChoice),
     ToggleFunctionKeys,
+    ToggleProgramsFirst,
     EditSettings,
     ReloadSettings,
     /// Whether to look for a newer version at each start.
@@ -49,6 +51,7 @@ pub enum MenuCommand {
 pub struct MenuState<'a> {
     pub theme: ThemeChoice,
     pub function_keys: bool,
+    pub programs_first: bool,
     pub update_check: bool,
     /// A newer version, for an item of its own in the bar.
     pub newer: Option<&'a str>,
@@ -60,6 +63,7 @@ pub fn command_for(id: u16) -> Option<MenuCommand> {
         THEME_LIGHT => Some(MenuCommand::Theme(ThemeChoice::Light)),
         THEME_DARK => Some(MenuCommand::Theme(ThemeChoice::Dark)),
         TOGGLE_FUNCTION_KEYS => Some(MenuCommand::ToggleFunctionKeys),
+        PROGRAMS_FIRST => Some(MenuCommand::ToggleProgramsFirst),
         EDIT_SETTINGS => Some(MenuCommand::EditSettings),
         RELOAD_SETTINGS => Some(MenuCommand::ReloadSettings),
         TOGGLE_UPDATES => Some(MenuCommand::ToggleUpdates),
@@ -96,6 +100,7 @@ pub fn build_menu(keymap: &Keymap, state: MenuState) -> Result<HMENU> {
     let MenuState {
         theme,
         function_keys,
+        programs_first,
         update_check,
         newer,
     } = state;
@@ -171,6 +176,7 @@ pub fn build_menu(keymap: &Keymap, state: MenuState) -> Result<HMENU> {
                 Do(A::SortByExtension),
                 Do(A::SortByModified),
                 Do(A::SortBySize),
+                Choice(PROGRAMS_FIRST, "E&xecutable files on top", programs_first),
                 Separator,
                 Do(A::BranchView),
                 Do(A::BranchOptions),

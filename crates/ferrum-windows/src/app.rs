@@ -49,6 +49,7 @@ use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, RevokeDragDrop};
 use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
@@ -62,9 +63,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::DragDetect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY,
-    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetDoubleClickTime, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture,
+    SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::Shell::IContextMenu;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -72,21 +73,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetMenu,
     GetMessageTime, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTCLIENT,
-    IDC_ARROW, IDC_SIZEWE, IDYES, IsIconic, IsZoomed, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED,
-    MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
+    IDC_ARROW, IDC_SIZEWE, IDYES, IsIconic, IsZoomed, KillTimer, LoadCursorW, MB_DEFBUTTON2,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED,
+    MF_GRAYED, MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_RESTORE,
     SW_SHOWDEFAULT, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetMenu,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetMenu, SetTimer,
     SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage,
     UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
     WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_INITMENUPOPUP,
     WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
-    WM_SYSKEYDOWN, WM_THEMECHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NOTIFY,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -283,6 +285,10 @@ struct App {
     /// Set while a message about the prompt is up, so the prompt survives
     /// losing focus to it.
     prompt_held: Cell<bool>,
+    /// The right button is down: where, and on which row.
+    right_press: Cell<Option<(Side, Option<usize>, POINT)>>,
+    /// The name clicked last, for renaming in place.
+    clicked: RefCell<Option<Clicked>>,
     /// What the rename prompt renames, from when it opened.
     renaming: RefCell<Option<(PathBuf, OsString)>>,
     /// Exit as soon as the stopped jobs have ended.
@@ -301,6 +307,17 @@ struct App {
     on_disk: RefCell<Prefs>,
     strip: FunctionStrip,
 }
+
+/// Timers of the lists; their own have low numbers.
+const HOLD_TIMER: usize = 0xF401;
+const RENAME_TIMER: usize = 0xF402;
+/// The right button opens the menu when it is held this long.
+const HOLD_MS: u32 = 500;
+/// Clicks further apart than this are not one gesture.
+const SLOW_CLICK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A click on a name: the row and what was there, and when.
+type Clicked = ((Side, usize, OsString), Instant);
 
 /// Set `cancel` to stop.
 struct Background {
@@ -325,6 +342,7 @@ struct Prefs {
     /// The lists' font, as in the settings file.
     font: String,
     function_keys: bool,
+    programs_first: bool,
     keys: Vec<(String, String)>,
     extension_colors: Vec<ExtensionColor>,
     editor: String,
@@ -416,6 +434,8 @@ impl App {
             icons: RefCell::new(IconCache::new(IconMode::from_env(), hwnd)),
             prompt: Cell::new(None),
             prompt_held: Cell::new(false),
+            right_press: Cell::new(None),
+            clicked: RefCell::new(None),
             renaming: RefCell::new(None),
             closing: Cell::new(false),
             last_mask: RefCell::new("*.*".to_owned()),
@@ -592,6 +612,7 @@ impl App {
             theme: prefs.theme,
             font: source.font,
             function_keys: prefs.function_keys,
+            programs_first: prefs.programs_first,
             keys: source.keys,
             extension_colors: source.extension_colors,
             editor: source.editor,
@@ -792,19 +813,25 @@ impl App {
     /// Shows the Explorer context menu for the targets of `side`: at `at`
     /// (screen coordinates, from a right-click), or at the cursor row. A
     /// click on empty space, or no targets, gives the folder's own menu.
-    fn show_context_menu(&self, side: Side, at: Option<(POINT, bool)>) {
+    fn show_context_menu(&self, side: Side, at: Option<(POINT, Option<usize>)>) {
         if self.refused_in_archive(side, Action::ContextMenu) {
             return;
         }
         let Some((folder, names, row)) = self.nav.try_borrow().ok().and_then(|nav| {
             let panel = nav.panel(side);
             let folder = panel.location()?.to_path_buf();
-            Some((folder, panel.target_names(), panel.cursor()))
+            // The mouse means the item it points at, and the marked ones only
+            // if that is one of them.
+            let names = match at {
+                Some((_, Some(row))) => panel.drag_names(row),
+                Some((_, None)) => Vec::new(),
+                None => panel.target_names(),
+            };
+            Some((folder, names, panel.cursor()))
         }) else {
             return;
         };
-        let (point, on_item) = at.unwrap_or_else(|| (self.view(side).menu_point(row), true));
-        let names = if on_item { names } else { Vec::new() };
+        let point = at.map_or_else(|| self.view(side).menu_point(row), |(point, _)| point);
         let shown = shell_items::context_menu(self.hwnd, &folder, &names).and_then(|menu| {
             shell_items::track(self.hwnd, &menu, point, &folder, &self.shell_menu)
         });
@@ -822,14 +849,116 @@ impl App {
         let _ = unsafe { SetFocus(Some(self.view(side).list)) };
     }
 
-    /// Right-click in a list: the cursor moved to the row on button down.
-    fn on_right_click(&self, side: Side, lparam: LPARAM) {
+    /// The right button went down: a short click marks the item, holding the
+    /// button opens the menu.
+    fn on_right_down(&self, side: Side, lparam: LPARAM) {
         let (x, y) = point(lparam);
-        let on_item = self.view(side).hit_row(x, y).is_some();
-        let mut at = POINT { x, y };
+        let list = self.view(side).list;
+        let row = self.view(side).hit_row(x, y);
+        // SAFETY: captures the mouse and sets a timer on a live list of this
+        // thread; both end in `take_right_press`.
+        unsafe {
+            SetCapture(list);
+            if row.is_some() {
+                SetTimer(Some(list), HOLD_TIMER, HOLD_MS, None);
+            }
+        }
+        self.right_press.set(Some((side, row, POINT { x, y })));
+    }
+
+    /// Ends a press of the right button, if one is on.
+    fn take_right_press(&self) -> Option<(Side, Option<usize>, POINT)> {
+        let press = self.right_press.take()?;
+        // SAFETY: ends what `on_right_down` began.
+        unsafe {
+            let _ = KillTimer(Some(self.view(press.0).list), HOLD_TIMER);
+            let _ = ReleaseCapture();
+        }
+        Some(press)
+    }
+
+    fn on_right_up(&self) {
+        match self.take_right_press() {
+            Some((side, Some(row), _)) => {
+                self.execute(Command::Activate(side));
+                self.execute(Command::ToggleMark(row));
+            }
+            // Nothing to mark there: the folder's menu.
+            Some((side, None, at)) => self.menu_at(side, at, None),
+            None => {}
+        }
+    }
+
+    fn on_right_held(&self) {
+        if let Some((side, row, at)) = self.take_right_press() {
+            self.menu_at(side, at, row);
+        }
+    }
+
+    fn menu_at(&self, side: Side, mut at: POINT, row: Option<usize>) {
         // SAFETY: converts a point of a live list to screen coordinates.
         let _ = unsafe { ClientToScreen(self.view(side).list, &mut at) };
-        self.show_context_menu(side, Some((at, on_item)));
+        // Beside the pointer: letting the button go must not choose an item.
+        at.x += self.scale(2);
+        at.y += self.scale(2);
+        self.show_context_menu(side, Some((at, row)));
+    }
+
+    /// A click on `row` that was not a drag. The second one on the same name,
+    /// too late for a double click, renames in place; whether a double click
+    /// follows is known when the timer ends.
+    fn on_slow_click(&self, side: Side, lparam: LPARAM) {
+        let (x, y) = point(lparam);
+        let view = self.view(side);
+        let name = view
+            .hit_name(x, y)
+            .and_then(|row| Some((side, row, self.name_in_row(side, row)?)));
+        let before = self
+            .clicked
+            .replace(name.clone().map(|n| (n, Instant::now())));
+        if let (Some(name), Some((last, at))) = (name, before)
+            && name == last
+            && at.elapsed() < SLOW_CLICK
+        {
+            // SAFETY: sets a timer on a live list of this thread.
+            unsafe { SetTimer(Some(view.list), RENAME_TIMER, GetDoubleClickTime(), None) };
+        }
+    }
+
+    /// Forgets the clicks, on a double click or a key.
+    fn forget_clicks(&self, side: Side) {
+        if self.clicked.take().is_some() {
+            // SAFETY: a timer that is not set is no error.
+            let _ = unsafe { KillTimer(Some(self.view(side).list), RENAME_TIMER) };
+        }
+    }
+
+    fn name_in_row(&self, side: Side, row: usize) -> Option<OsString> {
+        let nav = self.nav.try_borrow().ok()?;
+        let panel = nav.panel(side);
+        if panel.in_archive() || panel.cursor() != row {
+            return None;
+        }
+        panel.cursor_name()
+    }
+
+    /// Renames in place, if the clicked item is still there.
+    fn on_rename_timer(&self, side: Side) {
+        let view = self.view(side);
+        // SAFETY: ends the timer of `on_slow_click`; reads the focus.
+        let focused = unsafe {
+            let _ = KillTimer(Some(view.list), RENAME_TIMER);
+            GetFocus() == view.list
+        };
+        let Some(((clicked, row, name), _)) = self.clicked.take() else {
+            return;
+        };
+        if focused && clicked == side && self.name_in_row(side, row) == Some(name) {
+            self.open_prompt(side, PromptKind::Rename);
+            if self.prompt.get() == Some((side, PromptKind::Rename)) {
+                view.prompt_over_name(row);
+            }
+        }
     }
 
     /// Starts dragging from `row` once the mouse moves far enough with the
@@ -2292,12 +2421,10 @@ impl App {
                         .then(|| {
                             let index = usize::try_from(info.item.iItem).ok()?;
                             let row = panel.row(index)?;
-                            // On the cursor bar in the color of its text.
-                            let highlight = nav.active() == side && index == panel.cursor();
                             let mut icons = self.icons.try_borrow_mut().ok()?;
                             // Files in an archive have no icons of their own.
                             let location = panel.location().filter(|_| !panel.in_archive());
-                            icons.icon(side, location, row, highlight)
+                            icons.icon(side, location, row)
                         })
                         .flatten();
                     // SAFETY: `info` is the structure the list just sent.
@@ -2378,6 +2505,7 @@ impl App {
         let state = MenuState {
             theme: prefs.theme,
             function_keys: prefs.function_keys,
+            programs_first: prefs.programs_first,
             update_check: prefs.update_check,
             newer: newer.as_deref(),
         };
@@ -2394,6 +2522,9 @@ impl App {
         }
         self.strip.set_labels(&keymap);
         self.strip.show(prefs.function_keys);
+        let programs_first = prefs.programs_first;
+        drop(prefs);
+        self.edit_model(|nav| nav.set_programs_first(programs_first));
         *self.keymap.borrow_mut() = keymap;
         self.refresh_theme();
     }
@@ -2411,6 +2542,12 @@ impl App {
             MenuCommand::ToggleFunctionKeys => {
                 let mut prefs = self.prefs.borrow_mut();
                 prefs.function_keys = !prefs.function_keys;
+                drop(prefs);
+                self.apply_preferences();
+            }
+            MenuCommand::ToggleProgramsFirst => {
+                let mut prefs = self.prefs.borrow_mut();
+                prefs.programs_first = !prefs.programs_first;
                 drop(prefs);
                 self.apply_preferences();
             }
@@ -2454,6 +2591,9 @@ impl App {
                     }
                     if file.update_check != before.update_check {
                         prefs.update_check = file.update_check;
+                    }
+                    if file.programs_first != before.programs_first {
+                        prefs.programs_first = file.programs_first;
                     }
                     if file.function_keys != before.function_keys {
                         prefs.function_keys = file.function_keys;
@@ -3028,12 +3168,14 @@ unsafe extern "system" fn list_proc(
         // Alt chords (history) arrive as system keys; unhandled ones keep
         // their system meaning (Alt+F4, menu access).
         (WM_SYSKEYDOWN, Some(app)) => {
+            app.forget_clicks(side);
             let handled = app.on_key(side, VIRTUAL_KEY(wparam.0 as u16));
             app.skip_char.set(handled);
             if handled { LRESULT(0) } else { default() }
         }
         (WM_KEYDOWN, Some(app)) => {
             let key = VIRTUAL_KEY(wparam.0 as u16);
+            app.forget_clicks(side);
             let started = Instant::now();
             let handled = app.on_key(side, key);
             app.skip_char.set(handled);
@@ -3071,13 +3213,46 @@ unsafe extern "system" fn list_proc(
         (WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN, Some(app)) => {
             app.on_mouse_down(side, lparam, false);
             if msg == WM_LBUTTONDOWN {
-                app.drag_from(side, lparam);
+                if !app.drag_from(side, lparam)
+                    && wparam.0 & (MK_CONTROL.0 | MK_SHIFT.0) as usize == 0
+                {
+                    app.on_slow_click(side, lparam);
+                } else {
+                    app.forget_clicks(side);
+                }
+            } else {
+                app.forget_clicks(side);
+            }
+            if msg == WM_RBUTTONDOWN {
+                app.on_right_down(side, lparam);
             }
             LRESULT(0)
         }
         (WM_RBUTTONUP, Some(app)) => {
-            app.on_right_click(side, lparam);
+            app.on_right_up();
             LRESULT(0)
+        }
+        (WM_CAPTURECHANGED, Some(app)) => {
+            app.take_right_press();
+            default()
+        }
+        (WM_TIMER, Some(app)) if wparam.0 == HOLD_TIMER => {
+            app.on_right_held();
+            LRESULT(0)
+        }
+        (WM_TIMER, Some(app)) if wparam.0 == RENAME_TIMER => {
+            app.on_rename_timer(side);
+            LRESULT(0)
+        }
+        // The list would color the row under the pointer.
+        (WM_MOUSEMOVE, _) => LRESULT(0),
+        // The name would scroll away under the edit.
+        (WM_MOUSEWHEEL | WM_VSCROLL, Some(app)) => {
+            app.forget_clicks(side);
+            if app.view(side).prompt_is_over_name() {
+                app.close_prompt(false, true);
+            }
+            default()
         }
         // From the column header, which asks its parent.
         (WM_NOTIFY, Some(app)) => {
@@ -3096,6 +3271,7 @@ unsafe extern "system" fn list_proc(
         // Keys and right-clicks are handled above; never a second menu.
         (WM_CONTEXTMENU, _) => LRESULT(0),
         (WM_LBUTTONDBLCLK, Some(app)) => {
+            app.forget_clicks(side);
             app.on_mouse_down(side, lparam, true);
             LRESULT(0)
         }
@@ -3327,6 +3503,7 @@ impl From<&Settings> for Prefs {
             theme: settings.theme,
             font: settings.font.clone(),
             function_keys: settings.function_keys,
+            programs_first: settings.programs_first,
             keys: settings.keys.clone(),
             extension_colors: settings.extension_colors.clone(),
             editor: settings.editor.clone(),

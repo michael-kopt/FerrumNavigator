@@ -39,6 +39,115 @@ pub enum IconKind {
     Temporary,
 }
 
+/// What a file is for. Its name has the color of its group: a few colors that
+/// can be learned, where icons tell the exact type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileGroup {
+    /// What can be run, scripts and shortcuts too.
+    Program,
+    /// Archives, packages and disk images.
+    Archive,
+    Temporary,
+    Text,
+    Config,
+    Document,
+    Table,
+    /// Made for reading: PDF, e-books, presentations.
+    Reader,
+    Database,
+    /// Source code and web pages.
+    Code,
+    Audio,
+    Video,
+    Image,
+    Other,
+}
+
+impl FileGroup {
+    pub const ALL: [FileGroup; 14] = [
+        FileGroup::Program,
+        FileGroup::Archive,
+        FileGroup::Temporary,
+        FileGroup::Text,
+        FileGroup::Config,
+        FileGroup::Document,
+        FileGroup::Table,
+        FileGroup::Reader,
+        FileGroup::Database,
+        FileGroup::Code,
+        FileGroup::Audio,
+        FileGroup::Video,
+        FileGroup::Image,
+        FileGroup::Other,
+    ];
+
+    /// The group of a case-folded extension (without the dot).
+    pub fn for_extension(ext: &str) -> FileGroup {
+        if matches!(ext, "lnk" | "pif") {
+            return FileGroup::Program;
+        }
+        match IconKind::for_extension(ext) {
+            IconKind::Executable | IconKind::Script => FileGroup::Program,
+            IconKind::Archive | IconKind::DiskImage | IconKind::Package => FileGroup::Archive,
+            IconKind::Temporary => FileGroup::Temporary,
+            IconKind::Text => FileGroup::Text,
+            IconKind::Config => FileGroup::Config,
+            IconKind::Document => FileGroup::Document,
+            IconKind::Spreadsheet => FileGroup::Table,
+            IconKind::Pdf | IconKind::Ebook | IconKind::Presentation => FileGroup::Reader,
+            IconKind::Database => FileGroup::Database,
+            IconKind::Code => FileGroup::Code,
+            IconKind::Audio => FileGroup::Audio,
+            IconKind::Video => FileGroup::Video,
+            IconKind::Image | IconKind::Font => FileGroup::Image,
+            IconKind::Parent
+            | IconKind::Folder
+            | IconKind::File
+            | IconKind::Library
+            | IconKind::Certificate
+            | IconKind::Email
+            | IconKind::Model3d => FileGroup::Other,
+        }
+    }
+}
+
+/// Whether a file with this case-folded extension can be run: the program
+/// group, and installers. Asked for every comparison of a sort, so it looks
+/// at a short list.
+pub fn is_runnable(ext: &str) -> bool {
+    matches!(
+        ext,
+        "exe"
+            | "com"
+            | "scr"
+            | "appref-ms"
+            | "appimage"
+            | "msc"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "nu"
+            | "csh"
+            | "ksh"
+            | "vbs"
+            | "wsf"
+            | "jse"
+            | "ahk"
+            | "au3"
+            | "lnk"
+            | "pif"
+            | "msi"
+            | "msix"
+            | "msixbundle"
+            | "appx"
+            | "appxbundle"
+    )
+}
+
 impl IconKind {
     pub const ALL: [IconKind; 26] = [
         IconKind::Parent,
@@ -115,11 +224,10 @@ impl IconKind {
             | "svelte" | "astro" | "razor" | "cshtml" | "asp" | "aspx" | "jsp" | "ipynb"
             | "diff" | "patch" | "csproj" | "vbproj" | "fsproj" | "sln" | "slnx" | "vcxproj"
             | "props" | "targets" | "rc" | "cmake" | "gradle" | "groovy" | "tf" | "hcl"
-            | "bicep" | "nix" | "gd" | "glsl" | "hlsl" | "wgsl" | "wat" | "map" | "lock" => {
-                IconKind::Code
-            }
-            "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "sh" | "bash" | "zsh" | "fish" | "nu"
-            | "csh" | "ksh" | "vbs" | "wsf" | "jse" | "ahk" | "au3" => IconKind::Script,
+            | "bicep" | "nix" | "psm1" | "psd1" | "gd" | "glsl" | "hlsl" | "wgsl" | "wat"
+            | "map" | "lock" => IconKind::Code,
+            "bat" | "cmd" | "ps1" | "sh" | "bash" | "zsh" | "fish" | "nu" | "csh" | "ksh"
+            | "vbs" | "wsf" | "jse" | "ahk" | "au3" => IconKind::Script,
             "exe" | "com" | "scr" | "appref-ms" | "appimage" | "msc" => IconKind::Executable,
             "dll" | "sys" | "ocx" | "drv" | "cpl" | "ax" | "so" | "dylib" | "lib" | "a" | "o"
             | "obj" | "exp" | "pdb" | "ilk" | "pch" | "mui" | "efi" | "tlb" | "winmd" | "wasm"
@@ -225,6 +333,19 @@ mod tests {
         );
         assert_eq!(IconKind::for_entry(&file("Makefile")), IconKind::File);
         assert_eq!(IconKind::for_entry(&file("unknown.xyz")), IconKind::File);
+    }
+
+    #[test]
+    fn reading_matter_shares_a_group_and_programs_can_run() {
+        for ext in ["pdf", "mobi", "epub", "djvu", "pptx", "chm"] {
+            assert_eq!(FileGroup::for_extension(ext), FileGroup::Reader, "{ext}");
+        }
+        for ext in ["exe", "ps1", "bat", "lnk", "vbs", "scr", "msc", "sh"] {
+            assert_eq!(FileGroup::for_extension(ext), FileGroup::Program, "{ext}");
+            assert!(is_runnable(ext), "{ext}");
+        }
+        assert!(is_runnable("msi") && !is_runnable("psm1") && !is_runnable("txt"));
+        assert_eq!(FileGroup::for_extension("dll"), FileGroup::Other);
     }
 
     #[test]

@@ -16,7 +16,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 
-use ferrum_core::{Entry, IconKind, Panel, Row, Side, SortKey, ViewChange, text};
+use ferrum_core::{Entry, FileGroup, Panel, Row, Side, SortKey, ViewChange, text};
 
 use crate::glyphs::{self, Shade};
 use crate::{accessible, dark};
@@ -25,35 +25,36 @@ use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
     COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, FillRect, FrameRect, GetSysColor, HBRUSH, HDC,
-    HFONT, InflateRect, InvalidateRect, SelectObject,
+    HFONT, InflateRect, InvalidateRect, MapWindowPoints, SelectObject,
 };
 use windows::Win32::System::SystemServices::{
     SS_CENTERIMAGE, SS_LEFTNOWORDWRAP, SS_NOPREFIX, SS_NOTIFY, SS_PATHELLIPSIS,
 };
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDIS_SELECTED,
-    CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, EM_SETSEL,
+    CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, CLR_NONE, EM_SETSEL,
     HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMW, HDM_SETITEMW,
-    HEADER_CONTROL_FORMAT_FLAGS, HIMAGELIST, I_IMAGENONE, ILD_TRANSPARENT, ImageList_Draw,
-    ImageList_GetIconSize, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT,
-    LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE, LVIF_STATE,
-    LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_CUT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
-    LVM_DELETECOLUMN, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER,
-    LVM_GETIMAGELIST, LVM_GETITEMRECT, LVM_GETITEMW, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS,
-    LVM_SETBKCOLOR, LVM_SETCALLBACKMASK, LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
-    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVM_SUBITEMHITTEST, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
-    LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW, NMLVDISPINFOW, TCIF_TEXT, TCITEMW,
-    TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCS_FOCUSNEVER, WC_EDITW,
-    WC_LISTVIEWW, WC_STATICW, WC_TABCONTROLW,
+    HEADER_CONTROL_FORMAT_FLAGS, HIMAGELIST, I_IMAGENONE, ILD_BLEND50, ILD_TRANSPARENT,
+    ImageList_DrawEx, ImageList_GetIconSize, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_SUBITEM,
+    LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE,
+    LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_CUT, LVIS_FOCUSED,
+    LVIS_SELECTED, LVITEMW, LVM_DELETECOLUMN, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH,
+    LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETIMAGELIST, LVM_GETITEMRECT, LVM_GETITEMW,
+    LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETBKCOLOR, LVM_SETCALLBACKMASK,
+    LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
+    LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVM_SUBITEMHITTEST,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS,
+    LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW, NMLVDISPINFOW, TCIF_TEXT,
+    TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCS_FOCUSNEVER,
+    WC_EDITW, WC_LISTVIEWW, WC_STATICW, WC_TABCONTROLW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, ES_AUTOHSCROLL, GetClientRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
-    MoveWindow, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, ES_AUTOHSCROLL, GetClientRect, GetParent, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, HMENU, HWND_TOP, MoveWindow, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SendMessageW,
+    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETFONT,
+    WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PWSTR, Result};
 
@@ -197,7 +198,8 @@ impl Theme {
                 .get(entry.sort_ext())
                 .copied()
                 .unwrap_or_else(|| {
-                    Palette::from_rgb(glyphs::color(IconKind::for_entry(entry), shade))
+                    let group = FileGroup::for_extension(entry.sort_ext());
+                    Palette::from_rgb(glyphs::name_color(group, shade))
                 }),
             _ => self.palette.text,
         }
@@ -235,6 +237,8 @@ pub struct PanelView {
     /// readers.
     pub prompt_label: HWND,
     pub prompt: HWND,
+    /// While the prompt is over a name in the list: where it belongs.
+    prompt_home: Cell<Option<RECT>>,
     /// Edits the location in place of the path bar (Ctrl+L, or a click).
     pub path_edit: HWND,
     /// The tab strip above the path bar, shown while the panel has more
@@ -277,7 +281,12 @@ impl PanelView {
         let list = child(
             WC_LISTVIEWW,
             WS_EX_CLIENTEDGE,
-            WS_TABSTOP.0 | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
+            WS_TABSTOP.0
+                | WS_CLIPSIBLINGS.0
+                | LVS_REPORT
+                | LVS_OWNERDATA
+                | LVS_SHOWSELALWAYS
+                | LVS_SHAREIMAGELISTS,
             1,
         )?;
         let status = child(
@@ -333,6 +342,7 @@ impl PanelView {
             status,
             prompt_label,
             prompt,
+            prompt_home: Cell::new(None),
             path_edit,
             tabs,
             tabs_shown: Cell::new(false),
@@ -372,14 +382,17 @@ impl PanelView {
             // The prompt shares the status row: a label, then the edit.
             let label = (width / 4).min(bar * 4);
             let _ = MoveWindow(self.prompt_label, x, status_top, label, bar, true);
-            let _ = MoveWindow(
-                self.prompt,
-                x + label,
-                status_top,
-                (width - label).max(0),
-                bar,
-                true,
-            );
+            let home = RECT {
+                left: x + label,
+                top: status_top,
+                right: x + width.max(label),
+                bottom: status_top + bar,
+            };
+            if self.prompt_home.get().is_some() {
+                self.prompt_home.set(Some(home));
+            } else {
+                move_to(self.prompt, &home);
+            }
         }
         self.fit_name_column();
     }
@@ -559,6 +572,13 @@ impl PanelView {
         usize::try_from(info.iItem).ok()
     }
 
+    /// The row whose name is at a point.
+    pub fn hit_name(&self, x: i32, y: i32) -> Option<usize> {
+        let row = self.hit_row(x, y)?;
+        let name = self.row_rect(row, LVIR_LABEL);
+        (x >= name.left && x < name.right).then_some(row)
+    }
+
     fn set_state(&self, row: Option<usize>, state: u32, mask: u32) {
         let item = LVITEMW {
             state: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(state),
@@ -723,6 +743,69 @@ impl PanelView {
         send(self.prompt, EM_SETSEL, 0, length as isize);
     }
 
+    /// Moves the open prompt over the name in `row`, in the list's font, and
+    /// shows the status line again.
+    pub fn prompt_over_name(&self, row: usize) {
+        let name = self.row_rect(row, LVIR_LABEL);
+        // The name with its extension: as wide as both columns.
+        let columns = [0, 1].map(|c| send(self.list, LVM_GETCOLUMNWIDTH, c, 0).0 as i32);
+        let mut client = RECT::default();
+        let mut corners = [
+            POINT {
+                x: name.left - 2,
+                y: name.top - 3,
+            },
+            POINT {
+                x: columns[0] + columns[1],
+                y: name.bottom + 3,
+            },
+        ];
+        let mut home = RECT::default();
+        // SAFETY: reads, moves and shows live windows of this thread; the
+        // points and rectangles are valid for the calls.
+        unsafe {
+            let _ = GetClientRect(self.list, &mut client);
+            corners[1].x = corners[1].x.min(client.right);
+            let parent = GetParent(self.list).unwrap_or_default();
+            MapWindowPoints(Some(self.list), Some(parent), &mut corners);
+            let _ = GetWindowRect(self.prompt, &mut home);
+            let mut ends = [
+                POINT {
+                    x: home.left,
+                    y: home.top,
+                },
+                POINT {
+                    x: home.right,
+                    y: home.bottom,
+                },
+            ];
+            MapWindowPoints(None, Some(parent), &mut ends);
+            self.prompt_home.set(Some(RECT {
+                left: ends[0].x,
+                top: ends[0].y,
+                right: ends[1].x,
+                bottom: ends[1].y,
+            }));
+            let _ = ShowWindow(self.prompt_label, SW_HIDE);
+            let _ = ShowWindow(self.status, SW_SHOW);
+            let _ = SetWindowPos(
+                self.prompt,
+                Some(HWND_TOP),
+                corners[0].x,
+                corners[0].y,
+                corners[1].x - corners[0].x,
+                corners[1].y - corners[0].y,
+                SWP_NOACTIVATE,
+            );
+        }
+        let font = send(self.list, WM_GETFONT, 0, 0).0 as usize;
+        send(self.prompt, WM_SETFONT, font, 1);
+    }
+
+    pub fn prompt_is_over_name(&self) -> bool {
+        self.prompt_home.get().is_some()
+    }
+
     /// Closes the prompt and shows the status line again. Focus is the
     /// caller's to move.
     pub fn hide_prompt(&self) {
@@ -731,6 +814,11 @@ impl PanelView {
             let _ = ShowWindow(self.prompt, SW_HIDE);
             let _ = ShowWindow(self.prompt_label, SW_HIDE);
             let _ = ShowWindow(self.status, SW_SHOW);
+        }
+        if let Some(home) = self.prompt_home.take() {
+            move_to(self.prompt, &home);
+            let font = send(self.status, WM_GETFONT, 0, 0).0 as usize;
+            send(self.prompt, WM_SETFONT, font, 1);
         }
     }
 
@@ -821,11 +909,12 @@ impl PanelView {
     }
 
     /// The list fills the cursor bar only behind the text: this puts it under
-    /// the icon too.
+    /// the icon too, which keeps its color.
     fn draw_cursor_icon(&self, hdc: HDC, row: usize, bar: HBRUSH) {
         let list = HIMAGELIST(send(self.list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0).0);
         let mut item = LVITEMW {
-            mask: LVIF_IMAGE,
+            mask: LVIF_IMAGE | LVIF_STATE,
+            stateMask: LVIS_CUT,
             iItem: row as i32,
             ..Default::default()
         };
@@ -833,12 +922,16 @@ impl PanelView {
         if list.is_invalid() || !known || item.iImage < 0 {
             return;
         }
-        let bounds = self.row_rect(row, LVIR_BOUNDS);
         let icon = self.row_rect(row, LVIR_ICON);
-        let label = self.row_rect(row, LVIR_LABEL);
         let ground = RECT {
-            right: label.left,
-            ..bounds
+            right: self.row_rect(row, LVIR_LABEL).left,
+            ..self.row_rect(row, LVIR_BOUNDS)
+        };
+        // Hidden files stay dimmed.
+        let style = if item.state.0 & LVIS_CUT.0 != 0 {
+            ILD_TRANSPARENT | ILD_BLEND50
+        } else {
+            ILD_TRANSPARENT
         };
         let (mut width, mut height) = (0, 0);
         // SAFETY: `hdc` belongs to the list during this notification; the
@@ -847,7 +940,19 @@ impl PanelView {
             let _ = ImageList_GetIconSize(list, Some(&raw mut width), Some(&raw mut height));
             FillRect(hdc, &ground, bar);
             let y = icon.top + (icon.bottom - icon.top - height) / 2;
-            let _ = ImageList_Draw(list, item.iImage, hdc, icon.left, y, ILD_TRANSPARENT);
+            let none = COLORREF(CLR_NONE as u32);
+            let _ = ImageList_DrawEx(
+                list,
+                item.iImage,
+                hdc,
+                icon.left,
+                y,
+                0,
+                0,
+                none,
+                none,
+                style,
+            );
         }
     }
 
@@ -911,6 +1016,20 @@ impl PanelView {
         }
         LRESULT(CDRF_DODEFAULT as isize)
     }
+}
+
+fn move_to(hwnd: HWND, to: &RECT) {
+    // SAFETY: moves a live child window of this thread.
+    let _ = unsafe {
+        MoveWindow(
+            hwnd,
+            to.left,
+            to.top,
+            to.right - to.left,
+            to.bottom - to.top,
+            true,
+        )
+    };
 }
 
 fn insert_column(list: HWND, index: usize, width: i32) {

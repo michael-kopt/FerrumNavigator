@@ -76,6 +76,14 @@ In the panels
 Commands work on the marked items, or on the one under the cursor when
 nothing is marked.
 
+With the mouse in the panels
+  Click, double click                     Move the cursor; open
+  Two slow clicks on a name               Rename it in place
+  Right click                             Mark or unmark
+  Hold the right button                   Explorer's menu for that item, or for
+                                          the marked ones if it is one of them
+  Right click below the last item         Explorer's menu for the folder
+
 In the viewer (F3)
   H or 3, 1       Hexadecimal, text
   W               Wrap long lines

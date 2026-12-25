@@ -27,6 +27,8 @@ pub enum Command {
     /// Places the cursor on a row (mouse click).
     SetCursor(usize),
     ToggleMarkAndAdvance,
+    /// Toggles the mark of a row of the active panel.
+    ToggleMark(usize),
     Open,
     GoParent,
     SwitchPanel,
@@ -590,6 +592,15 @@ impl Navigator {
         Some(effects)
     }
 
+    /// Shows files that can be run right after the folders, in both panels.
+    pub fn set_programs_first(&mut self, on: bool) -> Effects {
+        let mut effects = Effects::default();
+        for side in [Side::Left, Side::Right] {
+            *effects.panel(side) = self.panels[side.index()].set_programs_first(on);
+        }
+        effects
+    }
+
     /// Quick filter for the active panel; empty text removes it.
     pub fn set_filter(&mut self, text: &str) -> Effects {
         let side = self.active;
@@ -706,6 +717,7 @@ impl Navigator {
             Command::End => panel.cursor_end(),
             Command::SetCursor(row) => panel.set_cursor(row),
             Command::ToggleMarkAndAdvance => panel.toggle_mark_and_advance(),
+            Command::ToggleMark(row) => panel.toggle_mark(row),
             Command::SortBy(key) => panel.set_sort(key),
             Command::Open => {
                 let action = panel.open_cursor();

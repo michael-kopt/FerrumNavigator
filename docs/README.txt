@@ -63,6 +63,8 @@ there:
     unpack_ask_files=100000
     font=IBM Plex Mono 11       The font of the file lists and its size; empty
                                 is Consolas 10
+    programs_first=1            Files that can be run right after the folders;
+                                also in the View menu
     color=#c04040 exe bat cmd   The color of names with these extensions, in
                                 place of the one of their type
     key.copy=F5                 Shortcuts, see SHORTCUTS.txt
