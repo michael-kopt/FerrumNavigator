@@ -73,32 +73,32 @@ pub enum Shade {
 /// names the type, and high contrast uses none of them.
 pub fn color(kind: IconKind, shade: Shade) -> u32 {
     let (light, dark) = match kind {
-        IconKind::Parent => (0x303030, 0xC0C0C0),
-        IconKind::Folder => (0x8A5E00, 0xE0B040),
-        IconKind::File => (0x000000, 0xC0C0C0),
-        IconKind::Text => (0x005000, 0x33B533),
-        IconKind::Document => (0x7A2020, 0xD08888),
-        IconKind::Pdf => (0x800080, 0xCF7ACF),
-        IconKind::Spreadsheet => (0x004C80, 0x3D9FDC),
-        IconKind::Presentation => (0x8A2E00, 0xE08A5A),
-        IconKind::Image => (0x1F4E79, 0x7CAAD0),
-        IconKind::Audio => (0x803800, 0xEC7600),
-        IconKind::Video => (0x6A1B9A, 0xB673E6),
-        IconKind::Archive => (0x2F5200, 0x93C763),
-        IconKind::Code => (0x005555, 0x5AA6A6),
-        IconKind::Script => (0x0000B0, 0x00D8D8),
-        IconKind::Executable => (0x0000B0, 0x00FFFF),
-        IconKind::Library => (0x3A4650, 0x9AA8B4),
-        IconKind::Config => (0x505000, 0xA8A800),
-        IconKind::DiskImage => (0x2F5200, 0x93C763),
-        IconKind::Package => (0x2F5200, 0x93C763),
-        IconKind::Database => (0x702060, 0xAD7FA8),
-        IconKind::Certificate => (0x6A4400, 0xD0A860),
-        IconKind::Font => (0x3A3F60, 0xB0B8D8),
-        IconKind::Ebook => (0x5B2C9A, 0xB59AE8),
-        IconKind::Email => (0x1A3FA0, 0x6FB0F0),
-        IconKind::Model3d => (0x005840, 0x6FC7A0),
-        IconKind::Temporary => (0x8A0060, 0xFF5050),
+        IconKind::Parent => (0x303030, 0xD0D0D0),
+        IconKind::Folder => (0x9A6400, 0xE0B040),
+        IconKind::File => (0x000000, 0xD0D0D0),
+        IconKind::Text => (0x00590F, 0x2BCA45),
+        IconKind::Document => (0x9A0040, 0xF690BA),
+        IconKind::Pdf => (0x8A008A, 0xF883F8),
+        IconKind::Spreadsheet => (0x004F81, 0x46B8FF),
+        IconKind::Presentation => (0x902600, 0xFF926A),
+        IconKind::Image => (0x154A94, 0x84B2F1),
+        IconKind::Audio => (0x783C00, 0xFF952B),
+        IconKind::Video => (0x720AB8, 0xD595FF),
+        IconKind::Archive => (0x2E5600, 0x75C31C),
+        IconKind::Code => (0x005653, 0x31C2BD),
+        IconKind::Script => (0x0020F0, 0x00D8D8),
+        IconKind::Executable => (0x0404FF, 0x00FFFF),
+        IconKind::Library => (0x3A4E60, 0x9DB2C4),
+        IconKind::Config => (0x544E00, 0xBEB20F),
+        IconKind::DiskImage => (0x2E5600, 0x75C31C),
+        IconKind::Package => (0x2E5600, 0x75C31C),
+        IconKind::Database => (0x8E1469, 0xE596CD),
+        IconKind::Certificate => (0x664700, 0xDFA620),
+        IconKind::Font => (0x3D487F, 0xA2ADE4),
+        IconKind::Ebook => (0x5118D7, 0xBDA0FF),
+        IconKind::Email => (0x003FBE, 0x87AFFF),
+        IconKind::Model3d => (0x00583A, 0x32C695),
+        IconKind::Temporary => (0x9E001A, 0xFF7878),
     };
     match shade {
         Shade::Light => light,
@@ -364,7 +364,7 @@ mod tests {
             let ground = rgb(palette.window);
             for kind in IconKind::ALL {
                 // The folder's is only on its icon.
-                let least = if kind == IconKind::Folder { 3.0 } else { 4.5 };
+                let least = if kind == IconKind::Folder { 3.0 } else { 7.0 };
                 let ratio = contrast(color(kind, shade), ground);
                 assert!(ratio >= least, "{kind:?} on {shade:?}: {ratio:.2}");
             }

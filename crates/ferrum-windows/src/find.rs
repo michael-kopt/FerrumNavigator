@@ -159,6 +159,7 @@ pub fn register_class() -> Result<()> {
         hInstance: instance.into(),
         // SAFETY: loads a predefined system cursor.
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+        hIcon: crate::chrome::app_icon(),
         hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _),
         lpszClassName: CLASS,
         ..Default::default()

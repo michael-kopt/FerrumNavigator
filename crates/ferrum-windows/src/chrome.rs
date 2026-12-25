@@ -5,12 +5,14 @@ use ferrum_core::keymap::{Action, Keymap};
 use ferrum_core::settings::ThemeChoice;
 use windows::Win32::Foundation::{HINSTANCE, HWND};
 use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BS_PUSHBUTTON, CreateMenu, CreatePopupMenu, CreateWindowExW, HMENU,
-    MENU_ITEM_FLAGS, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MoveWindow, SW_HIDE, SW_SHOW,
-    SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD,
+    AppendMenuW, BS_PUSHBUTTON, CreateMenu, CreatePopupMenu, CreateWindowExW, HICON, HMENU,
+    LoadIconW, MENU_ITEM_FLAGS, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MoveWindow, SW_HIDE,
+    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
+    WS_CHILD,
 };
-use windows::core::{HSTRING, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::dark;
 
@@ -255,6 +257,18 @@ const STRIP: [Action; 7] = [
 #[derive(Debug)]
 pub struct FunctionStrip {
     buttons: Vec<(HWND, Action)>,
+}
+
+/// The program's icon, for the title bars and the taskbar. Windows takes the
+/// small one from the same resource. Shared: never destroyed.
+pub fn app_icon() -> HICON {
+    // SAFETY: resource 1 is embedded by `build.rs`; a missing one is an error
+    // and gives the default icon.
+    unsafe {
+        GetModuleHandleW(None)
+            .and_then(|module| LoadIconW(Some(module.into()), PCWSTR(1 as _)))
+            .unwrap_or_default()
+    }
 }
 
 impl FunctionStrip {

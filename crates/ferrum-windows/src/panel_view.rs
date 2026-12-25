@@ -140,19 +140,19 @@ impl Palette {
         }
     }
 
-    /// Black on light grey, like DOS Navigator, with a teal cursor.
+    /// Black on a very light grey, with DOS Navigator's cursor: black on cyan.
     pub fn light() -> Self {
         Self {
             shade: Some(Shade::Light),
-            window: rgb(0xC0, 0xC0, 0xC0),
+            window: rgb(0xEC, 0xEC, 0xEC),
             text: rgb(0, 0, 0),
-            dim: rgb(0x4C, 0x4C, 0x4C),
-            cursor: rgb(0, 0x78, 0x78),
-            cursor_text: rgb(0xFF, 0xFF, 0xFF),
-            mark: rgb(0x9A, 0, 0),
-            bar_active: rgb(0, 0x78, 0x78),
-            bar_active_text: rgb(0xFF, 0xFF, 0xFF),
-            bar: rgb(0xD8, 0xD8, 0xD8),
+            dim: rgb(0x5C, 0x5C, 0x5C),
+            cursor: rgb(0, 0xAA, 0xAA),
+            cursor_text: rgb(0, 0, 0),
+            mark: rgb(0xB8, 0, 0),
+            bar_active: rgb(0, 0xAA, 0xAA),
+            bar_active_text: rgb(0, 0, 0),
+            bar: rgb(0xDA, 0xDA, 0xDA),
             bar_text: rgb(0, 0, 0),
         }
     }
@@ -163,7 +163,7 @@ impl Palette {
             shade: Some(Shade::Dark),
             window: rgb(0x14, 0x17, 0x18),
             text: rgb(0xFF, 0xFF, 0xFF),
-            dim: rgb(0x84, 0x84, 0x84),
+            dim: rgb(0x90, 0x90, 0x90),
             cursor: rgb(0, 0x80, 0x80),
             cursor_text: rgb(0xFF, 0xFF, 0xFF),
             mark: rgb(0xED, 0xD4, 0),

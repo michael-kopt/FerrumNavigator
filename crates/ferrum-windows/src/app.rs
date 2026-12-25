@@ -3183,6 +3183,7 @@ fn register_class(instance: HINSTANCE) -> Result<()> {
         hInstance: instance,
         // SAFETY: loads a predefined system cursor.
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+        hIcon: crate::chrome::app_icon(),
         // System colour index + 1 selects that system brush.
         hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as usize as *mut _),
         lpszClassName: CLASS_NAME,
