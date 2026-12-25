@@ -9,13 +9,14 @@
 //! Thread contract: UI thread only.
 
 use ferrum_core::IconKind;
+
+use crate::panel_view::Palette;
 use windows::Win32::Foundation::{COLORREF, HANDLE};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, AddFontMemResourceEx, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-    CLIP_DEFAULT_PRECIS, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleDC,
-    CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    FW_NORMAL, GdiFlush, GetSysColor, HBITMAP, HDC, HFONT, OUT_TT_ONLY_PRECIS, SYS_COLOR_INDEX,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+    CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, FW_NORMAL, GdiFlush, HBITMAP, HDC, HFONT,
+    OUT_TT_ONLY_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
 };
 use windows::Win32::UI::Controls::{HIMAGELIST, ILC_COLOR32, ImageList_Add, ImageList_Create};
 use windows::core::HSTRING;
@@ -28,36 +29,80 @@ pub const FAMILY: &str = "Phosphor-Fill";
 /// The small arrow drawn over shortcuts, symbolic links and junctions.
 pub const LINK: char = '\u{e092}'; // arrow-up-right
 
-/// The glyph and color (0xRRGGBB) of each kind. Colors are only cues: the
-/// Ext column names the type, and high contrast draws every glyph in the
-/// text color.
-pub fn glyph(kind: IconKind) -> (char, u32) {
+/// The glyph of each kind.
+pub fn glyph(kind: IconKind) -> char {
     match kind {
-        IconKind::Parent => ('\u{e04c}', 0x5F6B7A), // arrow-elbow-left-up
-        IconKind::Folder => ('\u{e24a}', 0xDCA032), // folder
-        IconKind::File => ('\u{e230}', 0x7A8591),   // file
-        IconKind::Text => ('\u{e23a}', 0x5F6B7A),   // file-text
-        IconKind::Document => ('\u{eb1e}', 0x2B579A), // file-doc
-        IconKind::Pdf => ('\u{e702}', 0xD2382F),    // file-pdf
-        IconKind::Spreadsheet => ('\u{eb22}', 0x217346), // file-xls
-        IconKind::Presentation => ('\u{eb20}', 0xC55A11), // file-ppt
-        IconKind::Image => ('\u{ea24}', 0x0F8C8C),  // file-image
-        IconKind::Audio => ('\u{ea20}', 0xC2185B),  // file-audio
-        IconKind::Video => ('\u{ea22}', 0x7B3FB5),  // file-video
-        IconKind::Archive => ('\u{e958}', 0x8D6E63), // file-zip
-        IconKind::Code => ('\u{e914}', 0x3F51B5),   // file-code
-        IconKind::Script => ('\u{eae8}', 0x37474F), // terminal-window
-        IconKind::Executable => ('\u{e5da}', 0x1E88E5), // app-window
-        IconKind::Library => ('\u{e272}', 0x78909C), // gear-six
-        IconKind::Config => ('\u{eb33}', 0x607D8B), // file-ini
-        IconKind::DiskImage => ('\u{e564}', 0x546E7A), // disc
-        IconKind::Package => ('\u{e390}', 0x6D4C41), // package
-        IconKind::Database => ('\u{e1de}', 0x00695C), // database
-        IconKind::Certificate => ('\u{e766}', 0xB8860B), // certificate
-        IconKind::Font => ('\u{e6ee}', 0x455A64),   // text-aa
-        IconKind::Ebook => ('\u{e0e6}', 0x8E24AA),  // book-open
-        IconKind::Email => ('\u{e218}', 0x1976D2),  // envelope-simple
-        IconKind::Model3d => ('\u{e1da}', 0x0097A7), // cube
+        IconKind::Parent => '\u{e04c}',       // arrow-elbow-left-up
+        IconKind::Folder => '\u{e24a}',       // folder
+        IconKind::File => '\u{e230}',         // file
+        IconKind::Text => '\u{e23a}',         // file-text
+        IconKind::Document => '\u{eb1e}',     // file-doc
+        IconKind::Pdf => '\u{e702}',          // file-pdf
+        IconKind::Spreadsheet => '\u{eb22}',  // file-xls
+        IconKind::Presentation => '\u{eb20}', // file-ppt
+        IconKind::Image => '\u{ea24}',        // file-image
+        IconKind::Audio => '\u{ea20}',        // file-audio
+        IconKind::Video => '\u{ea22}',        // file-video
+        IconKind::Archive => '\u{e958}',      // file-zip
+        IconKind::Code => '\u{e914}',         // file-code
+        IconKind::Script => '\u{eae8}',       // terminal-window
+        IconKind::Executable => '\u{e5da}',   // app-window
+        IconKind::Library => '\u{e272}',      // gear-six
+        IconKind::Config => '\u{eb33}',       // file-ini
+        IconKind::DiskImage => '\u{e564}',    // disc
+        IconKind::Package => '\u{e390}',      // package
+        IconKind::Database => '\u{e1de}',     // database
+        IconKind::Certificate => '\u{e766}',  // certificate
+        IconKind::Font => '\u{e6ee}',         // text-aa
+        IconKind::Ebook => '\u{e0e6}',        // book-open
+        IconKind::Email => '\u{e218}',        // envelope-simple
+        IconKind::Model3d => '\u{e1da}',      // cube
+        IconKind::Temporary => '\u{e704}',    // file-dashed
+    }
+}
+
+/// The ground that colors are read on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shade {
+    Light,
+    Dark,
+}
+
+/// The color (0xRRGGBB) of a kind's glyph and of the names of its files; a
+/// folder's name is in the text color. Colors are only cues: the Ext column
+/// names the type, and high contrast uses none of them.
+pub fn color(kind: IconKind, shade: Shade) -> u32 {
+    let (light, dark) = match kind {
+        IconKind::Parent => (0x303030, 0xC0C0C0),
+        IconKind::Folder => (0x8A5E00, 0xE0B040),
+        IconKind::File => (0x000000, 0xC0C0C0),
+        IconKind::Text => (0x005000, 0x33B533),
+        IconKind::Document => (0x7A2020, 0xD08888),
+        IconKind::Pdf => (0x800080, 0xCF7ACF),
+        IconKind::Spreadsheet => (0x004C80, 0x3D9FDC),
+        IconKind::Presentation => (0x8A2E00, 0xE08A5A),
+        IconKind::Image => (0x1F4E79, 0x7CAAD0),
+        IconKind::Audio => (0x803800, 0xEC7600),
+        IconKind::Video => (0x6A1B9A, 0xB673E6),
+        IconKind::Archive => (0x2F5200, 0x93C763),
+        IconKind::Code => (0x005555, 0x5AA6A6),
+        IconKind::Script => (0x0000B0, 0x00D8D8),
+        IconKind::Executable => (0x0000B0, 0x00FFFF),
+        IconKind::Library => (0x3A4650, 0x9AA8B4),
+        IconKind::Config => (0x505000, 0xA8A800),
+        IconKind::DiskImage => (0x2F5200, 0x93C763),
+        IconKind::Package => (0x2F5200, 0x93C763),
+        IconKind::Database => (0x702060, 0xAD7FA8),
+        IconKind::Certificate => (0x6A4400, 0xD0A860),
+        IconKind::Font => (0x3A3F60, 0xB0B8D8),
+        IconKind::Ebook => (0x5B2C9A, 0xB59AE8),
+        IconKind::Email => (0x1A3FA0, 0x6FB0F0),
+        IconKind::Model3d => (0x005840, 0x6FC7A0),
+        IconKind::Temporary => (0x8A0060, 0xFF5050),
+    };
+    match shade {
+        Shade::Light => light,
+        Shade::Dark => dark,
     }
 }
 
@@ -86,14 +131,14 @@ pub fn register_font() -> Option<HANDLE> {
 }
 
 /// Index of a kind's image. `link` adds the link arrow; `highlight` picks
-/// the variant drawn on the cursor bar, which differs only in high contrast.
+/// the variant drawn on the cursor bar, in the color of its text.
 pub fn image_index(kind: IconKind, link: bool, highlight: bool) -> i32 {
     kind.index() as i32 + KINDS * (i32::from(highlight) + 2 * i32::from(link))
 }
 
-/// Builds the image list for icons `size` pixels square, in the order
-/// `image_index` expects.
-pub fn build_image_list(size: i32, high_contrast: bool) -> Option<HIMAGELIST> {
+/// Builds the image list for icons `size` pixels square, in the colors of
+/// `palette` and in the order `image_index` expects.
+pub fn build_image_list(size: i32, palette: &Palette) -> Option<HIMAGELIST> {
     // SAFETY: creates an image list; destroyed by the caller.
     let list = unsafe { ImageList_Create(size, size, ILC_COLOR32, GLYPH_IMAGES + 64, 64) };
     if list.is_invalid() {
@@ -103,22 +148,17 @@ pub fn build_image_list(size: i32, high_contrast: bool) -> Option<HIMAGELIST> {
     // The link arrow sits on an opaque chip in the lower left, so it stays
     // visible over any glyph.
     let chip = (size * 3 + 3) / 5;
-    let (link_fore, link_back) = if high_contrast {
-        (sys_rgb(COLOR_WINDOWTEXT), sys_rgb(COLOR_WINDOW))
-    } else {
-        (0x1E88E5, sys_rgb(COLOR_WINDOW))
-    };
+    let (link_fore, link_back) = (rgb(palette.text), rgb(palette.window));
     let arrow = painter.coverage(LINK, chip, 0, size - chip);
     for link in [false, true] {
         for highlight in [false, true] {
             for kind in IconKind::ALL {
-                let (ch, rgb) = glyph(kind);
-                let color = match (high_contrast, highlight) {
-                    (false, _) => rgb,
-                    (true, false) => sys_rgb(COLOR_WINDOWTEXT),
-                    (true, true) => sys_rgb(COLOR_HIGHLIGHTTEXT),
+                let color = match palette.shade {
+                    _ if highlight => rgb(palette.cursor_text),
+                    Some(shade) => color(kind, shade),
+                    None => rgb(palette.text),
                 };
-                let base = painter.coverage(ch, size, 0, 0);
+                let base = painter.coverage(glyph(kind), size, 0, 0);
                 let pixels: Vec<u32> = (0..base.len())
                     .map(|i| {
                         let (x, y) = (i as i32 % size, i as i32 / size);
@@ -136,9 +176,8 @@ pub fn build_image_list(size: i32, high_contrast: bool) -> Option<HIMAGELIST> {
     Some(list)
 }
 
-fn sys_rgb(index: SYS_COLOR_INDEX) -> u32 {
-    // SAFETY: reads a system color.
-    let bgr = unsafe { GetSysColor(index) };
+/// 0xRRGGBB.
+fn rgb(COLORREF(bgr): COLORREF) -> u32 {
     ((bgr & 0xFF) << 16) | (bgr & 0xFF00) | ((bgr >> 16) & 0xFF)
 }
 
@@ -296,9 +335,51 @@ mod tests {
     fn every_kind_has_a_distinct_glyph() {
         let mut seen = std::collections::HashSet::new();
         for kind in IconKind::ALL {
-            assert!(seen.insert(glyph(kind).0), "{kind:?} reuses a glyph");
+            assert!(seen.insert(glyph(kind)), "{kind:?} reuses a glyph");
         }
         assert!(!seen.contains(&LINK));
+    }
+
+    /// WCAG's contrast ratio, from 1 to 21.
+    fn contrast(a: u32, b: u32) -> f64 {
+        let luminance = |rgb: u32| {
+            let channel = |shift: u32| {
+                let value = f64::from((rgb >> shift) & 0xFF) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_color_can_be_read_on_its_ground() {
+        for palette in [Palette::light(), Palette::dark()] {
+            let shade = palette.shade.unwrap();
+            let ground = rgb(palette.window);
+            for kind in IconKind::ALL {
+                // The folder's is only on its icon.
+                let least = if kind == IconKind::Folder { 3.0 } else { 4.5 };
+                let ratio = contrast(color(kind, shade), ground);
+                assert!(ratio >= least, "{kind:?} on {shade:?}: {ratio:.2}");
+            }
+            for (text, back) in [
+                (palette.text, palette.window),
+                (palette.dim, palette.window),
+                (palette.mark, palette.window),
+                (palette.cursor_text, palette.cursor),
+                (palette.bar_active_text, palette.bar_active),
+                (palette.bar_text, palette.bar),
+            ] {
+                let ratio = contrast(rgb(text), rgb(back));
+                assert!(ratio >= 4.5, "{text:?} on {back:?}, {shade:?}: {ratio:.2}");
+            }
+        }
     }
 
     #[test]
@@ -328,7 +409,7 @@ mod tests {
     fn the_embedded_font_draws_every_glyph() {
         assert!(register_font().is_some(), "font did not register");
         let mut painter = Painter::new(16).expect("painter");
-        for ch in IconKind::ALL.iter().map(|&k| glyph(k).0).chain([LINK]) {
+        for ch in IconKind::ALL.iter().map(|&k| glyph(k)).chain([LINK]) {
             let ink: u32 = painter
                 .coverage(ch, 16, 0, 0)
                 .iter()

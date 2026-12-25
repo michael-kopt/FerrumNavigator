@@ -256,6 +256,7 @@ fn create(
     }
     // SAFETY: shows and focuses the new window of this thread.
     unsafe {
+        crate::dark::frame(hwnd, palette.is_dark());
         let _ = ShowWindow(
             hwnd,
             if maximized {

@@ -8,22 +8,24 @@
 //! (see `app.rs`) so that nothing but the model changes those states.
 //!
 //! Drawing cues do not rely on color alone: the cursor is a filled bar in the
-//! active panel and a frame in the inactive one, and marked rows are bold.
+//! active panel and a frame in the inactive one. Folders and marked files are
+//! bold; a marked folder is underlined too in high contrast.
 //!
 //! Thread contract: UI thread only.
 
 use std::cell::Cell;
 use std::collections::HashMap;
 
-use ferrum_core::{Entry, Panel, Row, Side, SortKey, ViewChange, text};
+use ferrum_core::{Entry, IconKind, Panel, Row, Side, SortKey, ViewChange, text};
 
-use crate::accessible;
+use crate::glyphs::{self, Shade};
+use crate::{accessible, dark};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
-    COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, FrameRect, GetSysColor, HBRUSH, HFONT,
-    InflateRect, InvalidateRect, SelectObject,
+    COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, FillRect, FrameRect, GetSysColor, HBRUSH, HDC,
+    HFONT, InflateRect, InvalidateRect, SelectObject,
 };
 use windows::Win32::System::SystemServices::{
     SS_CENTERIMAGE, SS_LEFTNOWORDWRAP, SS_NOPREFIX, SS_NOTIFY, SS_PATHELLIPSIS,
@@ -32,17 +34,19 @@ use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDIS_SELECTED,
     CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, EM_SETSEL,
     HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMW, HDM_SETITEMW,
-    HEADER_CONTROL_FORMAT_FLAGS, HIMAGELIST, I_IMAGENONE, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT,
-    LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO,
-    LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_CUT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
+    HEADER_CONTROL_FORMAT_FLAGS, HIMAGELIST, I_IMAGENONE, ILD_TRANSPARENT, ImageList_Draw,
+    ImageList_GetIconSize, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT,
+    LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVIF_IMAGE, LVIF_STATE,
+    LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_CUT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
     LVM_DELETECOLUMN, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER,
-    LVM_GETITEMRECT, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETBKCOLOR, LVM_SETCALLBACKMASK,
-    LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
-    LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVM_SUBITEMHITTEST,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS,
-    LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW, NMLVDISPINFOW, TCIF_TEXT,
-    TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCS_FOCUSNEVER,
-    WC_EDITW, WC_LISTVIEWW, WC_STATICW, WC_TABCONTROLW,
+    LVM_GETIMAGELIST, LVM_GETITEMRECT, LVM_GETITEMW, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS,
+    LVM_SETBKCOLOR, LVM_SETCALLBACKMASK, LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
+    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVM_SUBITEMHITTEST, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
+    LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW, NMLVDISPINFOW, TCIF_TEXT, TCITEMW,
+    TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCS_FOCUSNEVER, WC_EDITW,
+    WC_LISTVIEWW, WC_STATICW, WC_TABCONTROLW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -59,7 +63,7 @@ const COLUMNS: [(&str, i32, bool, SortKey); 5] = [
     ("Name", 280, false, SortKey::Name),
     ("Ext", 60, false, SortKey::Extension),
     ("Size", 110, true, SortKey::Size),
-    ("Modified", 150, false, SortKey::Modified),
+    ("Modified", 160, false, SortKey::Modified),
     ("Folder", 0, false, SortKey::Folder),
 ];
 const FOLDER: usize = COLUMNS.len() - 1;
@@ -79,22 +83,29 @@ pub fn control_id(side: Side, part: u16) -> u16 {
 /// Fonts and colors shared by both panels.
 #[derive(Debug)]
 pub struct Theme {
+    /// Of everything but the lists: what Windows uses for messages.
     pub font: HFONT,
-    pub bold: HFONT,
+    /// Of the lists: monospaced, so that sizes, dates and names line up.
+    pub list: HFONT,
+    pub list_bold: HFONT,
+    pub list_underlined: HFONT,
     /// Height of the path bar and status line in pixels.
     pub bar_height: i32,
-    pub high_contrast: bool,
     pub palette: Palette,
     /// Text colors by lower-case extension. Ignored in high contrast.
     pub extension_colors: HashMap<String, COLORREF>,
-    /// Solid brushes for the path bars and status lines: active bar,
-    /// inactive bar, status. Deleted with the theme.
-    pub brushes: [HBRUSH; 3],
+    /// Solid brushes for the path bars and status lines: active bar (also
+    /// the cursor),
+    /// inactive bar, status; and the ground of the lists, for text fields.
+    /// Deleted with the theme.
+    pub brushes: [HBRUSH; 4],
 }
 
 /// Colors for one look of the panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
+    /// Which colors the file types have; none in high contrast.
+    pub shade: Option<Shade>,
     pub window: COLORREF,
     pub text: COLORREF,
     pub dim: COLORREF,
@@ -112,20 +123,16 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 }
 
 impl Palette {
-    /// The Windows colors. Marks are dark red (5.9:1 on white), or the
-    /// hot-light color in high contrast.
-    pub fn system(high_contrast: bool) -> Self {
+    /// The colors of the contrast theme that is set in Windows.
+    pub fn high_contrast() -> Self {
         Self {
+            shade: None,
             window: sys_color(COLOR_WINDOW),
             text: sys_color(COLOR_WINDOWTEXT),
             dim: sys_color(COLOR_GRAYTEXT),
             cursor: sys_color(COLOR_HIGHLIGHT),
             cursor_text: sys_color(COLOR_HIGHLIGHTTEXT),
-            mark: if high_contrast {
-                sys_color(COLOR_HOTLIGHT)
-            } else {
-                rgb(0xC4, 0, 0)
-            },
+            mark: sys_color(COLOR_HOTLIGHT),
             bar_active: sys_color(COLOR_HIGHLIGHT),
             bar_active_text: sys_color(COLOR_HIGHLIGHTTEXT),
             bar: sys_color(COLOR_BTNFACE),
@@ -133,21 +140,42 @@ impl Palette {
         }
     }
 
-    /// Charcoal, silver, teal and yellow. Contrast on the charcoal ground:
-    /// text 11:1, dimmed 4.8:1, marks 10:1; cursor text on teal 6:1.
-    pub fn navigator() -> Self {
+    /// Black on light grey, like DOS Navigator, with a teal cursor.
+    pub fn light() -> Self {
         Self {
-            window: rgb(0x26, 0x29, 0x2C),
-            text: rgb(0xD0, 0xD4, 0xD8),
-            dim: rgb(0x8A, 0x90, 0x96),
-            cursor: rgb(0x13, 0x70, 0x6F),
+            shade: Some(Shade::Light),
+            window: rgb(0xC0, 0xC0, 0xC0),
+            text: rgb(0, 0, 0),
+            dim: rgb(0x4C, 0x4C, 0x4C),
+            cursor: rgb(0, 0x78, 0x78),
             cursor_text: rgb(0xFF, 0xFF, 0xFF),
-            mark: rgb(0xF2, 0xC9, 0x4C),
-            bar_active: rgb(0x13, 0x70, 0x6F),
+            mark: rgb(0x9A, 0, 0),
+            bar_active: rgb(0, 0x78, 0x78),
             bar_active_text: rgb(0xFF, 0xFF, 0xFF),
-            bar: rgb(0x33, 0x37, 0x3B),
-            bar_text: rgb(0xD0, 0xD4, 0xD8),
+            bar: rgb(0xD8, 0xD8, 0xD8),
+            bar_text: rgb(0, 0, 0),
         }
+    }
+
+    /// White and grey on near black, with yellow marks and a teal cursor.
+    pub fn dark() -> Self {
+        Self {
+            shade: Some(Shade::Dark),
+            window: rgb(0x14, 0x17, 0x18),
+            text: rgb(0xFF, 0xFF, 0xFF),
+            dim: rgb(0x84, 0x84, 0x84),
+            cursor: rgb(0, 0x80, 0x80),
+            cursor_text: rgb(0xFF, 0xFF, 0xFF),
+            mark: rgb(0xED, 0xD4, 0),
+            bar_active: rgb(0, 0x80, 0x80),
+            bar_active_text: rgb(0xFF, 0xFF, 0xFF),
+            bar: rgb(0x2A, 0x2F, 0x31),
+            bar_text: rgb(0xD8, 0xDC, 0xDE),
+        }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.shade == Some(Shade::Dark)
     }
 
     pub fn from_rgb(value: u32) -> COLORREF {
@@ -163,13 +191,25 @@ impl Theme {
         if dim {
             return self.palette.dim;
         }
-        if !self.high_contrast
-            && !entry.is_dir()
-            && let Some(&color) = self.extension_colors.get(entry.sort_ext())
-        {
-            return color;
+        match self.palette.shade {
+            Some(shade) if !entry.is_dir() => self
+                .extension_colors
+                .get(entry.sort_ext())
+                .copied()
+                .unwrap_or_else(|| {
+                    Palette::from_rgb(glyphs::color(IconKind::for_entry(entry), shade))
+                }),
+            _ => self.palette.text,
         }
-        self.palette.text
+    }
+
+    fn row_font(&self, folder: bool, marked: bool) -> HFONT {
+        match (folder, marked) {
+            // Where colors say little, bold alone would not tell them apart.
+            (true, true) if self.palette.shade.is_none() => self.list_underlined,
+            (false, false) => self.list,
+            _ => self.list_bold,
+        }
     }
 }
 
@@ -300,10 +340,13 @@ impl PanelView {
         })
     }
 
-    pub fn set_font(&self, font: HFONT) {
+    /// `list` for the rows of the list, `font` for everything else.
+    pub fn set_fonts(&self, font: HFONT, list: HFONT) {
+        // The list hands its font on to the column header.
+        send(self.list, WM_SETFONT, list.0 as usize, 1);
         for hwnd in [
             self.path,
-            self.list,
+            self.header(),
             self.status,
             self.prompt_label,
             self.prompt,
@@ -390,8 +433,14 @@ impl PanelView {
         }
     }
 
+    fn header(&self) -> HWND {
+        HWND(send(self.list, LVM_GETHEADER, 0, 0).0 as *mut _)
+    }
+
     /// Colors the list itself: the ground under and beyond the rows.
     pub fn apply_palette(&self, palette: &Palette) {
+        dark::control(self.list, palette.is_dark());
+        dark::header(self.header(), palette.is_dark());
         send(self.list, LVM_SETBKCOLOR, 0, palette.window.0 as isize);
         send(self.list, LVM_SETTEXTBKCOLOR, 0, palette.window.0 as isize);
         send(self.list, LVM_SETTEXTCOLOR, 0, palette.text.0 as isize);
@@ -762,6 +811,46 @@ impl PanelView {
         unsafe { *item.pszText.0.add(written) = 0 };
     }
 
+    fn row_rect(&self, row: usize, part: u32) -> RECT {
+        let mut rect = RECT {
+            left: part as i32,
+            ..Default::default()
+        };
+        send(self.list, LVM_GETITEMRECT, row, (&raw mut rect) as isize);
+        rect
+    }
+
+    /// The list fills the cursor bar only behind the text: this puts it under
+    /// the icon too.
+    fn draw_cursor_icon(&self, hdc: HDC, row: usize, bar: HBRUSH) {
+        let list = HIMAGELIST(send(self.list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0).0);
+        let mut item = LVITEMW {
+            mask: LVIF_IMAGE,
+            iItem: row as i32,
+            ..Default::default()
+        };
+        let known = send(self.list, LVM_GETITEMW, 0, (&raw mut item) as isize).0 != 0;
+        if list.is_invalid() || !known || item.iImage < 0 {
+            return;
+        }
+        let bounds = self.row_rect(row, LVIR_BOUNDS);
+        let icon = self.row_rect(row, LVIR_ICON);
+        let label = self.row_rect(row, LVIR_LABEL);
+        let ground = RECT {
+            right: label.left,
+            ..bounds
+        };
+        let (mut width, mut height) = (0, 0);
+        // SAFETY: `hdc` belongs to the list during this notification; the
+        // image list and the brush outlive the paint.
+        unsafe {
+            let _ = ImageList_GetIconSize(list, Some(&raw mut width), Some(&raw mut height));
+            FillRect(hdc, &ground, bar);
+            let y = icon.top + (icon.bottom - icon.top - height) / 2;
+            let _ = ImageList_Draw(list, item.iImage, hdc, icon.left, y, ILD_TRANSPARENT);
+        }
+    }
+
     /// Handles `NM_CUSTOMDRAW` for the list.
     pub fn custom_draw(
         &self,
@@ -777,12 +866,13 @@ impl PanelView {
         let row = draw.nmcd.dwItemSpec;
         let is_cursor = row == panel.cursor();
         if stage == CDDS_ITEMPREPAINT {
-            let (marked, dim) = match panel.row(row) {
+            let (folder, marked, dim) = match panel.row(row) {
                 Some(Row::Entry { entry, marked }) => {
                     let attributes = entry.attributes();
-                    (marked, attributes.hidden || attributes.system)
+                    let dim = attributes.hidden || attributes.system;
+                    (entry.is_dir(), marked, dim)
                 }
-                _ => (false, false),
+                _ => (true, false, false),
             };
             // The model, not the native selection, decides how rows look.
             draw.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_FOCUS);
@@ -796,21 +886,20 @@ impl PanelView {
                 };
                 draw.clrTextBk = theme.palette.window;
             }
-            let font = if marked { theme.bold } else { theme.font };
+            let font = theme.row_font(folder, marked);
             // SAFETY: the list owns `hdc` for the duration of this notification.
             unsafe { SelectObject(draw.nmcd.hdc, font.into()) };
             let mut result = CDRF_NEWFONT;
-            if is_cursor && !active {
+            if is_cursor {
                 result |= CDRF_NOTIFYPOSTPAINT;
             }
             return LRESULT(result as isize);
         }
+        if stage == CDDS_ITEMPOSTPAINT && is_cursor && active {
+            self.draw_cursor_icon(draw.nmcd.hdc, row, theme.brushes[0]);
+        }
         if stage == CDDS_ITEMPOSTPAINT && is_cursor && !active {
-            let mut bounds = RECT {
-                left: LVIR_BOUNDS as i32,
-                ..Default::default()
-            };
-            send(self.list, LVM_GETITEMRECT, row, (&raw mut bounds) as isize);
+            let mut bounds = self.row_rect(row, LVIR_BOUNDS);
             // SAFETY: `hdc` belongs to the list during this notification;
             // the brush is owned by the theme, which outlives the paint.
             unsafe {

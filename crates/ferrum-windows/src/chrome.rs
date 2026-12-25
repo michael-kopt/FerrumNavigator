@@ -12,17 +12,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, Result, w};
 
+use crate::dark;
+
 /// Menu and button ids: actions are ACTION_BASE + their index in
 /// `Action::ALL`; the rest are fixed.
 const ACTION_BASE: u16 = 3000;
 const THEME_SYSTEM: u16 = 4001;
-const THEME_NAVIGATOR: u16 = 4002;
+const THEME_DARK: u16 = 4002;
 const TOGGLE_FUNCTION_KEYS: u16 = 4003;
 const EDIT_SETTINGS: u16 = 4004;
 const RELOAD_SETTINGS: u16 = 4005;
 const TOGGLE_UPDATES: u16 = 4006;
 const CHECK_UPDATES: u16 = 4007;
 const SHOW_UPDATE: u16 = 4008;
+const THEME_LIGHT: u16 = 4009;
 
 /// What a menu item or strip button asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +55,8 @@ pub struct MenuState<'a> {
 pub fn command_for(id: u16) -> Option<MenuCommand> {
     match id {
         THEME_SYSTEM => Some(MenuCommand::Theme(ThemeChoice::System)),
-        THEME_NAVIGATOR => Some(MenuCommand::Theme(ThemeChoice::Navigator)),
+        THEME_LIGHT => Some(MenuCommand::Theme(ThemeChoice::Light)),
+        THEME_DARK => Some(MenuCommand::Theme(ThemeChoice::Dark)),
         TOGGLE_FUNCTION_KEYS => Some(MenuCommand::ToggleFunctionKeys),
         EDIT_SETTINGS => Some(MenuCommand::EditSettings),
         RELOAD_SETTINGS => Some(MenuCommand::ReloadSettings),
@@ -169,11 +173,12 @@ pub fn build_menu(keymap: &Keymap, state: MenuState) -> Result<HMENU> {
                 Do(A::BranchView),
                 Do(A::BranchOptions),
                 Separator,
-                Choice(THEME_SYSTEM, "&System colors", theme == ThemeChoice::System),
+                Choice(THEME_LIGHT, "&Light theme", theme == ThemeChoice::Light),
+                Choice(THEME_DARK, "&Dark theme", theme == ThemeChoice::Dark),
                 Choice(
-                    THEME_NAVIGATOR,
-                    "&Navigator palette",
-                    theme == ThemeChoice::Navigator,
+                    THEME_SYSTEM,
+                    "Light or dark like &Windows",
+                    theme == ThemeChoice::System,
                 ),
                 Separator,
                 Choice(TOGGLE_FUNCTION_KEYS, "&Function-key bar", function_keys),
@@ -305,6 +310,12 @@ impl FunctionStrip {
         }
     }
 
+    pub fn set_dark(&self, dark: bool) {
+        for &(button, _) in &self.buttons {
+            dark::control(button, dark);
+        }
+    }
+
     pub fn show(&self, show: bool) {
         for &(button, _) in &self.buttons {
             // SAFETY: shows or hides a live control.
@@ -341,8 +352,8 @@ mod tests {
             );
         }
         assert_eq!(
-            command_for(THEME_NAVIGATOR),
-            Some(MenuCommand::Theme(ThemeChoice::Navigator))
+            command_for(THEME_DARK),
+            Some(MenuCommand::Theme(ThemeChoice::Dark))
         );
         assert_eq!(command_for(ACTION_BASE + 500), None);
         assert_eq!(command_for(1), None);

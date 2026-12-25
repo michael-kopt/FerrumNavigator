@@ -28,7 +28,7 @@ use ferrum_core::rename::Preset;
 use ferrum_core::rename_job::{self, Renamed, Work};
 use ferrum_core::settings::{
     ExtensionColor, Loaded, SavedTab, Settings, SettingsFile, ThemeChoice, WindowPlacement,
-    editor_command,
+    editor_command, parse_font,
 };
 use ferrum_core::update::{self, Version};
 use ferrum_core::zip::Content;
@@ -39,8 +39,9 @@ use ferrum_core::{
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, CreateFontIndirectW, CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HDC,
-    InvalidateRect, MONITOR_DEFAULTTONULL, MonitorFromRect, SetBkColor, SetTextColor, UpdateWindow,
+    CLEARTYPE_QUALITY, COLOR_WINDOW, CreateFontIndirectW, CreateSolidBrush, DEFAULT_CHARSET,
+    DeleteObject, FF_MODERN, FIXED_PITCH, FillRect, HBRUSH, HDC, HFONT, InvalidateRect, LOGFONTW,
+    MONITOR_DEFAULTTONULL, MonitorFromRect, SetBkColor, SetTextColor, UpdateWindow,
 };
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -52,8 +53,8 @@ use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
     INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE, LVIF_STATE, LVN_COLUMNCLICK,
-    LVN_GETDISPINFOW, NM_CUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW,
-    TCN_SELCHANGE,
+    LVN_GETDISPINFOW, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW,
+    NMLVDISPINFOW, TCN_SELCHANGE,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -80,17 +81,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage,
     UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MEASUREITEM, WM_MENUCHAR,
-    WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_INITMENUPOPUP,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_SYSKEYDOWN, WM_THEMECHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::chrome::{self, FunctionStrip, MenuCommand, MenuState};
 use crate::copy_ops::WindowsOps;
+use crate::dark;
 use crate::drives;
 use crate::drop_target::{self, Dropped};
 use crate::find;
@@ -320,6 +322,8 @@ type Unpacked = (Arc<AtomicBool>, PathBuf, std::io::Result<Content>);
 #[derive(Debug, Clone, Default)]
 struct Prefs {
     theme: ThemeChoice,
+    /// The lists' font, as in the settings file.
+    font: String,
     function_keys: bool,
     keys: Vec<(String, String)>,
     extension_colors: Vec<ExtensionColor>,
@@ -370,7 +374,7 @@ impl App {
         let strip = FunctionStrip::create(hwnd, instance)?;
         strip.set_font(theme.font);
         for view in &views {
-            view.set_font(theme.font);
+            view.set_fonts(theme.font, theme.list);
         }
 
         // HWND is not Send; carry the raw value to the worker threads.
@@ -432,11 +436,11 @@ impl App {
     /// the panels.
     fn rebuild_icons(&self) {
         let size = self.scale(16);
-        let high_contrast = self.theme.borrow().high_contrast;
+        let palette = self.theme.borrow().palette;
         let Ok(mut icons) = self.icons.try_borrow_mut() else {
             return;
         };
-        let (new, old) = icons.rebuild(size, high_contrast);
+        let (new, old) = icons.rebuild(size, &palette);
         drop(icons);
         // Setting the image list makes the lists ask for display info, which
         // borrows the cache again, so no borrow is held here.
@@ -586,6 +590,7 @@ impl App {
         let mut settings = Settings {
             split: self.split.get(),
             theme: prefs.theme,
+            font: source.font,
             function_keys: prefs.function_keys,
             keys: source.keys,
             extension_colors: source.extension_colors,
@@ -2287,10 +2292,8 @@ impl App {
                         .then(|| {
                             let index = usize::try_from(info.item.iItem).ok()?;
                             let row = panel.row(index)?;
-                            // The cursor bar gets the high-contrast variant.
-                            let highlight = nav.active() == side
-                                && index == panel.cursor()
-                                && self.theme.try_borrow().is_ok_and(|t| t.high_contrast);
+                            // On the cursor bar in the color of its text.
+                            let highlight = nav.active() == side && index == panel.cursor();
                             let mut icons = self.icons.try_borrow_mut().ok()?;
                             // Files in an archive have no icons of their own.
                             let location = panel.location().filter(|_| !panel.in_archive());
@@ -2439,6 +2442,7 @@ impl App {
                     // also menu choices: take them only if the file changed them.
                     prefs.keys = file.keys;
                     prefs.extension_colors = file.extension_colors;
+                    prefs.font = file.font;
                     prefs.editor = file.editor;
                     self.archives.set_winrar(&file.winrar);
                     prefs.winrar = file.winrar;
@@ -2537,9 +2541,11 @@ impl App {
     fn refresh_theme(&self) {
         let theme = create_theme(self.dpi.get(), &self.prefs.borrow());
         for view in &self.views {
-            view.set_font(theme.font);
+            view.set_fonts(theme.font, theme.list);
             view.apply_palette(&theme.palette);
         }
+        dark::frame(self.hwnd, theme.palette.is_dark());
+        self.strip.set_dark(theme.palette.is_dark());
         self.strip.set_font(theme.font);
         // Replacing drops the old theme, deleting fonts no control uses now.
         *self.theme.borrow_mut() = theme;
@@ -2707,6 +2713,22 @@ impl App {
             WM_CTLCOLORSTATIC => {
                 self.on_ctl_color_static(HDC(wparam.0 as *mut _), HWND(lparam.0 as *mut _))
             }
+            // What shows around the function-key buttons.
+            WM_CTLCOLORBTN => {
+                let theme = self.theme.try_borrow().ok()?;
+                Some(LRESULT(theme.brushes[1].0 as isize))
+            }
+            WM_CTLCOLOREDIT => {
+                let theme = self.theme.try_borrow().ok()?;
+                let hdc = HDC(wparam.0 as *mut _);
+                // SAFETY: `hdc` is the text field's DC for this message; the
+                // brush is owned by the theme and outlives the paint.
+                unsafe {
+                    SetTextColor(hdc, theme.palette.text);
+                    SetBkColor(hdc, theme.palette.window);
+                }
+                Some(LRESULT(theme.brushes[3].0 as isize))
+            }
             // Menu items (lParam 0) and function-key buttons.
             WM_COMMAND
                 if (wparam.0 >> 16) as u32 == 0
@@ -2867,12 +2889,11 @@ fn create_theme(dpi: u32, prefs: &Prefs) -> Theme {
             dpi,
         )
     };
-    let mut logfont = metrics.lfMessageFont;
-    // SAFETY: `logfont` is a valid LOGFONTW; the fonts are deleted in Drop.
-    let font = unsafe { CreateFontIndirectW(&logfont) };
-    logfont.lfWeight = 700;
-    // SAFETY: as above.
-    let bold = unsafe { CreateFontIndirectW(&logfont) };
+    // SAFETY: `lfMessageFont` is a valid LOGFONTW; deleted in Drop.
+    let font = unsafe { CreateFontIndirectW(&metrics.lfMessageFont) };
+    let list = list_font(dpi, &prefs.font, false, false);
+    let list_bold = list_font(dpi, &prefs.font, true, false);
+    let list_underlined = list_font(dpi, &prefs.font, true, true);
 
     let mut contrast = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
@@ -2891,8 +2912,11 @@ fn create_theme(dpi: u32, prefs: &Prefs) -> Theme {
     let high_contrast = contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0;
     // High contrast always uses the system colors.
     let palette = match prefs.theme {
-        ThemeChoice::Navigator if !high_contrast => Palette::navigator(),
-        _ => Palette::system(high_contrast),
+        _ if high_contrast => Palette::high_contrast(),
+        ThemeChoice::Light => Palette::light(),
+        ThemeChoice::Dark => Palette::dark(),
+        ThemeChoice::System if dark::windows_is_dark() => Palette::dark(),
+        ThemeChoice::System => Palette::light(),
     };
     let extension_colors = prefs
         .extension_colors
@@ -2903,17 +2927,42 @@ fn create_theme(dpi: u32, prefs: &Prefs) -> Theme {
         })
         .collect();
     // SAFETY: plain GDI object creation; the theme deletes them in Drop.
-    let brushes = [palette.bar_active, palette.bar, palette.bar]
+    let brushes = [palette.bar_active, palette.bar, palette.bar, palette.window]
         .map(|color| unsafe { CreateSolidBrush(color) });
     Theme {
         font,
-        bold,
+        list,
+        list_bold,
+        list_underlined,
         bar_height: text_height + text_height / 2 + 8 * dpi as i32 / 96,
-        high_contrast,
         palette,
         extension_colors,
         brushes,
     }
+}
+
+/// The font of the file lists at `dpi`: the one in the settings, or Consolas,
+/// which every Windows has. Where a font is not installed Windows picks
+/// another monospaced one.
+fn list_font(dpi: u32, wanted: &str, bold: bool, underlined: bool) -> HFONT {
+    let (name, size) = parse_font(wanted);
+    let height = size.unwrap_or(10.0) * dpi as f32 / 72.0;
+    let mut logfont = LOGFONTW {
+        lfHeight: -(height.round() as i32),
+        lfWeight: if bold { 700 } else { 400 },
+        lfUnderline: u8::from(underlined),
+        lfCharSet: DEFAULT_CHARSET,
+        lfQuality: CLEARTYPE_QUALITY,
+        lfPitchAndFamily: FIXED_PITCH.0 | FF_MODERN.0,
+        ..Default::default()
+    };
+    // Leaves room for the closing zero.
+    let units = name.unwrap_or("Consolas").encode_utf16().take(31);
+    for (slot, unit) in logfont.lfFaceName.iter_mut().zip(units) {
+        *slot = unit;
+    }
+    // SAFETY: `logfont` is a valid LOGFONTW; the theme deletes the font.
+    unsafe { CreateFontIndirectW(&logfont) }
 }
 
 impl Drop for Theme {
@@ -2925,7 +2974,7 @@ impl Drop for Theme {
                 let _ = unsafe { DeleteObject(brush.into()) };
             }
         }
-        for font in [self.font, self.bold] {
+        for font in [self.font, self.list, self.list_bold, self.list_underlined] {
             if !font.is_invalid() {
                 // SAFETY: the fonts were created by `create_theme` and no
                 // control uses them any more.
@@ -3029,6 +3078,20 @@ unsafe extern "system" fn list_proc(
         (WM_RBUTTONUP, Some(app)) => {
             app.on_right_click(side, lparam);
             LRESULT(0)
+        }
+        // From the column header, which asks its parent.
+        (WM_NOTIFY, Some(app)) => {
+            // SAFETY: WM_NOTIFY's lParam points to an NMHDR.
+            let code = unsafe { (*(lparam.0 as *const NMHDR)).code };
+            if code == NM_CUSTOMDRAW
+                && let Ok(theme) = app.theme.try_borrow()
+                && theme.palette.is_dark()
+            {
+                // SAFETY: this notification carries an NMCUSTOMDRAW.
+                let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+                return LRESULT(dark::draw_header(draw, theme.palette.bar_text) as isize);
+            }
+            default()
         }
         // Keys and right-clicks are handled above; never a second menu.
         (WM_CONTEXTMENU, _) => LRESULT(0),
@@ -3261,6 +3324,7 @@ impl From<&Settings> for Prefs {
     fn from(settings: &Settings) -> Self {
         Self {
             theme: settings.theme,
+            font: settings.font.clone(),
             function_keys: settings.function_keys,
             keys: settings.keys.clone(),
             extension_colors: settings.extension_colors.clone(),

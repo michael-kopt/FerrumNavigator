@@ -47,6 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, PostMessageW, 
 use windows::core::PCWSTR;
 
 use crate::glyphs;
+use crate::panel_view::Palette;
 
 /// Posted to the main window when icon results are waiting.
 pub const WM_APP_ICONS: u32 = WM_APP + 3;
@@ -337,19 +338,20 @@ impl IconCache {
         }
     }
 
-    /// Builds the image list for `size`-pixel icons and forgets every real
+    /// Builds the image list for `size`-pixel icons in the colors of
+    /// `palette`, and forgets every real
     /// icon (their indices belong to the old list). Returns the new list to
     /// give the panels, and the old one to destroy once they have it.
     pub fn rebuild(
         &mut self,
         size: i32,
-        high_contrast: bool,
+        palette: &Palette,
     ) -> (Option<HIMAGELIST>, Option<HIMAGELIST>) {
         if self.mode == IconMode::None {
             return (None, None);
         }
         let old = self.list.take();
-        self.list = glyphs::build_image_list(size, high_contrast);
+        self.list = glyphs::build_image_list(size, palette);
         self.copied.clear();
         self.by_ext.clear();
         for side in [Side::Left, Side::Right] {

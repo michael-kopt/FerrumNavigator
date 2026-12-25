@@ -35,10 +35,12 @@ pub enum IconKind {
     Ebook,
     Email,
     Model3d,
+    /// Left behind or half done: backups, partial downloads.
+    Temporary,
 }
 
 impl IconKind {
-    pub const ALL: [IconKind; 25] = [
+    pub const ALL: [IconKind; 26] = [
         IconKind::Parent,
         IconKind::Folder,
         IconKind::File,
@@ -64,6 +66,7 @@ impl IconKind {
         IconKind::Ebook,
         IconKind::Email,
         IconKind::Model3d,
+        IconKind::Temporary,
     ];
 
     /// Position in `ALL`, for frontends that keep one image per kind.
@@ -74,52 +77,84 @@ impl IconKind {
     /// The kind of a case-folded extension (without the dot).
     pub fn for_extension(ext: &str) -> IconKind {
         match ext {
-            "txt" | "log" | "md" | "markdown" | "rst" | "nfo" | "diz" | "1st" => IconKind::Text,
-            "doc" | "docx" | "docm" | "dot" | "dotx" | "odt" | "rtf" | "wpd" | "pages" => {
-                IconKind::Document
+            "txt" | "log" | "md" | "mdx" | "markdown" | "rst" | "adoc" | "org" | "tex" | "nfo"
+            | "diz" | "1st" | "me" | "srt" | "sub" | "ass" | "vtt" => IconKind::Text,
+            "doc" | "docx" | "docm" | "dot" | "dotx" | "dotm" | "odt" | "ott" | "rtf" | "wpd"
+            | "wps" | "sxw" | "pages" => IconKind::Document,
+            "pdf" | "xps" | "oxps" | "djvu" | "ps" => IconKind::Pdf,
+            "xls" | "xlsx" | "xlsm" | "xlsb" | "xlt" | "xltx" | "xltm" | "ods" | "ots" | "csv"
+            | "tsv" | "numbers" => IconKind::Spreadsheet,
+            "ppt" | "pptx" | "pptm" | "pps" | "ppsx" | "pot" | "potx" | "odp" | "otp" => {
+                IconKind::Presentation
             }
-            "pdf" | "xps" | "oxps" | "djvu" => IconKind::Pdf,
-            "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" | "csv" | "tsv" | "numbers" => {
-                IconKind::Spreadsheet
+            "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "apng" | "gif" | "bmp" | "dib" | "tif"
+            | "tiff" | "webp" | "heic" | "heif" | "avif" | "ico" | "cur" | "ani" | "icns"
+            | "svg" | "eps" | "ai" | "emf" | "wmf" | "cdr" | "odg" | "psd" | "psb" | "raw"
+            | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2" | "jp2" | "jxl"
+            | "tga" | "pcx" | "dds" | "exr" | "hdr" | "xcf" | "kra" | "sketch" | "fig" => {
+                IconKind::Image
             }
-            "ppt" | "pptx" | "pptm" | "pps" | "ppsx" | "odp" | "key" => IconKind::Presentation,
-            "jpg" | "jpeg" | "jfif" | "png" | "gif" | "bmp" | "dib" | "tif" | "tiff" | "webp"
-            | "heic" | "heif" | "avif" | "ico" | "cur" | "svg" | "psd" | "raw" | "cr2" | "nef"
-            | "arw" | "dng" | "jxl" | "tga" | "xcf" => IconKind::Image,
-            "mp3" | "wav" | "flac" | "ogg" | "oga" | "opus" | "m4a" | "aac" | "wma" | "aiff"
-            | "aif" | "ape" | "mid" | "midi" | "alac" => IconKind::Audio,
-            "mp4" | "m4v" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "mpg" | "mpeg"
-            | "ts" | "m2ts" | "3gp" | "vob" => IconKind::Video,
-            "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz" | "zst"
-            | "lz" | "lzma" | "cab" | "arj" | "lzh" | "z" => IconKind::Archive,
-            "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "cs" | "java" | "kt"
-            | "kts" | "go" | "py" | "pyw" | "rb" | "php" | "js" | "mjs" | "cjs" | "jsx" | "tsx"
-            | "swift" | "m" | "mm" | "scala" | "lua" | "pl" | "pm" | "r" | "dart" | "zig"
-            | "hs" | "fs" | "fsx" | "vb" | "pas" | "asm" | "s" | "sql" | "html" | "htm"
-            | "xhtml" | "css" | "scss" | "less" | "json" | "jsonc" | "xml" | "xaml" | "yaml"
-            | "yml" | "toml" | "proto" | "graphql" | "vue" | "svelte" | "ipynb" | "diff"
-            | "patch" | "csproj" | "sln" | "vcxproj" | "props" | "targets" | "cmake" | "gradle"
-            | "lock" => IconKind::Code,
-            "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "sh" | "bash" | "zsh" | "fish" | "vbs"
-            | "wsf" | "ahk" => IconKind::Script,
-            "exe" | "com" | "scr" | "appref-ms" => IconKind::Executable,
-            "dll" | "sys" | "ocx" | "drv" | "cpl" | "so" | "dylib" | "lib" | "a" | "o" | "obj"
-            | "pdb" | "mui" | "efi" => IconKind::Library,
-            "ini" | "cfg" | "conf" | "config" | "inf" | "reg" | "env" | "properties"
-            | "editorconfig" | "gitignore" | "gitattributes" | "manifest" => IconKind::Config,
-            "iso" | "img" | "vhd" | "vhdx" | "vmdk" | "wim" | "esd" | "dmg" => IconKind::DiskImage,
-            "msi" | "msix" | "msixbundle" | "appx" | "appxbundle" | "msu" | "nupkg" | "deb"
-            | "rpm" | "apk" | "jar" | "whl" | "crate" | "vsix" => IconKind::Package,
-            "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" | "dbf" | "mdf" | "ldf" | "kdbx" => {
-                IconKind::Database
+            "mp3" | "wav" | "flac" | "ogg" | "oga" | "opus" | "m4a" | "m4b" | "aac" | "wma"
+            | "aiff" | "aif" | "aifc" | "ape" | "wv" | "mpc" | "ac3" | "dts" | "amr" | "caf"
+            | "au" | "mid" | "midi" | "alac" | "mod" | "s3m" | "xm" | "m3u" | "m3u8" | "pls"
+            | "cue" => IconKind::Audio,
+            "mp4" | "m4v" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "f4v" | "mpg"
+            | "mpeg" | "m2v" | "m2ts" | "mts" | "3gp" | "3g2" | "ogv" | "ogm" | "asf" | "divx"
+            | "rm" | "rmvb" | "vob" => IconKind::Video,
+            "zip" | "zipx" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz"
+            | "txz" | "zst" | "tzst" | "br" | "lz" | "lz4" | "lzma" | "cab" | "arj" | "lzh"
+            | "lha" | "ace" | "sit" | "cpio" | "z" => IconKind::Archive,
+            "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" | "inl" | "ixx"
+            | "cs" | "csx" | "java" | "kt" | "kts" | "go" | "py" | "pyw" | "pyi" | "rb" | "php"
+            | "js" | "mjs" | "cjs" | "jsx" | "ts" | "cts" | "tsx" | "swift" | "m" | "mm"
+            | "scala" | "clj" | "ex" | "exs" | "erl" | "lua" | "pl" | "pm" | "r" | "jl"
+            | "dart" | "zig" | "nim" | "ml" | "mli" | "hs" | "fs" | "fsx" | "vb" | "pas"
+            | "asm" | "s" | "f90" | "sql" | "html" | "htm" | "xhtml" | "css" | "scss" | "sass"
+            | "less" | "json" | "json5" | "jsonc" | "jsonl" | "xml" | "xsd" | "xsl" | "xslt"
+            | "dtd" | "xaml" | "yaml" | "yml" | "toml" | "proto" | "graphql" | "prisma" | "vue"
+            | "svelte" | "astro" | "razor" | "cshtml" | "asp" | "aspx" | "jsp" | "ipynb"
+            | "diff" | "patch" | "csproj" | "vbproj" | "fsproj" | "sln" | "slnx" | "vcxproj"
+            | "props" | "targets" | "rc" | "cmake" | "gradle" | "groovy" | "tf" | "hcl"
+            | "bicep" | "nix" | "gd" | "glsl" | "hlsl" | "wgsl" | "wat" | "map" | "lock" => {
+                IconKind::Code
             }
-            "pem" | "crt" | "cer" | "der" | "pfx" | "p12" | "p7b" | "csr" | "pub" | "ppk"
-            | "gpg" | "asc" | "sig" => IconKind::Certificate,
-            "ttf" | "otf" | "ttc" | "woff" | "woff2" | "fon" | "fnt" => IconKind::Font,
-            "epub" | "mobi" | "azw" | "azw3" | "fb2" | "chm" | "cbz" | "cbr" => IconKind::Ebook,
-            "eml" | "msg" | "mbox" | "pst" | "ost" | "vcf" | "ics" => IconKind::Email,
-            "stl" | "3mf" | "step" | "stp" | "iges" | "igs" | "fbx" | "glb" | "gltf" | "blend"
-            | "dae" | "ply" | "3ds" => IconKind::Model3d,
+            "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "sh" | "bash" | "zsh" | "fish" | "nu"
+            | "csh" | "ksh" | "vbs" | "wsf" | "jse" | "ahk" | "au3" => IconKind::Script,
+            "exe" | "com" | "scr" | "appref-ms" | "appimage" | "msc" => IconKind::Executable,
+            "dll" | "sys" | "ocx" | "drv" | "cpl" | "ax" | "so" | "dylib" | "lib" | "a" | "o"
+            | "obj" | "exp" | "pdb" | "ilk" | "pch" | "mui" | "efi" | "tlb" | "winmd" | "wasm"
+            | "node" | "pyd" | "pyc" | "class" | "rlib" | "rmeta" => IconKind::Library,
+            "ini" | "cfg" | "conf" | "config" | "inf" | "reg" | "env" | "properties" | "theme"
+            | "desktop" | "service" | "plist" | "rdp" | "ovpn" | "vmx" | "editorconfig"
+            | "gitignore" | "gitattributes" | "gitmodules" | "dockerignore" | "npmrc"
+            | "bashrc" | "zshrc" | "profile" | "vimrc" | "wslconfig" | "manifest" => {
+                IconKind::Config
+            }
+            "iso" | "img" | "nrg" | "mds" | "ccd" | "vhd" | "vhdx" | "avhdx" | "vmdk" | "vdi"
+            | "qcow2" | "ova" | "ovf" | "wim" | "esd" | "ffu" | "dmg" => IconKind::DiskImage,
+            "msi" | "msp" | "msix" | "msixbundle" | "appx" | "appxbundle" | "msu" | "nupkg"
+            | "deb" | "rpm" | "apk" | "aab" | "ipa" | "snap" | "flatpak" | "pkg" | "jar"
+            | "war" | "ear" | "whl" | "gem" | "crate" | "vsix" | "xpi" | "crx" => IconKind::Package,
+            "db" | "db3" | "sqlite" | "sqlite3" | "duckdb" | "mdb" | "accdb" | "dbf" | "mdf"
+            | "ldf" | "ndf" | "sdf" | "odb" | "1cd" | "parquet" | "arrow" | "avro" | "gguf"
+            | "safetensors" | "onnx" | "npy" | "npz" | "kdbx" => IconKind::Database,
+            "pem" | "key" | "crt" | "cer" | "der" | "pfx" | "p12" | "p7b" | "p8" | "csr"
+            | "pub" | "ppk" | "jks" | "keystore" | "gpg" | "asc" | "sig" | "minisig" | "md5"
+            | "sha1" | "sha256" | "sha512" | "sfv" => IconKind::Certificate,
+            "ttf" | "otf" | "ttc" | "woff" | "woff2" | "eot" | "fon" | "fnt" | "pfb" => {
+                IconKind::Font
+            }
+            "epub" | "mobi" | "azw" | "azw3" | "kfx" | "fb2" | "lit" | "chm" | "hlp" | "cbz"
+            | "cbr" | "cb7" | "cbt" => IconKind::Ebook,
+            "eml" | "emlx" | "msg" | "oft" | "mbox" | "pst" | "ost" | "vcf" | "ics" => {
+                IconKind::Email
+            }
+            "stl" | "3mf" | "step" | "stp" | "iges" | "igs" | "fbx" | "glb" | "gltf" | "usd"
+            | "usdz" | "blend" | "dae" | "ply" | "3ds" | "3dm" | "skp" | "scad" | "dwg" | "dxf"
+            | "ifc" | "f3d" | "sldprt" | "sldasm" => IconKind::Model3d,
+            "tmp" | "temp" | "bak" | "bk" | "bkp" | "backup" | "old" | "orig" | "rej" | "part"
+            | "partial" | "crdownload" | "download" | "swp" | "swo" | "wbk" | "chk" | "gid"
+            | "dmp" | "$$$" | "~" => IconKind::Temporary,
             _ => IconKind::File,
         }
     }
@@ -182,6 +217,12 @@ mod tests {
             IconKind::Executable
         );
         assert_eq!(IconKind::for_entry(&file("build.ps1")), IconKind::Script);
+        assert_eq!(IconKind::for_entry(&file("index.ts")), IconKind::Code);
+        assert_eq!(IconKind::for_entry(&file("id.key")), IconKind::Certificate);
+        assert_eq!(
+            IconKind::for_entry(&file("film.mkv.part")),
+            IconKind::Temporary
+        );
         assert_eq!(IconKind::for_entry(&file("Makefile")), IconKind::File);
         assert_eq!(IconKind::for_entry(&file("unknown.xyz")), IconKind::File);
     }

@@ -61,7 +61,10 @@ there:
     compare_seconds=2           Dates this far apart count as the same
     unpack_ask_gb=10            Unpacking more than this asks first
     unpack_ask_files=100000
-    color=#c04040 exe bat cmd   The color of names with these extensions
+    font=IBM Plex Mono 11       The font of the file lists and its size; empty
+                                is Consolas 10
+    color=#c04040 exe bat cmd   The color of names with these extensions, in
+                                place of the one of their type
     key.copy=F5                 Shortcuts, see SHORTCUTS.txt
 
 

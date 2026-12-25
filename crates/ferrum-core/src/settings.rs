@@ -26,6 +26,8 @@ pub struct Settings {
     pub window: Option<WindowPlacement>,
     pub panels: [PanelSettings; 2],
     pub theme: ThemeChoice,
+    /// The font of the file lists, as `Name size`; see [`parse_font`].
+    pub font: String,
     pub function_keys: bool,
     /// `key.<action>=<chords>` overrides, in file order (see `keymap`).
     pub keys: Vec<(String, String)>,
@@ -52,11 +54,13 @@ pub struct Settings {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ThemeChoice {
-    /// The Windows colors (always used in high contrast).
+    /// Light or dark, as Windows is set.
     #[default]
     System,
-    /// Charcoal, silver, teal and yellow.
-    Navigator,
+    /// Black on light grey.
+    Light,
+    /// White and grey on near black.
+    Dark,
 }
 
 /// `color=#rrggbb ext ext …`: names with these extensions use the color.
@@ -76,6 +80,7 @@ impl Default for Settings {
             window: None,
             panels: Default::default(),
             theme: ThemeChoice::System,
+            font: String::new(),
             function_keys: true,
             editor: String::new(),
             winrar: String::new(),
@@ -166,7 +171,9 @@ impl Settings {
             "window" => self.window = parse_window(value).or(self.window),
             "theme" => match value {
                 "system" => self.theme = ThemeChoice::System,
-                "navigator" => self.theme = ThemeChoice::Navigator,
+                "light" => self.theme = ThemeChoice::Light,
+                // Its name in 1.0.
+                "dark" | "navigator" => self.theme = ThemeChoice::Dark,
                 _ => {}
             },
             "function_keys" => match value {
@@ -174,6 +181,7 @@ impl Settings {
                 "1" => self.function_keys = true,
                 _ => {}
             },
+            "font" => value.clone_into(&mut self.font),
             "editor" => value.clone_into(&mut self.editor),
             "winrar" => value.clone_into(&mut self.winrar),
             "unpack_ask_gb" => {
@@ -238,8 +246,10 @@ impl Settings {
         }
         text.push_str(match self.theme {
             ThemeChoice::System => "theme=system\n",
-            ThemeChoice::Navigator => "theme=navigator\n",
+            ThemeChoice::Light => "theme=light\n",
+            ThemeChoice::Dark => "theme=dark\n",
         });
+        text.push_str(&format!("font={}\n", self.font));
         text.push_str(&format!("function_keys={}\n", u8::from(self.function_keys)));
         text.push_str(&format!("editor={}\n", self.editor));
         text.push_str(&format!("winrar={}\n", self.winrar));
@@ -360,6 +370,19 @@ fn parse_tab(value: &str) -> Option<SavedTab> {
         location,
         sort: Sort { key, descending },
     })
+}
+
+/// The name and size in points of a `font=` line. Either may be left out,
+/// and a size nobody could read or fit counts as left out.
+pub fn parse_font(value: &str) -> (Option<&str>, Option<f32>) {
+    let value = value.trim();
+    let (name, last) = value.rsplit_once([' ', ',']).unwrap_or(("", value));
+    let (name, size) = match last.parse::<f32>() {
+        Ok(size) => (name, (6.0..=36.0).contains(&size).then_some(size)),
+        Err(_) => (value, None),
+    };
+    let name = name.trim_end_matches([' ', ',']);
+    ((!name.is_empty()).then_some(name), size)
 }
 
 fn parse_extension_color(value: &str) -> Option<ExtensionColor> {
@@ -522,7 +545,8 @@ mod tests {
             active_tab: 1,
             columns: vec![60, 90, 140],
         };
-        settings.theme = ThemeChoice::Navigator;
+        settings.theme = ThemeChoice::Dark;
+        settings.font = "IBM Plex Mono 11".into();
         settings.function_keys = false;
         settings.winrar = r"D:\Some Folder\WinRAR\".into();
         settings.unpack_ask_gb = 3;
@@ -551,6 +575,25 @@ mod tests {
     fn text_round_trips() {
         let settings = sample();
         assert_eq!(Settings::parse(&settings.to_text()), Some(settings));
+    }
+
+    #[test]
+    fn a_font_is_a_name_and_a_size() {
+        assert_eq!(
+            parse_font("IBM Plex Mono 11"),
+            (Some("IBM Plex Mono"), Some(11.0))
+        );
+        assert_eq!(parse_font("Consolas, 10.5"), (Some("Consolas"), Some(10.5)));
+        assert_eq!(parse_font("Cascadia Mono"), (Some("Cascadia Mono"), None));
+        assert_eq!(parse_font("12"), (None, Some(12.0)));
+        assert_eq!(parse_font("Consolas 500"), (Some("Consolas"), None));
+        assert_eq!(parse_font(" "), (None, None));
+    }
+
+    #[test]
+    fn the_palette_of_1_0_is_the_dark_theme() {
+        let settings = Settings::parse("version=1\ntheme=navigator\nend\n").unwrap();
+        assert_eq!(settings.theme, ThemeChoice::Dark);
     }
 
     #[test]

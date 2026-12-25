@@ -9,6 +9,7 @@ mod app;
 mod chrome;
 #[cfg(windows)]
 mod copy_ops;
+mod dark;
 mod drives;
 #[cfg(windows)]
 mod drop_target;
