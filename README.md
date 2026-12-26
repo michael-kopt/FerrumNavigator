@@ -1,6 +1,6 @@
 # Ferrum Navigator
 
-[![CI](https://github.com/michael-kopt/FerrumNavigator/actions/workflows/ci.yml/badge.svg)](https://github.com/michael-kopt/FerrumNavigator/actions/workflows/ci.yml)
+[![CI](https://github.com/michael-kopt/FerrumNavigator/actions/workflows/ci.yml/badge.svg)](https://github.com/michael-kopt/FerrumNavigator/actions/workflows/ci.yml) [![Security](https://github.com/michael-kopt/FerrumNavigator/actions/workflows/security.yml/badge.svg)](https://github.com/michael-kopt/FerrumNavigator/actions/workflows/security.yml)
 
 A keyboard-driven file manager with two panels for Windows 11 (x64), written in Rust with native Windows controls.
 
@@ -18,12 +18,18 @@ Download the ZIP from the [latest release](https://github.com/michael-kopt/Ferru
 
 The program is not signed, so Windows may warn at the first start, and Smart App Control may block it. [docs/README.txt](docs/README.txt) explains how to check the download, and where the settings are.
 
+From version 1.1.0 on, the [GitHub CLI](https://cli.github.com) can also show that a ZIP was built by this repository's pipeline:
+
+```powershell
+gh attestation verify fn-1.1.0-windows-x64.zip --repo michael-kopt/FerrumNavigator
+```
+
 ## Main keys
 
 | Key | Action |
 |---|---|
 | Tab, Enter, Backspace | Other panel, open, go up |
-| Insert | Mark |
+| Insert, Space, Ctrl+A | Mark; Space also adds up a folder; mark all |
 | F3, F4 | View, edit |
 | F5, F6, F7, F8 | Copy, move, new folder, Recycle Bin |
 | Alt+F5, Alt+F9 | Pack, unpack |

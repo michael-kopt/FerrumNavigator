@@ -1,5 +1,36 @@
 FERRUM NAVIGATOR - RELEASE NOTES
 
+VERSION 1.1
+
+Look
+  - Light and Dark themes, for all windows of the program. As before, a
+    contrast theme of Windows is respected.
+  - A monospaced file list, and names in colors by file type.
+  - A drive button with the free space above each panel. Columns can fit what
+    is in them, folders are shown in [brackets], and extensions can stand next
+    to the names (View menu).
+
+Copying and packing
+  - Advanced options when copying and moving, among them the type of files and
+    what to do with files that are there already.
+  - A queue, and transfers in the background with a progress bar above the
+    function keys.
+  - Packs 7z, TAR, TGZ and GZ besides ZIP, and RAR with an installed WinRAR,
+    with a compression rate. Can delete the files when they are packed, or
+    make an archive of each. Single .gz files open as archives.
+
+Tools
+  - Multi-rename and synchronizing are arranged anew, with more on one screen,
+    and open maximized.
+
+Panels
+  - Ctrl+A marks everything. Space marks and adds up the size of a folder.
+  - Tabs can be locked, named, saved to a file and copied to the other panel.
+  - A right click marks, holding the right button opens the menu of Explorer,
+    two slow clicks rename.
+  - Choosing a drive that the other panel shows opens the same folder.
+
+
 VERSION 1.0
 
 The first release.
@@ -23,7 +54,7 @@ WHAT IS NOT SUPPORTED
 Archives
   - Passwords, in any format.
   - Changing or deleting files in an archive. Adding works for ZIP only.
-  - Making TAR, 7z or RAR archives.
+  - Making self-extracting archives, or archives in several parts.
   - ZIP files packed by methods other than Deflate, such as LZMA or AES.
   - PPMd in 7z. RAR archives in several parts, and self-extracting ones.
   - Symbolic links and sparse files in archives are not unpacked; the program
