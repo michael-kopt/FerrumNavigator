@@ -11,8 +11,11 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::archive::Format;
 use crate::loader::Side;
-use crate::rename::Preset;
+use crate::navigator::{TabLock, TabTag};
+use crate::plan::Overwrite;
+use crate::rename::{Preset, Typed};
 use crate::sort::{Sort, SortKey};
 
 const VERSION: u32 = 1;
@@ -31,6 +34,12 @@ pub struct Settings {
     pub function_keys: bool,
     /// Files that can be run come right after the folders.
     pub programs_first: bool,
+    /// Extensions stay with the names; their column is only for sorting.
+    pub full_names: bool,
+    /// Columns are as wide as what is in them.
+    pub fit_columns: bool,
+    /// Folders are shown as `[name]`.
+    pub folder_brackets: bool,
     /// `key.<action>=<chords>` overrides, in file order (see `keymap`).
     pub keys: Vec<(String, String)>,
     pub extension_colors: Vec<ExtensionColor>,
@@ -52,6 +61,89 @@ pub struct Settings {
     pub branch: String,
     /// Saved rules of the multi-rename window.
     pub rename_presets: Vec<Preset>,
+    pub rename_typed: Typed,
+    /// Typed before in the window for synchronizing, the latest first.
+    pub sync_masks: Vec<String>,
+    pub copy: CopySettings,
+}
+
+/// What the copy and move window starts with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopySettings {
+    pub overwrite: Overwrite,
+    /// The boxes that are checked, of [`CopySettings::BOXES`].
+    pub checked: Vec<&'static str>,
+    /// The advanced options are shown.
+    pub advanced: bool,
+    /// Typed before, the latest first.
+    pub targets: Vec<String>,
+    pub types: Vec<String>,
+    /// For new archives: the format, and how hard to compress, 0 to 9.
+    pub packer: Format,
+    pub pack_level: u8,
+}
+
+impl Default for CopySettings {
+    fn default() -> Self {
+        Self {
+            overwrite: Overwrite::Ask,
+            checked: Vec::new(),
+            advanced: false,
+            targets: Vec::new(),
+            types: Vec::new(),
+            packer: Format::Zip,
+            pack_level: crate::pack::LEVEL,
+        }
+    }
+}
+
+impl CopySettings {
+    pub const BOXES: [&'static str; 7] = [
+        "verify",
+        "permissions",
+        "skip_unreadable",
+        "replace_read_only",
+        "skip_links",
+        "sparse",
+        "hard_links",
+    ];
+    const REMEMBERED: usize = 20;
+
+    /// Puts `text` first in a list of typed texts.
+    pub fn remember(list: &mut Vec<String>, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        list.retain(|t| t.to_lowercase() != text.to_lowercase());
+        list.insert(0, text.to_owned());
+        list.truncate(Self::REMEMBERED);
+    }
+
+    fn read(&mut self, value: &str) {
+        for word in value.split_whitespace() {
+            if let Some((rule, ..)) = Overwrite::ALL.iter().find(|(_, key, _)| *key == word) {
+                self.overwrite = *rule;
+            }
+            self.checked
+                .extend(Self::BOXES.iter().find(|name| **name == word));
+        }
+    }
+
+    fn write(&self, text: &mut String) {
+        let rule = Overwrite::ALL.iter().find(|(o, ..)| *o == self.overwrite);
+        let mut words = vec![rule.map_or("ask", |(_, key, _)| key)];
+        words.extend(&self.checked);
+        text.push_str(&format!("copy_options={}\n", words.join(" ")));
+        text.push_str(&format!("copy_show_advanced={}\n", u8::from(self.advanced)));
+        text.push_str(&format!("packer={}\n", &self.packer.ending()[1..]));
+        text.push_str(&format!("pack_level={}\n", self.pack_level));
+        for (key, list) in [("copy_target", &self.targets), ("copy_type", &self.types)] {
+            for typed in list.iter().filter(|t| !t.contains(['\r', '\n'])) {
+                text.push_str(&format!("{key}={typed}\n"));
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,6 +177,9 @@ impl Default for Settings {
             font: String::new(),
             function_keys: true,
             programs_first: false,
+            full_names: false,
+            fit_columns: false,
+            folder_brackets: true,
             editor: String::new(),
             winrar: String::new(),
             unpack_ask_gb: 10,
@@ -95,6 +190,9 @@ impl Default for Settings {
             update_found: String::new(),
             branch: String::new(),
             rename_presets: Vec::new(),
+            rename_typed: Typed::default(),
+            sync_masks: Vec::new(),
+            copy: CopySettings::default(),
             keys: Vec::new(),
             extension_colors: Vec::new(),
         }
@@ -124,6 +222,116 @@ pub struct PanelSettings {
 pub struct SavedTab {
     pub location: PathBuf,
     pub sort: Sort,
+    pub tag: TabTag,
+}
+
+impl PanelSettings {
+    /// Reads one line about the panel's tabs. False when it is not one.
+    fn read_tab_line(&mut self, key: &str, value: &str) -> bool {
+        match (key, self.tabs.last_mut()) {
+            ("tab", _) => self.tabs.extend(parse_tab(value)),
+            ("tab_name", Some(tab)) => {
+                tab.tag.name = (!value.is_empty()).then(|| value.to_owned());
+            }
+            ("tab_lock", Some(tab)) => {
+                tab.tag.lock = match value.split_once(' ') {
+                    None if value == "folder" => TabLock::Folder,
+                    Some(("home", home)) => TabLock::Home(PathBuf::from(home.trim())),
+                    _ => TabLock::Open,
+                }
+            }
+            ("active_tab", _) => self.active_tab = value.parse().unwrap_or(0),
+            _ => return false,
+        }
+        true
+    }
+
+    fn write_tabs(&self, text: &mut String, name: &str) {
+        for tab in &self.tabs {
+            text.push_str(&format!(
+                "{name}.tab={} {} {}\n",
+                sort_key_name(tab.sort.key),
+                if tab.sort.descending { "desc" } else { "asc" },
+                tab.location.display()
+            ));
+            if let Some(given) = &tab.tag.name {
+                text.push_str(&format!("{name}.tab_name={given}\n"));
+            }
+            match &tab.tag.lock {
+                TabLock::Open => {}
+                TabLock::Folder => text.push_str(&format!("{name}.tab_lock=folder\n")),
+                TabLock::Home(home) => {
+                    text.push_str(&format!("{name}.tab_lock=home {}\n", home.display()));
+                }
+            }
+        }
+        text.push_str(&format!("{name}.active_tab={}\n", self.active_tab));
+    }
+}
+
+/// What a file of saved tabs holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabFile {
+    /// One panel's tabs, for whichever panel loads them.
+    One(PanelSettings),
+    Both(Box<[PanelSettings; 2]>),
+}
+
+const TAB_FILE: &str = "ferrum_tabs=1";
+
+impl TabFile {
+    pub fn to_text(&self) -> String {
+        let mut text = format!("{TAB_FILE}\n");
+        match self {
+            TabFile::One(panel) => panel.write_tabs(&mut text, "panel"),
+            TabFile::Both(panels) => {
+                for side in [Side::Left, Side::Right] {
+                    panels[side.index()].write_tabs(&mut text, side_name(side));
+                }
+            }
+        }
+        text.push_str(END);
+        text.push('\n');
+        text
+    }
+
+    /// `None` when the text is not a complete file of tabs, or has none.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut lines = text
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'));
+        if lines.next()? != TAB_FILE {
+            return None;
+        }
+        let mut one = PanelSettings::default();
+        let mut both = [PanelSettings::default(), PanelSettings::default()];
+        loop {
+            let line = lines.next()?;
+            if line == END {
+                break;
+            }
+            let Some((name, value)) = line.split_once('=') else {
+                continue;
+            };
+            let Some((panel, key)) = name.trim().split_once('.') else {
+                continue;
+            };
+            let panel = match parse_side(panel) {
+                Some(side) => &mut both[side.index()],
+                None => &mut one,
+            };
+            panel.read_tab_line(key, value.trim());
+        }
+        if !one.tabs.is_empty() {
+            Some(TabFile::One(one))
+        } else if both.iter().any(|panel| !panel.tabs.is_empty()) {
+            Some(TabFile::Both(Box::new(both)))
+        } else {
+            None
+        }
+    }
 }
 
 impl Settings {
@@ -185,6 +393,9 @@ impl Settings {
                 _ => {}
             },
             "programs_first" => self.programs_first = value == "1",
+            "full_names" => self.full_names = value == "1",
+            "fit_columns" => self.fit_columns = value == "1",
+            "folder_brackets" => self.folder_brackets = value != "0",
             "font" => value.clone_into(&mut self.font),
             "editor" => value.clone_into(&mut self.editor),
             "winrar" => value.clone_into(&mut self.winrar),
@@ -203,7 +414,23 @@ impl Settings {
             "update_found" => value.clone_into(&mut self.update_found),
             "branch" => value.clone_into(&mut self.branch),
             "rename_preset" => self.rename_presets.extend(Preset::parse(value)),
+            "sync_mask" => self.sync_masks.push(value.to_owned()),
+            "copy_options" => self.copy.read(value),
+            "copy_show_advanced" => self.copy.advanced = value != "0",
+            "packer" => {
+                let known = Format::ALL.into_iter().find(|f| &f.ending()[1..] == value);
+                self.copy.packer = known.unwrap_or(self.copy.packer);
+            }
+            "pack_level" => {
+                let level = value.parse().ok().filter(|level| *level <= 9);
+                self.copy.pack_level = level.unwrap_or(self.copy.pack_level);
+            }
+            "copy_target" => self.copy.targets.push(value.to_owned()),
+            "copy_type" => self.copy.types.push(value.to_owned()),
             "color" => self.extension_colors.extend(parse_extension_color(value)),
+            _ if key.starts_with("rename_typed.") => {
+                self.rename_typed.read(&key["rename_typed.".len()..], value);
+            }
             _ if key.starts_with("key.") => {
                 self.keys
                     .push((key["key.".len()..].to_owned(), value.to_owned()));
@@ -217,8 +444,7 @@ impl Settings {
                 };
                 let panel = &mut self.panels[side.index()];
                 match key {
-                    "tab" => panel.tabs.extend(parse_tab(value)),
-                    "active_tab" => panel.active_tab = value.parse().unwrap_or(0),
+                    _ if panel.read_tab_line(key, value) => {}
                     "columns" => {
                         let widths: Option<Vec<i32>> = value
                             .split_whitespace()
@@ -259,6 +485,12 @@ impl Settings {
             "programs_first={}\n",
             u8::from(self.programs_first)
         ));
+        text.push_str(&format!("full_names={}\n", u8::from(self.full_names)));
+        text.push_str(&format!("fit_columns={}\n", u8::from(self.fit_columns)));
+        text.push_str(&format!(
+            "folder_brackets={}\n",
+            u8::from(self.folder_brackets)
+        ));
         text.push_str(&format!("editor={}\n", self.editor));
         text.push_str(&format!("winrar={}\n", self.winrar));
         text.push_str(&format!("unpack_ask_gb={}\n", self.unpack_ask_gb));
@@ -271,6 +503,11 @@ impl Settings {
         for preset in &self.rename_presets {
             text.push_str(&format!("rename_preset={}\n", preset.to_line()));
         }
+        self.rename_typed.write(&mut text);
+        for mask in self.sync_masks.iter().filter(|m| !m.contains(['\r', '\n'])) {
+            text.push_str(&format!("sync_mask={mask}\n"));
+        }
+        self.copy.write(&mut text);
         for color in &self.extension_colors {
             text.push_str(&format!(
                 "color=#{:06x} {}\n",
@@ -284,15 +521,7 @@ impl Settings {
         for side in [Side::Left, Side::Right] {
             let panel = &self.panels[side.index()];
             let name = side_name(side);
-            for tab in &panel.tabs {
-                text.push_str(&format!(
-                    "{name}.tab={} {} {}\n",
-                    sort_key_name(tab.sort.key),
-                    if tab.sort.descending { "desc" } else { "asc" },
-                    tab.location.display()
-                ));
-            }
-            text.push_str(&format!("{name}.active_tab={}\n", panel.active_tab));
+            panel.write_tabs(&mut text, name);
             if !panel.columns.is_empty() {
                 let widths: Vec<String> = panel.columns.iter().map(i32::to_string).collect();
                 text.push_str(&format!("{name}.columns={}\n", widths.join(" ")));
@@ -377,6 +606,7 @@ fn parse_tab(value: &str) -> Option<SavedTab> {
     Some(SavedTab {
         location,
         sort: Sort { key, descending },
+        tag: TabTag::default(),
     })
 }
 
@@ -541,12 +771,20 @@ mod tests {
                 SavedTab {
                     location: PathBuf::from(r"C:\Program Files\Some App"),
                     sort: Sort::default(),
+                    tag: TabTag {
+                        name: Some("Apps & more".into()),
+                        lock: TabLock::Folder,
+                    },
                 },
                 SavedTab {
                     location: PathBuf::from(r"\\server\share"),
                     sort: Sort {
                         key: SortKey::Modified,
                         descending: true,
+                    },
+                    tag: TabTag {
+                        name: None,
+                        lock: TabLock::Home(PathBuf::from(r"\\server\share\my docs")),
                     },
                 },
             ],
@@ -557,6 +795,25 @@ mod tests {
         settings.font = "IBM Plex Mono 11".into();
         settings.function_keys = false;
         settings.programs_first = true;
+        settings.full_names = true;
+        settings.fit_columns = true;
+        settings.folder_brackets = false;
+        settings.copy.overwrite = Overwrite::Older;
+        settings.copy.checked = vec!["verify", "sparse"];
+        settings.copy.advanced = true;
+        settings.copy.packer = Format::Seven;
+        settings.copy.pack_level = 9;
+        for typed in [r"D:\a\", r"E:\b c\", r"d:\A\"] {
+            CopySettings::remember(&mut settings.copy.targets, typed);
+        }
+        assert_eq!(settings.copy.targets, [r"d:\A\", r"E:\b c\"]);
+        for text in [" ", "a=b", "\"x\" ", " "] {
+            Typed::remember(&mut settings.rename_typed.replaces, text);
+        }
+        assert_eq!(settings.rename_typed.replaces, [" ", "\"x\" ", "a=b"]);
+        settings.rename_typed.masks = vec!["[C:3] [N]".to_owned()];
+        settings.sync_masks = vec!["*.txt;*.md|x*".to_owned()];
+        settings.copy.types = vec!["*.txt;*.md|x*".to_owned()];
         settings.winrar = r"D:\Some Folder\WinRAR\".into();
         settings.unpack_ask_gb = 3;
         settings.unpack_ask_files = 7;
@@ -576,8 +833,29 @@ mod tests {
                 key: SortKey::Extension,
                 descending: false,
             },
+            tag: TabTag::default(),
         });
         settings
+    }
+
+    #[test]
+    fn files_of_tabs_round_trip() {
+        let panels = sample().panels.map(|panel| PanelSettings {
+            columns: Vec::new(),
+            ..panel
+        });
+        let one = TabFile::One(panels[0].clone());
+        let both = TabFile::Both(Box::new(panels));
+        for file in [one, both] {
+            let text = file.to_text();
+            assert_eq!(TabFile::parse(&text), Some(file));
+            assert_eq!(
+                TabFile::parse(text.trim_end().trim_end_matches("end")),
+                None
+            );
+        }
+        assert_eq!(TabFile::parse("ferrum_tabs=1\nend\n"), None);
+        assert_eq!(TabFile::parse("version=1\nend\n"), None);
     }
 
     #[test]

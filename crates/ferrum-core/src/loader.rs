@@ -159,6 +159,7 @@ fn attributes_of(_name: &std::ffi::OsStr, metadata: &std::fs::Metadata) -> Attri
         hidden: raw & 0x2 != 0,
         system: raw & 0x4 != 0,
         reparse_point: raw & 0x400 != 0,
+        archive: raw & 0x20 != 0,
     }
 }
 
@@ -169,6 +170,7 @@ fn attributes_of(name: &std::ffi::OsStr, metadata: &std::fs::Metadata) -> Attrib
         read_only: metadata.permissions().readonly(),
         system: false,
         reparse_point: metadata.file_type().is_symlink(),
+        archive: false,
     }
 }
 

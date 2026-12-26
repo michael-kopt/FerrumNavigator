@@ -679,7 +679,7 @@ mod tests {
         let (mut rows, summary) =
             scan_all(query.clone(), enumerator, sensitive, Some(keeper(temp)));
         assert_eq!(summary.failed, None);
-        rows.show_same(false);
+        rows.show(crate::sync::tests::DIFFERENCES);
         rows
     }
 

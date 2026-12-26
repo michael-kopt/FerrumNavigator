@@ -18,6 +18,7 @@
 //! No `RefCell` borrow is held while messages are sent to controls.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,47 +26,55 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ferrum_core::archive;
-use ferrum_core::archive::{Archives, Extracting};
+use ferrum_core::archive::{Archives, Extracting, Format};
 use ferrum_core::job::{Answer, Failure, FileOps, Job, Keep, Options, Report, Verify};
 use ferrum_core::journal::{self, Interrupted, Record};
+use ferrum_core::mask::Mask;
 use ferrum_core::pack::{self, Packing};
 use ferrum_core::plan::{
-    self, Choice, Conflict, Destination, Links, NodeKind, Operation, Plan, PlanError, Planner,
-    Refusal, Request, Steps, Unpack,
+    self, Choice, Conflict, Destination, Links, NodeKind, Operation, Overwrite, Plan, PlanError,
+    Planner, Reason, Refusal, Request, Steps, Unpack,
 };
+use ferrum_core::settings::CopySettings;
 use ferrum_core::sync_plan;
-use ferrum_core::text::{group_digits, human_bytes};
+use ferrum_core::text::{group_digits, human_bytes, size_beside, time_left};
 use ferrum_core::{Enumerator, Waker, fileops};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, CreateFontIndirectW, DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK,
-    DeleteObject, DrawTextW, GetDC, HBRUSH, HFONT, HGDIOBJ, ReleaseDC, SelectObject,
+    DeleteObject, DrawTextW, GetDC, HBRUSH, HFONT, HGDIOBJ, InvalidateRect, ReleaseDC,
+    SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    EM_SETSEL, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_TEXT,
+    LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_TEXT,
     LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_SETEXTENDEDLISTVIEWSTYLE,
     LVM_SETITEMCOUNT, LVN_GETDISPINFOW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
     LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, NMHDR, NMLVDISPINFOW, PBM_SETPOS, PBM_SETRANGE32,
-    WC_BUTTONW, WC_EDITW, WC_LISTVIEWW, WC_STATICW,
+    WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_LISTVIEWW, WC_STATICW,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, IsWindowEnabled, SetFocus,
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus, VIRTUAL_KEY, VK_F2, VK_F7, VK_F8,
 };
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_READONLY, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GWL_STYLE,
-    GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IDYES,
-    IsChild, IsDialogMessageW, IsWindowVisible, LoadCursorW, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK,
-    MB_YESNO, MSG, MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW, RegisterClassExW,
-    SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_DPICHANGED, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU,
+    AppendMenuW, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SETEDITSEL, CBS_AUTOHSCROLL,
+    CBS_DROPDOWN, CBS_DROPDOWNLIST, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, FLASHW_ALL, FLASHW_TIMERNOFG,
+    FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetForegroundWindow,
+    GetParent, GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IDYES, IsChild,
+    IsDialogMessageW, IsWindowVisible, LoadCursorW, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_YESNO,
+    MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW,
+    RegisterClassExW, SC_MINIMIZE, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOW, SW_SHOWNA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY,
+    WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_GROUP, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     WS_TABSTOP, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
@@ -73,6 +82,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 use crate::accessible;
 use crate::copy_ops::{WindowsOps, same_volume};
 use crate::format;
+use crate::meter::Meter;
 
 /// To the main window: lParam is a `Box<Finished>`.
 pub const WM_APP_TRANSFERRED: u32 = WM_APP + 40;
@@ -93,6 +103,8 @@ const WM_APP_JOB: u32 = WM_APP + 42;
 pub const WM_APP_INTERRUPTED: u32 = WM_APP + 44;
 /// To itself: destroy the window, outside any of its own methods.
 const WM_APP_GONE: u32 = WM_APP + 43;
+/// To the main window: lParam is a `Box<CopySettings>`, to be saved.
+pub const WM_APP_COPY_SETTINGS: u32 = WM_APP + 45;
 
 const CLASS: PCWSTR = w!("FerrumTransfer");
 const PROGRESS_CLASS: PCWSTR = w!("msctls_progress32");
@@ -100,6 +112,13 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
 const BS_DEFPUSHBUTTON: u32 = 0x0001;
 const BS_AUTOCHECKBOX: u32 = 0x0003;
+const BS_PUSHLIKE: u32 = 0x1000;
+const BS_GROUPBOX: u32 = 0x0007;
+const BS_AUTORADIOBUTTON: u32 = 0x0009;
+const SS_CENTER: u32 = 0x0001;
+const SS_RIGHT: u32 = 0x0002;
+const SS_ETCHEDHORZ: u32 = 0x0010;
+const SS_PATHELLIPSIS: u32 = 0x8000;
 const SS_NOPREFIX: u32 = 0x0080;
 const SS_EDITCONTROL: u32 = 0x2000;
 
@@ -111,7 +130,7 @@ const QUIET: Duration = Duration::from_millis(400);
 /// for this long.
 const GUARD: Duration = Duration::from_millis(600);
 /// Steps of the progress bar.
-const BAR: u64 = 1000;
+const BAR: f64 = 1000.0;
 
 const ID_OK: u16 = 1;
 const ID_CANCEL: u16 = 2;
@@ -136,6 +155,68 @@ const ID_REPORT: u16 = 122;
 const ID_RETRY: u16 = 130;
 const ID_PASS: u16 = 131;
 const ID_PASS_ALL: u16 = 132;
+const ID_FROM: u16 = 140;
+const ID_TO: u16 = 141;
+const ID_SHARE: u16 = 142;
+const ID_RATE: u16 = 143;
+const ID_FILES: u16 = 144;
+const ID_BYTES: u16 = 145;
+const ID_PAUSE: u16 = 146;
+const ID_BACKGROUND: u16 = 147;
+const ID_NEW_FOLDER: u16 = 150;
+const ID_TYPE_LABEL: u16 = 151;
+const ID_TYPE: u16 = 152;
+const ID_TYPES: u16 = 153;
+const ID_COUNT: u16 = 154;
+const ID_QUEUE: u16 = 155;
+const ID_ADVANCED: u16 = 157;
+const ID_LINE: u16 = 158;
+const ID_RULE_LABEL: u16 = 159;
+const ID_RULE: u16 = 160;
+const ID_SAVE: u16 = 161;
+const ID_UNREADABLE: u16 = 162;
+const ID_PROTECTED: u16 = 163;
+const ID_ALL_FOLDERS: u16 = 164;
+/// The packers, in the order of `Format::ALL`.
+const ID_PACKERS: [u16; 6] = [170, 171, 172, 173, 174, 175];
+const ID_PACKER_BOX: u16 = 176;
+const ID_LEVEL_LABEL: u16 = 177;
+const ID_LEVEL: u16 = 178;
+const ID_MOVE_IN: u16 = 179;
+const ID_SEPARATE: u16 = 180;
+
+/// The boxes whose state can be saved, by their names in the settings.
+const SAVED_BOXES: [(&str, u16); 7] = [
+    ("verify", ID_VERIFY),
+    ("permissions", ID_PERMISSIONS),
+    ("skip_unreadable", ID_UNREADABLE),
+    ("replace_read_only", ID_PROTECTED),
+    ("skip_links", ID_LINKS),
+    ("sparse", ID_STORAGE),
+    ("hard_links", ID_HARD_LINKS),
+];
+
+/// Offered for "Only files of this type".
+const TYPES: [(&str, &str); 6] = [
+    (
+        "Documents",
+        "*.txt;*.md;*.pdf;*.doc;*.docx;*.odt;*.rtf;*.xls;*.xlsx;*.ods;*.csv;*.ppt;*.pptx",
+    ),
+    (
+        "Pictures",
+        "*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.tif;*.tiff;*.webp;*.heic;*.svg",
+    ),
+    (
+        "Music and video",
+        "*.mp3;*.flac;*.wav;*.m4a;*.ogg;*.mp4;*.mkv;*.avi;*.mov;*.webm",
+    ),
+    (
+        "Archives",
+        "*.zip;*.rar;*.7z;*.tar;*.gz;*.tgz;*.bz2;*.xz;*.zst",
+    ),
+    ("Programs", "*.exe;*.dll;*.msi;*.bat;*.cmd;*.ps1;*.com"),
+    ("All but temporary files", "|*.tmp;*.bak;*.old;~*"),
+];
 
 const COLUMNS: [(&str, i32); 4] = [
     ("Already there", 250),
@@ -170,6 +251,10 @@ pub struct Sources {
     pub unpacking: Option<Unpacking>,
     /// Set when they may go into an archive.
     pub packing: Option<IntoArchive>,
+    /// How many files and folders these are, and the size of the files.
+    pub count: Option<(u64, u64, u64)>,
+    /// Folders marked in the other panel, which can all get a copy.
+    pub folders: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -270,6 +355,8 @@ struct Review {
 
 enum Phase {
     Ask,
+    /// For its turn, after those asked for before.
+    Waiting,
     /// Planning, or turning the plan into steps.
     Working,
     Review(Review),
@@ -312,6 +399,19 @@ struct Transfer {
     options: Cell<Options>,
     /// What was planned last, to plan it again with paths kept.
     request: RefCell<Option<Request>>,
+    /// For what is there already, chosen beforehand.
+    rule: Cell<Overwrite>,
+    copy: RefCell<CopySettings>,
+    /// How hard to compress, and whether packing deletes the files.
+    pack: Cell<(u8, bool)>,
+    /// Shown in the list of background transfers instead of a window.
+    background: Cell<bool>,
+    /// The user went on with something else: never stop them from that.
+    apart: Cell<bool>,
+    /// Folders left out because they cannot be read.
+    unread: RefCell<String>,
+    meter: RefCell<Meter>,
+    share: Cell<f64>,
     /// The review offers to keep paths.
     same_names: Cell<bool>,
     mailbox: Arc<Mutex<Option<Mail>>>,
@@ -396,11 +496,19 @@ pub fn temporary_question(job: &Interrupted) -> String {
 }
 
 /// Asks where to copy or move `sources`, offering `suggested`.
-pub fn ask(main: HWND, separator: &str, sources: Sources, suggested: &str) -> Result<()> {
+pub fn ask(
+    main: HWND,
+    separator: &str,
+    sources: Sources,
+    suggested: &str,
+    settings: &CopySettings,
+) -> Result<()> {
     let transfer = create(main, main, separator, sources)?;
+    transfer.fill_choices(settings);
     set_text(transfer.control(ID_TARGET), suggested);
     // Contents scattered over a folder are hard to collect again.
     transfer.send(ID_OWN_FOLDER, BM_SETCHECK, 1, 0);
+    transfer.offer_packers(settings);
     transfer.set_modal(true);
     transfer.show(Page::Ask);
     Ok(())
@@ -423,6 +531,8 @@ pub fn synchronize(main: HWND, owner: HWND, separator: &str, plan: sync_plan::Pl
         incomplete: false,
         unpacking: None,
         packing: None,
+        count: None,
+        folders: Vec::new(),
     };
     let transfer = create(main, owner, separator, sources)?;
     set_text(transfer.hwnd, "Synchronize");
@@ -462,20 +572,92 @@ pub fn translate(msg: &MSG) -> bool {
     open.into_iter().any(|hwnd| unsafe {
         IsWindowVisible(hwnd).as_bool()
             && (hwnd == msg.hwnd || IsChild(hwnd, msg.hwnd).as_bool())
-            && IsDialogMessageW(hwnd, msg).as_bool()
+            && (transfer_of(hwnd).is_some_and(|t| t.on_key(msg))
+                || IsDialogMessageW(hwnd, msg).as_bool())
     })
 }
 
 /// Whether a job is running (or about to).
 pub fn running() -> bool {
-    each(|t| matches!(*t.phase.borrow(), Phase::Running(_) | Phase::Working))
-        .into_iter()
-        .any(|busy| busy)
+    each(|t| {
+        matches!(
+            *t.phase.borrow(),
+            Phase::Running(_) | Phase::Working | Phase::Waiting
+        )
+    })
+    .into_iter()
+    .any(|busy| busy)
 }
 
 /// Stops every job. They end soon after, and say so to the main window.
 pub fn cancel_all() {
+    // Those waiting first, or the next would start.
+    each(Transfer::drop_waiting);
     each(Transfer::stop);
+}
+
+/// Starts the first waiting transfer when those before it have ended.
+fn start_next() {
+    let open = OPEN.with_borrow(Clone::clone);
+    for transfer in open.into_iter().filter_map(transfer_of) {
+        let turn = match &*transfer.phase.borrow() {
+            Phase::Ask | Phase::Report => continue,
+            Phase::Waiting => true,
+            Phase::Working | Phase::Review(_) | Phase::Running(_) => false,
+        };
+        if turn {
+            transfer.start_waiting();
+        }
+        return;
+    }
+}
+
+/// A transfer for the list of background transfers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// Its window, as a number.
+    pub id: usize,
+    pub verb: &'static str,
+    pub from: String,
+    pub to: String,
+    pub state: String,
+    pub percent: u32,
+    /// Without a window of its own.
+    pub background: bool,
+    pub waiting: bool,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Pause,
+    /// Without waiting for those before it.
+    Start,
+    /// In a window of its own again.
+    Show,
+    Cancel,
+}
+
+/// All that run or wait, in their order.
+pub fn lines() -> Vec<Line> {
+    each(Transfer::line).into_iter().flatten().collect()
+}
+
+pub fn control(id: usize, what: Control) {
+    let hwnd = HWND(id as *mut _);
+    // It may have ended since it was listed.
+    if !OPEN.with_borrow(|open| open.contains(&hwnd)) {
+        return;
+    }
+    let Some(transfer) = transfer_of(hwnd) else {
+        return;
+    };
+    match what {
+        Control::Pause => transfer.toggle_pause(),
+        Control::Start => transfer.start_waiting(),
+        Control::Show => transfer.to_front(),
+        Control::Cancel => transfer.command(ID_CANCEL),
+    }
 }
 
 /// Stops every job and waits, but not for long: Windows is shutting down.
@@ -513,7 +695,8 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
             WS_EX_CONTROLPARENT,
             CLASS,
             title,
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            // Without WS_CLIPCHILDREN: a frame does not paint what is in it.
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
             0,
             0,
             0,
@@ -526,14 +709,27 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
         let text = SS_NOPREFIX | SS_EDITCONTROL;
         let tab = WS_TABSTOP.0;
         let check = tab | BS_AUTOCHECKBOX;
+        let radio = tab | BS_AUTORADIOBUTTON;
         let report = tab | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32;
         let list = tab | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS;
         let ok = tab | BS_DEFPUSHBUTTON;
-        let edit = tab | ES_AUTOHSCROLL as u32;
         // In tab order.
-        let specs: [(u16, PCWSTR, PCWSTR, u32); 24] = [
+        let drop = tab | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32;
+        let choice = tab | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
+        let path = SS_NOPREFIX | SS_PATHELLIPSIS;
+        let specs: Vec<(u16, PCWSTR, PCWSTR, u32)> = vec![
             (ID_LABEL, WC_STATICW, w!(""), text),
-            (ID_TARGET, WC_EDITW, w!(""), edit),
+            (ID_TARGET, WC_COMBOBOXW, w!(""), drop),
+            (ID_NEW_FOLDER, WC_BUTTONW, w!("+ F7"), tab),
+            (
+                ID_TYPE_LABEL,
+                WC_STATICW,
+                w!("Only files of this t&ype:"),
+                0,
+            ),
+            (ID_TYPE, WC_COMBOBOXW, w!(""), drop),
+            (ID_TYPES, WC_BUTTONW, w!("+ F8"), tab),
+            (ID_COUNT, WC_STATICW, w!(""), SS_RIGHT | SS_NOPREFIX),
             (
                 ID_OWN_FOLDER,
                 WC_BUTTONW,
@@ -542,21 +738,98 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
             ),
             (ID_PATHS, WC_BUTTONW, w!("Keep relative &folders"), check),
             (
+                ID_MOVE_IN,
+                WC_BUTTONW,
+                w!("&Move to archive (delete the files when packed)"),
+                check,
+            ),
+            (
+                ID_SEPARATE,
+                WC_BUTTONW,
+                w!("Create &separate archives, one per file or folder"),
+                check,
+            ),
+            (ID_LEVEL_LABEL, WC_STATICW, w!("Compression &rate:"), 0),
+            (ID_LEVEL, WC_COMBOBOXW, w!(""), choice),
+            (ID_PACKER_BOX, WC_BUTTONW, w!("Packer"), BS_GROUPBOX),
+            (ID_PACKERS[0], WC_BUTTONW, w!("&ZIP"), radio | WS_GROUP.0),
+            (ID_PACKERS[1], WC_BUTTONW, w!("&7z"), radio),
+            (ID_PACKERS[2], WC_BUTTONW, w!("RAR (WinRAR)"), radio),
+            (ID_PACKERS[3], WC_BUTTONW, w!("&TAR"), radio),
+            (ID_PACKERS[4], WC_BUTTONW, w!("T&GZ"), radio),
+            (ID_PACKERS[5], WC_BUTTONW, w!("G&Z (one file)"), radio),
+            (
+                ID_PERMISSIONS,
+                WC_BUTTONW,
+                w!("Copy NTFS &permissions (may need administrator rights)"),
+                check,
+            ),
+            (
                 ID_VERIFY,
                 WC_BUTTONW,
-                w!("&Compare contents after copying"),
+                w!("&Verify (compare contents after copying)"),
+                check,
+            ),
+            (ID_LIST, WC_LISTVIEWW, w!(""), list | WS_GROUP.0),
+            (ID_OVERWRITE, WC_BUTTONW, w!("&Overwrite"), tab),
+            (ID_OLDER, WC_BUTTONW, w!("Overwrite ol&der"), tab),
+            (ID_SKIP, WC_BUTTONW, w!("&Skip"), tab),
+            (ID_BOTH, WC_BUTTONW, w!("&Keep both"), tab),
+            (ID_USE_PATHS, WC_BUTTONW, w!("Keep &folders"), tab),
+            (ID_DETAIL, WC_STATICW, w!(""), SS_CENTER | SS_NOPREFIX),
+            (ID_FROM, WC_STATICW, w!(""), path),
+            (ID_TO, WC_STATICW, w!(""), path),
+            (ID_BAR, PROGRESS_CLASS, w!(""), 0),
+            (ID_SHARE, WC_STATICW, w!(""), SS_CENTER | SS_NOPREFIX),
+            (ID_RATE, WC_STATICW, w!(""), SS_CENTER | SS_NOPREFIX),
+            (ID_FILES, WC_STATICW, w!(""), SS_NOPREFIX),
+            (ID_BYTES, WC_STATICW, w!(""), SS_RIGHT | SS_NOPREFIX),
+            (ID_PAUSE, WC_BUTTONW, w!("&Pause"), tab),
+            (ID_REPORT, WC_EDITW, w!(""), report),
+            (ID_RETRY, WC_BUTTONW, w!("&Retry"), tab),
+            (ID_PASS, WC_BUTTONW, w!("&Skip"), tab),
+            (ID_PASS_ALL, WC_BUTTONW, w!("Skip &all"), tab),
+            (ID_OK, WC_BUTTONW, w!("OK"), ok),
+            (ID_QUEUE, WC_BUTTONW, w!("F2 &Queue"), tab),
+            (ID_CANCEL, WC_BUTTONW, w!("Cancel"), tab),
+            (ID_BACKGROUND, WC_BUTTONW, w!("&Background"), tab),
+            (
+                ID_ADVANCED,
+                WC_BUTTONW,
+                w!("&Advanced options"),
+                check | BS_PUSHLIKE,
+            ),
+            (ID_LINE, WC_STATICW, w!(""), SS_ETCHEDHORZ),
+            (
+                ID_RULE_LABEL,
+                WC_STATICW,
+                w!("&When a file is there already:"),
+                0,
+            ),
+            (ID_RULE, WC_COMBOBOXW, w!(""), choice),
+            (ID_SAVE, WC_BUTTONW, w!("Save as &default"), tab),
+            (
+                ID_UNREADABLE,
+                WC_BUTTONW,
+                w!("Skip all which cannot be opened for &reading"),
+                check,
+            ),
+            (
+                ID_PROTECTED,
+                WC_BUTTONW,
+                w!("Overwrite read-&only files, too"),
+                check,
+            ),
+            (
+                ID_ALL_FOLDERS,
+                WC_BUTTONW,
+                w!("Copy to all &marked folders in the target panel"),
                 check,
             ),
             (
                 ID_LINKS,
                 WC_BUTTONW,
                 w!("&Leave out junctions and symbolic links"),
-                check,
-            ),
-            (
-                ID_PERMISSIONS,
-                WC_BUTTONW,
-                w!("Keep &permissions set on the items themselves"),
                 check,
             ),
             (
@@ -571,25 +844,11 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
                 w!("Keep &hard links between copied files"),
                 check,
             ),
-            (ID_LIST, WC_LISTVIEWW, w!(""), list),
-            (ID_OVERWRITE, WC_BUTTONW, w!("&Overwrite"), tab),
-            (ID_OLDER, WC_BUTTONW, w!("Overwrite ol&der"), tab),
-            (ID_SKIP, WC_BUTTONW, w!("&Skip"), tab),
-            (ID_BOTH, WC_BUTTONW, w!("&Keep both"), tab),
-            (ID_USE_PATHS, WC_BUTTONW, w!("Keep &folders"), tab),
-            (ID_BAR, PROGRESS_CLASS, w!(""), 0),
-            (ID_DETAIL, WC_STATICW, w!(""), text),
-            (ID_REPORT, WC_EDITW, w!(""), report),
-            (ID_RETRY, WC_BUTTONW, w!("&Retry"), tab),
-            (ID_PASS, WC_BUTTONW, w!("&Skip"), tab),
-            (ID_PASS_ALL, WC_BUTTONW, w!("Skip &all"), tab),
-            (ID_OK, WC_BUTTONW, w!("OK"), ok),
-            (ID_CANCEL, WC_BUTTONW, w!("Cancel"), tab),
             (0, WC_STATICW, w!(""), 0),
         ];
         let mut controls = Vec::new();
         for (id, class, caption, style) in specs {
-            let edge = matches!(id, ID_TARGET | ID_LIST | ID_REPORT);
+            let edge = matches!(id, ID_LIST | ID_REPORT);
             let control = CreateWindowExW(
                 if edge {
                     WS_EX_CLIENTEDGE
@@ -610,7 +869,15 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
             )?;
             match id {
                 ID_LIST => accessible::name(control, "Files in the way"),
-                ID_BAR => accessible::name(control, "Progress"),
+                ID_BAR => {
+                    accessible::name(control, "Progress");
+                    // Removed in the bar's WM_NCDESTROY.
+                    let _ = SetWindowSubclass(control, Some(bar_proc), 0, 0);
+                }
+                ID_TARGET => accessible::name(control, "To"),
+                ID_NEW_FOLDER => accessible::name(control, "New folder, F7"),
+                ID_TYPES => accessible::name(control, "Choose a type, F8"),
+                ID_LEVEL => accessible::name(control, "Compression rate"),
                 ID_REPORT => accessible::name(control, "Report"),
                 _ => {}
             }
@@ -635,6 +902,14 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
         page: Cell::new(Page::None),
         options: Cell::new(Options::default()),
         request: RefCell::new(None),
+        rule: Cell::default(),
+        copy: RefCell::default(),
+        pack: Cell::new((pack::LEVEL, false)),
+        background: Cell::new(false),
+        apart: Cell::new(false),
+        unread: RefCell::default(),
+        meter: RefCell::default(),
+        share: Cell::new(0.0),
         same_names: Cell::new(false),
         mailbox: Arc::default(),
         cancel: Arc::default(),
@@ -654,9 +929,42 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
         &*raw
     };
     OPEN.with_borrow_mut(|open| open.push(hwnd));
+    crate::skin::dress(hwnd);
     transfer.fill_columns();
     transfer.update_font();
     Ok(transfer)
+}
+
+/// Draws the progress bar with its speeds; for everything else, such as
+/// what screen readers ask, it stays the bar of Windows.
+unsafe extern "system" fn bar_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            // SAFETY: asks for the parent of a live window.
+            let parent = unsafe { GetParent(hwnd) }.unwrap_or_default();
+            if let Some(transfer) = transfer_of(parent)
+                && let Ok(meter) = transfer.meter.try_borrow()
+            {
+                meter.paint(hwnd, transfer.share.get());
+                return LRESULT(0);
+            }
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_NCDESTROY => {
+            // SAFETY: removes the subclass installed at creation.
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(bar_proc), id) };
+        }
+        _ => {}
+    }
+    // SAFETY: hands the message on unchanged.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 fn transfer_of<'a>(hwnd: HWND) -> Option<&'a Transfer> {
@@ -685,6 +993,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     let _ = DeleteObject(HGDIOBJ(transfer.font.get().0));
                 }
             }
+            start_next();
         }
         _ => {}
     }
@@ -694,6 +1003,10 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 }
 
 fn set_text(hwnd: HWND, text: &str) {
+    // Setting the same again would flicker.
+    if crate::panel_view::window_text(hwnd) == text {
+        return;
+    }
     // SAFETY: sets the text of a live window; the string outlives the call.
     let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(text)) };
 }
@@ -758,6 +1071,9 @@ impl Transfer {
                 }
             }
             WM_CLOSE => self.command(ID_CANCEL),
+            WM_SYSCOMMAND if wparam.0 as u32 & 0xFFF0 == SC_MINIMIZE => {
+                self.command(ID_BACKGROUND);
+            }
             WM_APP_MAIL => {
                 let mail = self
                     .mailbox
@@ -809,7 +1125,30 @@ impl Transfer {
 
     fn command(&self, id: u16) {
         match (self.page.get(), id) {
-            (Page::Ask, ID_OK) => self.accept(),
+            (Page::Ask, ID_OK) => self.accept(false),
+            (Page::Ask, ID_QUEUE) => self.accept(true),
+            (Page::Ask, ID_NEW_FOLDER) => self.type_new_folder(),
+            (Page::Ask, ID_TYPES) => self.offer_types(),
+            (Page::Ask, ID_ADVANCED) => {
+                self.copy.borrow_mut().advanced = self.checked(ID_ADVANCED);
+                self.save_choices();
+                self.layout(Page::Ask);
+            }
+            (Page::Ask, ID_SAVE) => {
+                self.remember_options();
+                self.save_choices();
+                set_text(self.control(ID_SAVE), "Saved");
+            }
+            (Page::Ask, ID_SEPARATE) => {
+                self.allow_packers();
+                self.name_archive();
+            }
+            (Page::Ask, id) if ID_PACKERS.contains(&id) => {
+                self.allow_packers();
+                self.name_archive();
+            }
+            (Page::Progress, ID_PAUSE) => self.toggle_pause(),
+            (Page::Progress, ID_BACKGROUND) => self.to_background(),
             // Accepted already; the plan is on its way.
             (Page::Review, ID_OK) => self.proceed(),
             (Page::Review, ID_OVERWRITE) => self.choose(Choice::Overwrite),
@@ -826,7 +1165,8 @@ impl Transfer {
                 self.stop();
                 let running = matches!(*self.phase.borrow(), Phase::Running(_));
                 if running {
-                    set_text(self.control(ID_LABEL), "Stopping...");
+                    set_text(self.control(ID_DETAIL), "Stopping...");
+                    enable(self.control(ID_PAUSE), false);
                     enable(self.control(ID_CANCEL), false);
                 } else {
                     self.close();
@@ -875,13 +1215,13 @@ impl Transfer {
         }
     }
 
-    fn accept(&self) {
+    fn accept(&self, queued: bool) {
         if !matches!(*self.phase.borrow(), Phase::Ask) {
             return;
         }
         let edit = self.control(ID_TARGET);
         let typed = crate::app::expand_environment(&crate::panel_view::window_text(edit));
-        let plain = typed.trim().trim_matches('"').trim();
+        let plain = typed.trim().trim_matches('"').trim().to_owned();
         // Several files come out of an archive, so they need a folder.
         let typed = if self.sources.whole() && !plain.is_empty() {
             format!("{plain}\\")
@@ -906,13 +1246,53 @@ impl Transfer {
                     storage: self.checked(ID_STORAGE),
                     hard_links: self.checked(ID_HARD_LINKS),
                 };
-                self.options.set(Options { verify, keep });
+                self.options.set(Options {
+                    verify,
+                    keep,
+                    skip_unreadable: self.checked(ID_UNREADABLE),
+                    replace_protected: self.checked(ID_PROTECTED),
+                });
+                self.rule.set(self.chosen_rule());
                 let links = if self.checked(ID_LINKS) {
                     Links::Skip
                 } else {
                     Links::Keep
                 };
-                self.begin(to, links, into);
+                let types = crate::panel_view::window_text(self.control(ID_TYPE));
+                {
+                    let mut copy = self.copy.borrow_mut();
+                    CopySettings::remember(&mut copy.targets, &plain);
+                    CopySettings::remember(&mut copy.types, &types);
+                }
+                if self.sources.packs() {
+                    let level = self.send(ID_LEVEL, CB_GETCURSEL, 0, 0).clamp(0, 9) as u8;
+                    self.pack.set((level, self.checked(ID_MOVE_IN)));
+                    let mut copy = self.copy.borrow_mut();
+                    copy.packer = self.packer();
+                    copy.pack_level = level;
+                }
+                self.save_choices();
+                let separate = into.clone().filter(|_| self.separate());
+                let mut request = self.request(to, links, into);
+                request.only = (!types.trim().is_empty()).then(|| Mask::parse(&types));
+                if let Some(archive) = separate {
+                    return self.pack_each(&request, &archive, queued);
+                }
+                if self.checked(ID_ALL_FOLDERS) && !self.sources.folders.is_empty() {
+                    request.into = None;
+                    request.destination = Destination::Folder(self.sources.folders[0].clone());
+                    self.copy_to_others(&request, queued);
+                }
+                if queued {
+                    self.wait(request);
+                    self.background.set(true);
+                    self.leave_window();
+                    crate::background::changed(self.main);
+                    start_next();
+                } else {
+                    self.adopt(&request);
+                    self.plan(request);
+                }
             }
             Err(message) => {
                 self.warn(&message);
@@ -932,12 +1312,36 @@ impl Transfer {
                 path.push(name);
             }
             let file = path.file_name()?.to_owned();
-            if !archive::is_archive_name(&file) {
-                let mut file = file;
-                file.push(".zip");
-                path.set_file_name(file);
-            } else if !archive::can_pack(&file) {
-                return Some(Err(ONLY_ZIP.to_owned()));
+            // The name decides, whatever button is pressed.
+            let format = match Format::of(&file) {
+                Some(format) => format,
+                None if archive::is_archive_name(&file) => {
+                    let known = "Archives can be written as ZIP, 7z, RAR, TAR, TGZ and GZ.";
+                    return Some(Err(known.to_owned()));
+                }
+                None => {
+                    let mut file = file;
+                    file.push(self.packer().ending());
+                    path.set_file_name(file);
+                    self.packer()
+                }
+            };
+            if !self.can_use(format) {
+                return Some(Err(match format {
+                    Format::Rar => {
+                        "RAR archives need WinRAR. Set its folder with winrar= in the \
+                                    settings file, or choose another packer."
+                    }
+                    _ => "A .gz file holds one file. Choose TGZ for several files or for folders.",
+                }
+                .to_owned()));
+            }
+            if format != Format::Zip && !self.separate() && path.exists() {
+                return Some(Err(format!(
+                    "{} is there already. Files can only be added to ZIP archives. Choose \
+                     another name, or delete it first.",
+                    path.display()
+                )));
             }
             return Some(Ok((Destination::Folder(path.clone()), Some(path))));
         }
@@ -976,6 +1380,156 @@ impl Transfer {
             };
             Ok((to, Some(found)))
         }))
+    }
+
+    fn packer(&self) -> Format {
+        let on = ID_PACKERS.iter().position(|id| self.checked(*id));
+        Format::ALL[on.unwrap_or(0)]
+    }
+
+    fn separate(&self) -> bool {
+        self.sources.packs() && self.checked(ID_SEPARATE)
+    }
+
+    /// Whether these files can be packed so, on this computer.
+    fn can_use(&self, format: Format) -> bool {
+        match format {
+            Format::Rar => self
+                .sources
+                .packing
+                .as_ref()
+                .is_some_and(|p| p.archives.rar().is_some()),
+            Format::Gz => {
+                let (files, folders, _) = self.sources.count.unwrap_or_default();
+                folders == 0 && (files == 1 || self.separate())
+            }
+            _ => true,
+        }
+    }
+
+    /// Fills in the packers when the question is about an archive.
+    fn offer_packers(&self, settings: &CopySettings) {
+        if !self.sources.packs() {
+            return;
+        }
+        for level in 0..=9 {
+            let text = match level {
+                0 => "0 (only store)".to_owned(),
+                9 => "9 (smallest)".to_owned(),
+                _ => level.to_string(),
+            };
+            self.add_line(ID_LEVEL, &text);
+        }
+        self.send(ID_LEVEL, CB_SETCURSEL, settings.pack_level.into(), 0);
+        self.choose_packer(settings.packer);
+        enable(self.control(ID_SEPARATE), self.sources.names.len() > 1);
+        self.allow_packers();
+        self.name_archive();
+    }
+
+    fn choose_packer(&self, format: Format) {
+        for (id, one) in ID_PACKERS.into_iter().zip(Format::ALL) {
+            self.send(id, BM_SETCHECK, usize::from(one == format), 0);
+        }
+    }
+
+    fn allow_packers(&self) {
+        for (id, format) in ID_PACKERS.into_iter().zip(Format::ALL) {
+            enable(self.control(id), self.can_use(format));
+        }
+        if !self.can_use(self.packer()) {
+            self.choose_packer(match self.packer() {
+                Format::Gz => Format::TarGz,
+                _ => Format::Zip,
+            });
+        }
+        enable(self.control(ID_LEVEL), self.packer() != Format::Tar);
+    }
+
+    /// Gives the typed archive the ending of the chosen packer. Separate
+    /// ones are shown as a star, as each gets the name of what is in it.
+    fn name_archive(&self) {
+        let field = self.control(ID_TARGET);
+        let typed = crate::panel_view::window_text(field);
+        let typed = typed.trim().trim_matches('"');
+        let at = typed.rfind(['\\', '/']).map_or(0, |at| at + 1);
+        let (folder, name) = typed.split_at(at);
+        let suggested = self
+            .sources
+            .packing
+            .as_ref()
+            .and_then(|p| p.name.as_deref());
+        let own = archive::stem(suggested.unwrap_or_default());
+        let single = match &self.sources.names[..] {
+            [name] => Path::new(name).file_name().map(|n| n.to_string_lossy()),
+            _ => None,
+        };
+        let format = self.packer();
+        let base = archive::stem(name);
+        // "notes.txt" becomes notes.zip, but notes.txt.gz.
+        let ours = base.is_empty() || base == "*" || Some(base) == single.as_deref();
+        let base = match &single {
+            _ if self.separate() => "*",
+            Some(single) if format == Format::Gz && (ours || base == own) => single,
+            _ if ours => own,
+            _ => base,
+        };
+        set_text(field, &format!("{folder}{base}{}", format.ending()));
+    }
+
+    /// Packs each file and folder into an archive of its own, one after the
+    /// other.
+    fn pack_each(&self, request: &Request, like: &Path, queued: bool) {
+        let format = like.file_name().and_then(Format::of).unwrap_or(Format::Zip);
+        let folder = like.parent().unwrap_or(like);
+        let mut taken = HashSet::new();
+        for name in &self.sources.names {
+            let full = Path::new(name)
+                .file_name()
+                .unwrap_or(name)
+                .to_string_lossy();
+            let short = archive_name(&self.sources.folder, std::slice::from_ref(name));
+            let mut base = match format {
+                Format::Gz => full.clone().into_owned(),
+                _ => archive::stem(&short).to_owned(),
+            };
+            if !taken.insert(base.to_lowercase()) {
+                // notes.txt and notes.md, or the same name in two folders.
+                base = full.clone().into_owned();
+                let mut number = 2;
+                while !taken.insert(base.to_lowercase()) {
+                    base = format!("{full} ({number})");
+                    number += 1;
+                }
+            }
+            let archive = folder.join(format!("{base}{}", format.ending()));
+            let sources = Sources {
+                names: vec![name.clone()],
+                count: None,
+                ..self.sources.clone()
+            };
+            match create(self.main, self.main, &self.separator, sources) {
+                Ok(other) => {
+                    other.options.set(self.options.get());
+                    other.rule.set(self.rule.get());
+                    other.pack.set(self.pack.get());
+                    other.background.set(queued);
+                    other.wait(Request {
+                        names: vec![name.clone()],
+                        destination: Destination::Folder(archive.clone()),
+                        into: Some(archive),
+                        ..request.clone()
+                    });
+                }
+                Err(error) => {
+                    self.warn(&format!("Cannot pack {full}:\n{}", error.message()));
+                }
+            }
+        }
+        self.phase.replace(Phase::Report);
+        self.close();
+        crate::background::changed(self.main);
+        start_next();
     }
 
     fn may_pack(&self) -> std::result::Result<Arc<Archives>, String> {
@@ -1031,10 +1585,67 @@ impl Transfer {
         }
     }
 
+    /// One more transfer for each further folder marked in the other
+    /// panel. They run one after the other.
+    fn copy_to_others(&self, request: &Request, queued: bool) {
+        for folder in &self.sources.folders[1..] {
+            let made = create(self.main, self.main, &self.separator, self.sources.clone());
+            match made {
+                Ok(other) => {
+                    other.options.set(self.options.get());
+                    other.rule.set(self.rule.get());
+                    other.background.set(queued);
+                    other.wait(Request {
+                        destination: Destination::Folder(folder.clone()),
+                        ..request.clone()
+                    });
+                }
+                Err(error) => self.warn(&format!(
+                    "Nothing goes to {}:\n{}",
+                    folder.display(),
+                    error.message()
+                )),
+            }
+        }
+    }
+
+    /// Waits for its turn. Nothing on the disk is looked at before.
+    fn wait(&self, request: Request) {
+        self.adopt(&request);
+        self.apart.set(true);
+        *self.request.borrow_mut() = Some(request);
+        *self.phase.borrow_mut() = Phase::Waiting;
+        self.set_modal(false);
+    }
+
+    fn start_waiting(&self) {
+        if !matches!(*self.phase.borrow(), Phase::Waiting) {
+            return;
+        }
+        let request = self.request.borrow().clone();
+        if let Some(request) = request {
+            self.plan(request);
+        }
+    }
+
+    fn drop_waiting(&self) {
+        if matches!(*self.phase.borrow(), Phase::Waiting) {
+            self.phase.replace(Phase::Report);
+            self.close();
+        }
+    }
+
     /// Plans on a worker thread.
     fn begin(&self, to: Destination, links: Links, into: Option<PathBuf>) {
-        self.into.replace(into.clone());
-        match &to {
+        let request = self.request(to, links, into);
+        self.adopt(&request);
+        self.plan(request);
+    }
+
+    /// Notes where the items of `request` go.
+    fn adopt(&self, request: &Request) {
+        self.into.replace(request.into.clone());
+        match &request.destination {
             Destination::Folder(folder) => *self.target.borrow_mut() = folder.clone(),
             Destination::As(path) => {
                 if let Some(folder) = path.parent() {
@@ -1045,7 +1656,10 @@ impl Transfer {
                 }
             }
         }
-        let request = Request {
+    }
+
+    fn request(&self, to: Destination, links: Links, into: Option<PathBuf>) -> Request {
+        Request {
             operation: self.sources.operation,
             folder: self.sources.folder.clone(),
             names: self.sources.names.clone(),
@@ -1058,8 +1672,8 @@ impl Transfer {
                 true => Unpack::Contents,
             },
             into,
-        };
-        self.plan(request);
+            only: None,
+        }
     }
 
     /// Plans again so that files with the same name do not collide.
@@ -1106,7 +1720,19 @@ impl Transfer {
             Err(PlanError::Cancelled) => return self.close(),
             Err(PlanError::Destination(message)) => return self.report(&message),
         };
-        let refused = refusals(plan.refused());
+        let mut plan = plan;
+        if let Some(choice) = self.rule.get().choice() {
+            plan.decide_all(choice);
+        }
+        let mut refused = refusals(plan.refused());
+        let unread = |refusal: &Refusal| matches!(refusal.reason, Reason::Unreadable(_));
+        if self.options.get().skip_unreadable
+            && !plan.is_empty()
+            && plan.refused().iter().all(unread)
+        {
+            // Said at the end instead.
+            self.unread.replace(std::mem::take(&mut refused));
+        }
         self.same_names.set(
             plan.has_same_names()
                 && self.sources.has_paths()
@@ -1117,7 +1743,16 @@ impl Transfer {
                 }),
         );
         if plan.is_empty() {
-            return self.report(&format!("Nothing was done.\n{refused}"));
+            let typed = self
+                .request
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| r.only.is_some());
+            return self.report(&if refused.is_empty() && typed {
+                "Nothing was done: there are no files of this type.".to_owned()
+            } else {
+                format!("Nothing was done.\n{refused}")
+            });
         }
         let conflicts: Vec<Conflict> = plan.conflicts().collect();
         if conflicts.is_empty() && refused.is_empty() {
@@ -1162,7 +1797,7 @@ impl Transfer {
             enable(self.control(id), overwrite);
         }
         enable(self.control(ID_OK), count == 0);
-        self.set_modal(true);
+        self.set_modal(!self.apart.get());
         self.show(Page::Review);
     }
 
@@ -1268,14 +1903,26 @@ impl Transfer {
                 },
             });
             if let Some(archive) = into {
+                let (level, remove_sources) = self.pack.get();
+                let archives = self.sources.packing.as_ref().map(|p| &p.archives);
                 let packing = Packing {
                     archive,
                     local: format::from_clock,
                     clock: format::to_clock,
+                    level,
+                    remove_sources,
+                    rar: archives.and_then(|a| a.rar()),
                 };
-                return pack::start(steps, self.ops(), packing, record, waker)
-                    .map(Some)
-                    .map_err(|e| e.to_string());
+                return pack::start(
+                    steps,
+                    self.ops(),
+                    packing,
+                    self.options.get(),
+                    record,
+                    waker,
+                )
+                .map(Some)
+                .map_err(|e| e.to_string());
             }
             Job::start(steps, self.ops(), self.options.get(), record, waker)
                 .map(Some)
@@ -1286,6 +1933,8 @@ impl Transfer {
                 *self.phase.borrow_mut() = Phase::Running(job);
                 self.since.set(Instant::now());
                 self.set_modal(false);
+                self.meter.take();
+                self.share.set(0.0);
             }
             // Everything was skipped.
             Ok(None) => self.close(),
@@ -1328,7 +1977,11 @@ impl Transfer {
     }
 
     fn finished(&self, report: &Report) {
-        let clean = report.failed.is_empty() && report.kept.is_empty() && !report.cancelled;
+        let unread = self.unread.take();
+        let clean = report.failed.is_empty()
+            && report.kept.is_empty()
+            && !report.cancelled
+            && unread.is_empty();
         let finished = Box::new(Finished {
             folder: self.sources.folder.clone(),
             target: self.target.borrow().clone(),
@@ -1340,17 +1993,24 @@ impl Transfer {
             },
             renamed: self.renamed.borrow_mut().take().filter(|_| clean),
         });
-        self.tell(if report.is_clean() && !self.left_out.get() {
-            SYNC_DONE
-        } else {
-            SYNC_PARTLY
-        });
+        self.tell(
+            if report.is_clean() && unread.is_empty() && !self.left_out.get() {
+                SYNC_DONE
+            } else {
+                SYNC_PARTLY
+            },
+        );
         let nothing = report.done == Default::default();
-        if report.is_clean() || (report.cancelled && nothing && report.leftovers.is_empty()) {
+        let quiet = report.is_clean() && unread.is_empty();
+        if quiet || (report.cancelled && nothing && report.leftovers.is_empty()) {
             self.phase.replace(Phase::Report);
             self.close();
         } else {
-            self.report(&report.text());
+            let mut text = report.text();
+            if !unread.is_empty() {
+                text.push_str(&format!("\n\nLeft out, not readable:{unread}"));
+            }
+            self.report(&text);
         }
         let raw = Box::into_raw(finished);
         // SAFETY: on success the main window takes ownership of the box; on
@@ -1373,6 +2033,7 @@ impl Transfer {
         set_text(self.control(ID_REPORT), &text.replace('\n', "\r\n"));
         enable(self.control(ID_OK), true);
         self.show(Page::Report);
+        start_next();
     }
 
     fn tick(&self) {
@@ -1381,60 +2042,368 @@ impl Transfer {
             Phase::Running(job) if job.report().is_none() && job.question().is_none() => false,
             _ => return,
         };
+        if !working {
+            self.measure();
+        }
         if self.page.get() != Page::Progress {
             if self.since.get().elapsed() < QUIET {
                 return;
             }
             self.show(Page::Progress);
         }
-        if working {
-            set_text(self.control(ID_LABEL), "Looking at the files...");
+        if self.background.get() {
             return;
         }
-        self.show_progress();
+        if working {
+            set_text(self.control(ID_DETAIL), "Looking at the files...");
+        } else {
+            self.show_progress();
+        }
+    }
+
+    /// Notes how far the job is, for its speed.
+    fn measure(&self) {
+        let phase = self.phase.borrow();
+        let Phase::Running(job) = &*phase else {
+            return;
+        };
+        let mut meter = self.meter.borrow_mut();
+        if job.paused() {
+            return meter.restart();
+        }
+        let (progress, totals) = (job.progress(), job.totals());
+        let bytes = progress.bytes + progress.current_bytes;
+        let share = if totals.bytes > 0 {
+            bytes as f64 / totals.bytes as f64
+        } else {
+            progress.steps as f64 / job.step_count().max(1) as f64
+        };
+        self.share.set(share.min(1.0));
+        meter.note(Instant::now(), bytes, share);
+    }
+
+    /// Whole percents: 100 only at the very end.
+    fn percent(&self) -> u32 {
+        (self.share.get() * 100.0) as u32
+    }
+
+    fn speed_text(&self) -> Option<String> {
+        let speed = self.meter.borrow().speed()? as u64;
+        let speed = size_beside(speed, speed.max(1 << 20), &self.separator);
+        Some(format!("{speed}/s"))
     }
 
     fn show_progress(&self) {
-        let (progress, totals, steps) = match &*self.phase.borrow() {
-            Phase::Running(job) => (job.progress(), job.totals(), job.step_count()),
+        let (progress, totals, paused) = match &*self.phase.borrow() {
+            Phase::Running(job) => (job.progress(), job.totals(), job.paused()),
             _ => return,
         };
         let bytes = progress.bytes + progress.current_bytes;
-        let share = (bytes * BAR)
-            .checked_div(totals.bytes)
-            .unwrap_or_else(|| progress.steps as u64 * BAR / steps.max(1) as u64);
-        self.send(ID_BAR, PBM_SETPOS, share.min(BAR) as usize, 0);
-        let detail = if totals.bytes > 0 {
-            let rate = bytes as f64 / self.since.get().elapsed().as_secs_f64().max(0.001);
-            format!(
-                "{} of {}, {}/s",
-                human_bytes(bytes),
-                human_bytes(totals.bytes),
-                human_bytes(rate as u64)
-            )
-        } else {
-            format!(
-                "{} of {}",
-                group_digits(progress.steps as u64, &self.separator),
-                group_digits(steps as u64, &self.separator)
-            )
-        };
-        set_text(self.control(ID_DETAIL), &detail);
-        if !self.cancel.load(Ordering::Relaxed) {
-            if self.sync {
-                // Items go both ways, or to the Recycle Bin.
-                let current = progress.current.display().to_string();
-                return set_text(self.control(ID_LABEL), &current);
+        self.send(ID_BAR, PBM_SETPOS, (self.share.get() * BAR) as usize, 0);
+        // SAFETY: repaints a live control.
+        let _ = unsafe { InvalidateRect(Some(self.control(ID_BAR)), None, false) };
+        let separator = &self.separator;
+        let (mut headline, mut rate) = (self.verb().to_owned(), String::new());
+        if paused {
+            headline.push_str(": paused");
+        } else if totals.bytes > 0
+            && let Some(speed) = self.speed_text()
+        {
+            headline.push_str(&format!(": {speed}"));
+            let rest = totals.bytes.saturating_sub(bytes);
+            if let Some(left) = self.meter.borrow().left(rest) {
+                headline.push_str(&format!(", {}", time_left(left)));
             }
-            let name = progress.current.file_name().unwrap_or_default();
-            set_text(
-                self.control(ID_LABEL),
-                &format!(
-                    "To {}\n{}",
-                    self.target.borrow().display(),
-                    name.to_string_lossy()
-                ),
+            rate = speed;
+        }
+        if !self.cancel.load(Ordering::Relaxed) {
+            set_text(self.control(ID_DETAIL), &headline);
+        }
+        let share = format!("{} %", self.percent());
+        let files = format!(
+            "{} / {}",
+            group_digits(progress.items, separator),
+            group_digits(totals.items(), separator)
+        );
+        let size = |bytes| size_beside(bytes, totals.bytes, separator);
+        let sizes = match totals.bytes {
+            0 => String::new(),
+            _ => format!("{} / {}", size(bytes), size(totals.bytes)),
+        };
+        let place = |what: &str, path: &Path| match path.as_os_str().is_empty() {
+            true => String::new(),
+            false => format!("{what}: {}", path.display()),
+        };
+        for (id, text) in [
+            (ID_SHARE, share),
+            (ID_RATE, rate),
+            (ID_FILES, files),
+            (ID_BYTES, sizes),
+            (ID_FROM, place("From", &progress.current)),
+            (ID_TO, place("To", &progress.target)),
+        ] {
+            set_text(self.control(id), &text);
+        }
+    }
+
+    // ----- Queue and background ---------------------------------------------
+
+    fn toggle_pause(&self) {
+        let paused = match &*self.phase.borrow() {
+            Phase::Running(job) => {
+                job.pause(!job.paused());
+                job.paused()
+            }
+            _ => return,
+        };
+        self.name_pause(paused);
+    }
+
+    fn name_pause(&self, paused: bool) {
+        let text = if paused { "&Resume" } else { "&Pause" };
+        set_text(self.control(ID_PAUSE), text);
+    }
+
+    fn to_background(&self) {
+        self.background.set(true);
+        self.apart.set(true);
+        self.leave_window();
+        crate::background::changed(self.main);
+    }
+
+    fn to_front(&self) {
+        if matches!(*self.phase.borrow(), Phase::Waiting) {
+            return;
+        }
+        self.background.set(false);
+        if !matches!(self.page.get(), Page::None | Page::Progress) {
+            // SAFETY: raises this thread's live window.
+            let _ = unsafe { SetForegroundWindow(self.hwnd) };
+            return;
+        }
+        self.show(Page::Progress);
+        // SAFETY: as above.
+        let _ = unsafe { SetForegroundWindow(self.hwnd) };
+        self.tick();
+    }
+
+    /// Hides the window; its owner has the keyboard then.
+    fn leave_window(&self) {
+        // SAFETY: calls on live windows of this thread.
+        unsafe {
+            if GetForegroundWindow() == self.hwnd {
+                let _ = SetForegroundWindow(self.owner);
+            }
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    fn line(&self) -> Option<Line> {
+        let mut paused = false;
+        let state = match &*self.phase.borrow() {
+            Phase::Ask | Phase::Report => return None,
+            Phase::Waiting => "waiting".to_owned(),
+            Phase::Working => "looking at the files".to_owned(),
+            Phase::Review(_) => "has a question".to_owned(),
+            Phase::Running(job) if job.question().is_some() => "has a question".to_owned(),
+            Phase::Running(job) => {
+                paused = job.paused();
+                let mut state = format!("{} %", self.percent());
+                if paused {
+                    state.push_str(", paused");
+                } else if job.totals().bytes > 0
+                    && let Some(speed) = self.speed_text()
+                {
+                    state.push_str(&format!(", {speed}"));
+                    let done = job.progress();
+                    let rest = job.totals().bytes;
+                    let rest = rest.saturating_sub(done.bytes + done.current_bytes);
+                    if let Some(left) = self.meter.borrow().left(rest) {
+                        state.push_str(&format!(", {}", time_left(left)));
+                    }
+                }
+                state
+            }
+        };
+        let from = match &self.sources.names[..] {
+            [name] => self.sources.folder.join(name),
+            _ => self.sources.folder.clone(),
+        };
+        Some(Line {
+            id: self.hwnd.0 as usize,
+            verb: self.verb(),
+            from: from.display().to_string(),
+            to: self.target.borrow().display().to_string(),
+            percent: self.percent(),
+            background: self.background.get(),
+            waiting: matches!(*self.phase.borrow(), Phase::Waiting),
+            paused,
+            state,
+        })
+    }
+
+    // ----- The question's fields --------------------------------------------
+
+    /// Puts the saved options and what was typed before into the fields.
+    fn fill_choices(&self, settings: &CopySettings) {
+        for (_, _, text) in Overwrite::ALL {
+            self.add_line(ID_RULE, text);
+        }
+        let rule = Overwrite::ALL
+            .iter()
+            .position(|(rule, ..)| *rule == settings.overwrite);
+        self.send(ID_RULE, CB_SETCURSEL, rule.unwrap_or(0), 0);
+        for (name, id) in SAVED_BOXES {
+            let on = settings.checked.contains(&name);
+            self.send(id, BM_SETCHECK, usize::from(on), 0);
+        }
+        self.send(ID_ADVANCED, BM_SETCHECK, usize::from(settings.advanced), 0);
+        for target in &settings.targets {
+            self.add_line(ID_TARGET, target);
+        }
+        for types in &settings.types {
+            self.add_line(ID_TYPE, types);
+        }
+        if let Some((files, folders, bytes)) = self.sources.count {
+            let counted = |count, one: &str, many: &str| {
+                let noun = if count == 1 { one } else { many };
+                format!("{} {noun}", group_digits(count, &self.separator))
+            };
+            let mut text = counted(files, "file", "files");
+            if files > 0 {
+                text = format!("{}, {text}", human_bytes(bytes));
+            }
+            text.push_str(", ");
+            text.push_str(&counted(folders, "folder", "folders"));
+            set_text(self.control(ID_COUNT), &text);
+        }
+        enable(
+            self.control(ID_ALL_FOLDERS),
+            !self.sources.folders.is_empty(),
+        );
+        self.copy.replace(settings.clone());
+    }
+
+    fn add_line(&self, id: u16, text: &str) {
+        let text = HSTRING::from(text);
+        self.send(id, CB_ADDSTRING, 0, text.as_ptr() as isize);
+    }
+
+    fn chosen_rule(&self) -> Overwrite {
+        let index = usize::try_from(self.send(ID_RULE, CB_GETCURSEL, 0, 0));
+        let rule = index.ok().and_then(|index| Overwrite::ALL.get(index));
+        rule.map_or(Overwrite::Ask, |(rule, ..)| *rule)
+    }
+
+    fn remember_options(&self) {
+        let mut copy = self.copy.borrow_mut();
+        copy.overwrite = self.chosen_rule();
+        copy.checked = SAVED_BOXES
+            .iter()
+            .filter(|(_, id)| self.checked(*id))
+            .map(|(name, _)| *name)
+            .collect();
+    }
+
+    /// Hands the main window what to keep in the settings.
+    fn save_choices(&self) {
+        let raw = Box::into_raw(Box::new(self.copy.borrow().clone()));
+        // SAFETY: on success the main window takes ownership of the box; on
+        // failure it is reclaimed here.
+        unsafe {
+            let sent = PostMessageW(
+                Some(self.main),
+                WM_APP_COPY_SETTINGS,
+                WPARAM(0),
+                LPARAM(raw as isize),
             );
+            if sent.is_err() {
+                drop(Box::from_raw(raw));
+            }
+        }
+    }
+
+    /// The keys written on the buttons.
+    fn on_key(&self, msg: &MSG) -> bool {
+        if msg.message != WM_KEYDOWN || self.page.get() != Page::Ask {
+            return false;
+        }
+        let id = match VIRTUAL_KEY(msg.wParam.0 as u16) {
+            VK_F2 => ID_QUEUE,
+            VK_F7 => ID_NEW_FOLDER,
+            VK_F8 => ID_TYPES,
+            _ => return false,
+        };
+        self.command(id);
+        true
+    }
+
+    /// Adds a new folder to the typed path, its name selected for typing
+    /// over. It is made when the copying starts.
+    fn type_new_folder(&self) {
+        const NAME: &str = "New folder";
+        let target = self.control(ID_TARGET);
+        let typed = crate::panel_view::window_text(target);
+        let mut path = typed.trim().trim_matches('"').trim().to_owned();
+        if !path.is_empty() && !path.ends_with(['\\', '/']) {
+            path.push('\\');
+        }
+        let start = path.encode_utf16().count();
+        path.push_str(NAME);
+        path.push('\\');
+        set_text(target, &path);
+        focus(target);
+        let end = start + NAME.len();
+        self.send(ID_TARGET, CB_SETEDITSEL, 0, (end << 16 | start) as isize);
+    }
+
+    /// A menu of types: those of the chosen files, then common ones.
+    fn offer_types(&self) {
+        let mut offered: Vec<(String, String)> = Vec::new();
+        for name in &self.sources.names {
+            let Some(extension) = Path::new(name).extension() else {
+                continue;
+            };
+            let mask = format!("*.{}", extension.to_string_lossy().to_lowercase());
+            if offered.len() < 8 && !offered.iter().any(|(_, m)| *m == mask) {
+                offered.push((mask.clone(), mask));
+            }
+        }
+        let own = offered.len();
+        offered.extend(TYPES.map(|(name, mask)| (name.to_owned(), mask.to_owned())));
+        let mut at = RECT::default();
+        // SAFETY: shows a menu made here at a live button, then destroys it;
+        // its strings outlive the calls.
+        let chosen = unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            for (index, (text, _)) in offered.iter().enumerate() {
+                if index == own && own > 0 {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                }
+                let _ = AppendMenuW(menu, MF_STRING, index + 1, &HSTRING::from(text));
+            }
+            let _ = GetWindowRect(self.control(ID_TYPES), &mut at);
+            let flags = (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN).0;
+            let chosen = TrackPopupMenuEx(menu, flags, at.left, at.bottom, self.hwnd, None).0;
+            let _ = DestroyMenu(menu);
+            chosen
+        };
+        let chosen = usize::try_from(chosen - 1).ok();
+        if let Some((_, mask)) = chosen.and_then(|index| offered.get(index)) {
+            set_text(self.control(ID_TYPE), mask);
+        }
+        focus(self.control(ID_TYPE));
+    }
+
+    fn verb(&self) -> &'static str {
+        match self.sources.operation {
+            _ if self.sync => "Synchronize",
+            _ if self.sources.whole() => "Unpack",
+            _ if self.sources.packs() => "Pack",
+            Operation::Copy => "Copy",
+            Operation::Move => "Move",
         }
     }
 
@@ -1447,12 +2416,10 @@ impl Transfer {
         let (visible, front) =
             unsafe { (IsWindowVisible(self.hwnd).as_bool(), GetForegroundWindow()) };
         self.page.set(page);
-        let verb = match self.sources.operation {
-            _ if self.sources.whole() => "Unpack",
-            _ if self.sources.packs() => "Pack",
-            Operation::Copy => "Copy",
-            Operation::Move => "Move",
-        };
+        if page == Page::Progress && self.background.get() {
+            return self.leave_window();
+        }
+        let verb = self.verb();
         let ok = match page {
             Page::Ask => {
                 let what = fileops::describe(&self.sources.names);
@@ -1468,11 +2435,20 @@ impl Transfer {
             _ => "Close",
         };
         set_text(self.control(ID_OK), ok);
-        let stop = matches!(page, Page::Question | Page::Progress);
+        let stop = page == Page::Question;
         set_text(
             self.control(ID_CANCEL),
             if stop { "Stop" } else { "Cancel" },
         );
+        if page == Page::Progress {
+            for id in [ID_DETAIL, ID_FROM, ID_TO, ID_SHARE, ID_RATE, ID_FILES] {
+                set_text(self.control(id), "");
+            }
+            set_text(self.control(ID_BYTES), "");
+            let paused = matches!(&*self.phase.borrow(), Phase::Running(job) if job.paused());
+            self.name_pause(paused);
+            enable(self.control(ID_PAUSE), true);
+        }
         enable(self.control(ID_CANCEL), true);
         self.layout(page);
         if !visible {
@@ -1513,7 +2489,7 @@ impl Transfer {
             }
         }
         if page == Page::Ask {
-            self.send(ID_TARGET, EM_SETSEL, 0, -1);
+            self.send(ID_TARGET, CB_SETEDITSEL, 0, 0xFFFF_0000);
         }
     }
 
@@ -1601,6 +2577,8 @@ impl Transfer {
             _ => match review.choices[row] {
                 Some(Choice::Overwrite) => "Overwrite",
                 Some(Choice::OverwriteOlder) => "Overwrite older",
+                Some(Choice::OverwriteSmaller) => "Overwrite smaller",
+                Some(Choice::OverwriteLarger) => "Overwrite larger",
                 Some(Choice::Skip) => "Skip",
                 Some(Choice::KeepBoth) => "Keep both",
                 None => "?",
@@ -1679,34 +2657,12 @@ impl Transfer {
             placed.push((id, [margin, *y, inner, height]));
             *y += height + gap;
         };
-        if page != Page::Report {
-            // Progress keeps its size while the names change.
-            let height = match page {
-                Page::Progress => s(36),
-                _ => self.label_height(inner).clamp(s(16), s(360)),
-            };
+        if !matches!(page, Page::Report | Page::Progress) {
+            let height = self.label_height(inner).clamp(s(16), s(360));
             full(ID_LABEL, height, &mut y);
         }
         match page {
-            Page::Ask => {
-                full(ID_TARGET, row, &mut y);
-                if self.sources.whole() {
-                    full(ID_OWN_FOLDER, s(20), &mut y);
-                } else if self.sources.has_paths() {
-                    full(ID_PATHS, s(20), &mut y);
-                }
-                // An archive that is written is always checked.
-                if !self.sources.packs() {
-                    full(ID_VERIFY, s(20), &mut y);
-                }
-                // Archives have none of these.
-                if self.sources.unpacking.is_none() && !self.sources.packs() {
-                    full(ID_LINKS, s(20), &mut y);
-                    full(ID_PERMISSIONS, s(20), &mut y);
-                    full(ID_STORAGE, s(20), &mut y);
-                    full(ID_HARD_LINKS, s(20), &mut y);
-                }
-            }
+            Page::Ask => self.place_question(margin, width, &mut placed, &mut y),
             Page::Review if self.send(ID_LIST, LVM_GETITEMCOUNT, 0, 0) > 0 => {
                 full(ID_LIST, s(260), &mut y);
                 let mut x = margin;
@@ -1717,20 +2673,35 @@ impl Transfer {
                 y += row + gap;
             }
             Page::Progress => {
-                full(ID_BAR, s(16), &mut y);
-                full(ID_DETAIL, s(18), &mut y);
+                let (line, side) = (s(17), s(84));
+                full(ID_DETAIL, line, &mut y);
+                full(ID_FROM, line, &mut y);
+                y -= gap / 2;
+                full(ID_TO, line, &mut y);
+                let right = width - margin - side;
+                placed.push((ID_BAR, [margin, y, inner - side - gap, s(42)]));
+                placed.push((ID_SHARE, [right, y + s(3), side, line]));
+                placed.push((ID_RATE, [right, y + s(22), side, line]));
+                y += s(42) + gap / 2;
+                let bytes = inner - side - gap - s(120);
+                placed.push((ID_FILES, [margin, y, s(120), line]));
+                placed.push((ID_BYTES, [margin + s(120), y, bytes, line]));
+                y += line;
             }
             Page::Report => full(ID_REPORT, s(240), &mut y),
             _ => {}
         }
-        y += gap;
+        if page != Page::Ask {
+            y += gap;
+        }
         let buttons: &[u16] = match page {
             Page::Review if self.same_names.get() => &[ID_CANCEL, ID_OK, ID_USE_PATHS],
-            Page::Ask | Page::Review => &[ID_CANCEL, ID_OK],
+            Page::Review => &[ID_CANCEL, ID_OK],
             Page::Question => &[ID_CANCEL, ID_PASS_ALL, ID_PASS, ID_RETRY],
-            Page::Progress => &[ID_CANCEL],
+            Page::Progress => &[ID_BACKGROUND, ID_CANCEL, ID_PAUSE],
             Page::Report => &[ID_OK],
-            Page::None => &[],
+            // It has placed its own.
+            Page::Ask | Page::None => &[],
         };
         let mut x = width - margin;
         for &id in buttons {
@@ -1738,7 +2709,17 @@ impl Transfer {
             placed.push((id, [x, y, s(90), row]));
             x -= gap;
         }
-        y += row + margin;
+        y += if page == Page::Ask {
+            margin - gap
+        } else {
+            row + margin
+        };
+        // A combo box that is resized takes the first of its lines that begins
+        // with its text.
+        let typed = [ID_TARGET, ID_TYPE].map(|id| {
+            let field = self.control(id);
+            (field, crate::panel_view::window_text(field))
+        });
         for &(id, control) in &self.controls {
             let place = placed.iter().find(|(i, _)| *i == id);
             // SAFETY: moves, shows or hides live children.
@@ -1749,6 +2730,9 @@ impl Transfer {
                 let _ = ShowWindow(control, if place.is_some() { SW_SHOWNA } else { SW_HIDE });
             }
         }
+        for (field, text) in typed {
+            set_text(field, &text);
+        }
         let mut frame = RECT {
             right: width,
             bottom: y,
@@ -1756,9 +2740,16 @@ impl Transfer {
         };
         // SAFETY: sizes this live window for the client area above.
         unsafe {
+            let old = WINDOW_STYLE(GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32);
+            let style = if page == Page::Progress {
+                old | WS_MINIMIZEBOX
+            } else {
+                old & !WS_MINIMIZEBOX
+            };
+            SetWindowLongPtrW(self.hwnd, GWL_STYLE, style.0 as isize);
             let _ = AdjustWindowRectExForDpi(
                 &mut frame,
-                WINDOW_STYLE(GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32),
+                style,
                 false,
                 WINDOW_EX_STYLE(GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32),
                 GetDpiForWindow(self.hwnd).max(96),
@@ -1770,20 +2761,127 @@ impl Transfer {
                 0,
                 frame.right - frame.left,
                 frame.bottom - frame.top,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
     }
 
-    /// Over the middle of its owner.
+    /// Places the fields that ask where to, with the buttons above the
+    /// advanced options, which can be hidden.
+    fn place_question(
+        &self,
+        margin: i32,
+        width: i32,
+        placed: &mut Vec<(u16, [i32; 4])>,
+        y: &mut i32,
+    ) {
+        let s = |v| self.scale(v);
+        let (gap, row, check, small) = (s(8), s(25), s(20), s(50));
+        let inner = width - 2 * margin;
+        let field = inner - small - gap;
+        let beside = margin + field + gap;
+        placed.push((ID_TARGET, [margin, *y, field, row]));
+        placed.push((ID_NEW_FOLDER, [beside, *y - s(1), small, row]));
+        *y += row + gap;
+        placed.push((ID_TYPE_LABEL, [margin, *y, s(200), s(17)]));
+        placed.push((ID_COUNT, [margin + s(200), *y, inner - s(200), s(17)]));
+        *y += s(20);
+        placed.push((ID_TYPE, [margin, *y, field, row]));
+        placed.push((ID_TYPES, [beside, *y - s(1), small, row]));
+        *y += row + gap;
+
+        // An archive that is written is always checked, and has no
+        // permissions, links and so on; neither has one that is read.
+        let packs = self.sources.packs();
+        let plain = !packs && self.sources.unpacking.is_none();
+        let mut boxes = |list: &[(u16, bool)], y: &mut i32| {
+            for &(id, _) in list.iter().filter(|(_, shown)| *shown) {
+                placed.push((id, [margin, *y, inner, check]));
+                *y += check + s(4);
+            }
+        };
+        let whole = self.sources.whole();
+        boxes(
+            &[
+                (ID_OWN_FOLDER, whole),
+                (ID_PATHS, !whole && self.sources.has_paths()),
+                (ID_PERMISSIONS, plain),
+                (ID_VERIFY, !packs),
+                (ID_MOVE_IN, packs),
+                (ID_SEPARATE, packs),
+            ],
+            y,
+        );
+        if packs {
+            let label = [margin, *y + s(5), s(110), s(17)];
+            placed.push((ID_LEVEL_LABEL, label));
+            placed.push((ID_LEVEL, [margin + s(114), *y + s(1), s(130), row]));
+            *y += row + gap;
+            placed.push((ID_PACKER_BOX, [margin, *y, inner, s(72)]));
+            let wide = (inner - s(24)) / 3;
+            for (index, id) in (0..).zip(ID_PACKERS) {
+                let (x, line) = (index % 3 * wide, index / 3 * s(24));
+                placed.push((id, [margin + s(12) + x, *y + s(18) + line, wide, check]));
+            }
+            *y += s(72);
+        }
+        *y += gap;
+        let button = (inner - 2 * gap) / 3;
+        let mut x = margin;
+        for id in [ID_OK, ID_QUEUE, ID_CANCEL] {
+            placed.push((id, [x, *y, button, row]));
+            x += button + gap;
+        }
+        *y += row + s(12);
+        placed.push((ID_ADVANCED, [margin, *y, s(130), row]));
+        let line = margin + s(130) + gap;
+        placed.push((ID_LINE, [line, *y + row / 2, width - margin - line, 2]));
+        *y += row + gap;
+        if !self.checked(ID_ADVANCED) {
+            return;
+        }
+        let save = s(110);
+        let rule = margin + s(180);
+        placed.push((ID_RULE_LABEL, [margin, *y + s(4), s(180), s(17)]));
+        placed.push((ID_RULE, [rule, *y, width - margin - save - gap - rule, row]));
+        placed.push((ID_SAVE, [width - margin - save, *y - s(1), save, row]));
+        *y += row + gap;
+        let mut boxes = |list: &[(u16, bool)], y: &mut i32| {
+            for &(id, _) in list.iter().filter(|(_, shown)| *shown) {
+                placed.push((id, [margin, *y, inner, check]));
+                *y += check + s(4);
+            }
+        };
+        let copies = plain && self.sources.operation == Operation::Copy;
+        boxes(
+            &[
+                (ID_UNREADABLE, self.sources.unpacking.is_none()),
+                (ID_PROTECTED, !packs),
+                (ID_ALL_FOLDERS, copies),
+                (ID_LINKS, plain),
+                (ID_STORAGE, plain),
+                (ID_HARD_LINKS, plain),
+            ],
+            y,
+        );
+        *y += s(4);
+    }
+
+    /// Over the middle of its owner; further ones beside each other.
     fn center(&self) {
+        let others = each(|t| {
+            // SAFETY: reads the state of a live window.
+            let shown = unsafe { IsWindowVisible(t.hwnd) }.as_bool();
+            shown && t.hwnd != self.hwnd
+        });
+        let step = others.into_iter().filter(|&shown| shown).count() as i32 * self.scale(28);
         let (mut near, mut own) = (RECT::default(), RECT::default());
         // SAFETY: out-parameters for live windows of this thread.
         unsafe {
             let _ = GetWindowRect(self.owner, &mut near);
             let _ = GetWindowRect(self.hwnd, &mut own);
-            let x = near.left + (near.right - near.left - (own.right - own.left)) / 2;
-            let y = near.top + (near.bottom - near.top - (own.bottom - own.top)) / 3;
+            let x = near.left + (near.right - near.left - (own.right - own.left)) / 2 + step;
+            let y = near.top + (near.bottom - near.top - (own.bottom - own.top)) / 3 + step;
             let _ = SetWindowPos(
                 self.hwnd,
                 None,
@@ -1851,6 +2949,8 @@ mod tests {
             incomplete: false,
             unpacking: None,
             packing: None,
+            count: None,
+            folders: Vec::new(),
         };
         let (one, two) = (sources(&["x.txt"]), sources(&["x.txt", "y.txt"]));
         let other = |path: &'static str| Some(Path::new(path));

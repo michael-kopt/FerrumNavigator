@@ -1,9 +1,10 @@
-//! Ctrl+Shift+S synchronize folders: one top-level window with the two
-//! folders, what to compare and in which direction, and a list of what
-//! differs with the proposed action. The comparison runs in
+//! Ctrl+Shift+S synchronize folders, arranged as in Total Commander: the two
+//! folders, what to compare and what to show, and a list of the items on both
+//! sides with a sign for the proposed action between them. The comparison runs in
 //! `ferrum_core::sync` on a worker thread that posts `WM_APP_SCAN` here.
 //!
-//! The proposals can be changed for the selected rows. Nothing is written
+//! The proposals can be changed for the selected rows, with the buttons
+//! below the list or its menu, and by a click on the sign. Nothing is written
 //! until the user confirms the whole plan, which `transfer` then carries
 //! out; afterwards the folders are compared again, so what is left shows.
 //!
@@ -19,6 +20,7 @@
 //! deletes the selected items, once confirmed, and Ctrl+A selects all.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,23 +28,27 @@ use std::time::Duration;
 
 use ferrum_core::archive::{self, Archives};
 use ferrum_core::mask::Mask;
-use ferrum_core::sync::{Mode, Query, Rows, Scan, Summary, Wish};
+use ferrum_core::settings::CopySettings;
+use ferrum_core::sync::{Action, Mode, Query, Rows, Scan, Shown, Summary, Wish};
 use ferrum_core::sync_memory::{Keeper, Memory};
 use ferrum_core::text;
 use ferrum_core::zip::Content;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, HBRUSH, HFONT, HGDIOBJ,
+    COLOR_BTNFACE, CreateFontIndirectW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+    DrawTextW, HBRUSH, HFONT, HGDIOBJ, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT,
-    LVIS_SELECTED, LVITEMW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVN_GETDISPINFOW, LVNI_FOCUSED, LVNI_SELECTED,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, NMHDR, NMLVDISPINFOW, WC_BUTTONW, WC_COMBOBOXW,
-    WC_EDITW, WC_LISTVIEWW, WC_STATICW,
+    CDDS_ITEMPREPAINT, CDDS_POSTPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
+    CDRF_NOTIFYPOSTPAINT, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_CENTER,
+    LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT, LVIS_SELECTED, LVITEMW, LVM_GETNEXTITEM,
+    LVM_INSERTCOLUMNW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
+    LVN_GETDISPINFOW, LVNI_FOCUSED, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL,
+    NM_CLICK, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLVCUSTOMDRAW, NMLVDISPINFOW,
+    WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_LISTVIEWW, WC_STATICW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -51,25 +57,29 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CS_DBLCLKS,
-    CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IDYES, IsChild, IsDialogMessageW, IsIconic,
-    KillTimer, LoadCursorW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG,
-    MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW, RegisterClassExW,
-    SPI_GETNONCLIENTMETRICS, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_KEYDOWN,
-    WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CB_SETEDITSEL, CBN_SELCHANGE,
+    CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowRect,
+    HMENU, IDC_ARROW, IDYES, IsChild, IsDialogMessageW, IsIconic, KillTimer, LoadCursorW,
+    MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, MessageBoxW, MoveWindow,
+    NONCLIENTMETRICSW, PostMessageW, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DPICHANGED, WM_KEYDOWN, WM_NCDESTROY,
+    WM_NOTIFY, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
 
 use crate::accessible;
+use crate::dialogs::{self, MenuItem};
 use crate::find::{checked, get_text, set_text};
-use crate::panel_view::Palette;
+use crate::skin;
 use crate::transfer::{self, SYNC_DONE, SYNC_NOT_RUN};
-use crate::{fidelity, format, viewer};
+use crate::{fidelity, file_dialog, format, viewer};
 
+/// To the main window: lParam is a `Box<Vec<String>>`, the masks typed.
+pub const WM_APP_SYNC_MASKS: u32 = WM_APP + 74;
 /// From the scan: rows or the end are waiting.
 const WM_APP_SCAN: u32 = WM_APP + 70;
 /// What the folders have in common could not be written down.
@@ -85,6 +95,7 @@ const SBARS_SIZEGRIP: u32 = 0x0100;
 const BM_SETCHECK: u32 = 0x00F1;
 const BS_DEFPUSHBUTTON: u32 = 0x0001;
 const BS_AUTOCHECKBOX: u32 = 0x0003;
+const BS_PUSHLIKE: u32 = 0x1000;
 const SS_CENTERIMAGE: u32 = 0x0200;
 const PROGRESS_TIMER: usize = 1;
 
@@ -96,7 +107,17 @@ const ID_MASK: u16 = 103;
 const ID_SUBFOLDERS: u16 = 104;
 const ID_CONTENTS: u16 = 105;
 const ID_MODE: u16 = 106;
-const ID_SAME: u16 = 107;
+const ID_EQUAL: u16 = 107;
+const ID_ASYMMETRIC: u16 = 108;
+const ID_ONLY_MARKED: u16 = 109;
+const ID_EMPTY: u16 = 110;
+const ID_IGNORE_DATE: u16 = 111;
+const ID_SHOW_RIGHT: u16 = 112;
+const ID_DIFFERENT: u16 = 113;
+const ID_SHOW_LEFT: u16 = 114;
+const ID_PAIRS: u16 = 115;
+const ID_SINGLES: u16 = 116;
+const ID_BROWSE: [u16; 2] = [117, 118];
 const ID_STOP: u16 = 120;
 const ID_SYNC: u16 = 121;
 const ID_TO_RIGHT: u16 = 122;
@@ -107,15 +128,40 @@ const ID_PROPOSED: u16 = 126;
 const ID_LIST: u16 = 130;
 const ID_STATUS: u16 = 131;
 
-const COLUMNS: [(&str, i32, bool); 7] = [
-    ("Name", 260, false),
-    ("Left size", 85, true),
-    ("Left modified", 120, false),
-    ("Action", 100, false),
-    ("Right size", 85, true),
-    ("Right modified", 120, false),
-    ("Comparison", 270, false),
+const COLUMNS: [(&str, i32, i32); 8] = [
+    ("Name", 280, 0),
+    ("Size", 95, 1),
+    ("Date", 125, 0),
+    ("\u{21D4}", 44, 2),
+    ("Date", 125, 0),
+    ("Size", 95, 1),
+    ("Name", 280, 0),
+    ("What is done, and why", 300, 0),
 ];
+/// The one with the sign.
+const SIGN: i32 = 3;
+
+/// For the Light theme and for Dark.
+type Shades = [COLORREF; 2];
+const GREEN: Shades = [COLORREF(0x0000_7000), COLORREF(0x005C_D65C)];
+const BLUE: Shades = [COLORREF(0x00D0_3000), COLORREF(0x00FF_B266)];
+const RED: Shades = [COLORREF(0x0000_00C0), COLORREF(0x0080_80FF)];
+const PURPLE: Shades = [COLORREF(0x0090_0090), COLORREF(0x00F0_90F0)];
+const GRAY: Shades = [COLORREF(0x0060_6060), COLORREF(0x00A0_A0A0)];
+
+/// The sign for an action, and the color of its row. Without a color it is
+/// that of the list.
+fn sign(action: Action) -> (&'static str, Option<COLORREF>) {
+    let (sign, shades) = match action {
+        Action::Nothing => ("=", None),
+        Action::Copy(1) => ("\u{2192}", Some(GREEN)),
+        Action::Copy(_) => ("\u{2190}", Some(BLUE)),
+        Action::Conflict => ("\u{2260}", Some(RED)),
+        Action::Delete(_) => ("\u{2715}", Some(PURPLE)),
+        Action::Skip => ("\u{2013}", Some(GRAY)),
+    };
+    (sign, shades.map(|[light, dark]| skin::shaded(light, dark)))
+}
 
 thread_local! {
     /// The one window, if open.
@@ -128,14 +174,21 @@ struct Controls {
     subfolders: HWND,
     contents: HWND,
     mode: HWND,
-    same: HWND,
+    asymmetric: HWND,
+    only_marked: HWND,
+    empty: HWND,
+    ignore_date: HWND,
+    browse: [HWND; 2],
+    /// Right, equal, different, left, pairs, singles.
+    shown: [HWND; 6],
     /// Compare, Synchronize, Stop, Close.
     buttons: [HWND; 4],
     /// What to do with the selected rows.
     wishes: [HWND; 5],
     list: HWND,
     status: HWND,
-    labels: [HWND; 6],
+    /// Direction, show, selected rows.
+    labels: [HWND; 3],
     /// Every child, for fonts.
     all: Vec<HWND>,
 }
@@ -156,9 +209,11 @@ impl Drop for Unpacking {
 struct SyncWindow {
     hwnd: HWND,
     main: HWND,
-    palette: Cell<Palette>,
     separator: String,
     tolerance: Cell<Duration>,
+    /// The names marked in the panels when the window was opened.
+    marked: RefCell<HashSet<String>>,
+    masks: RefCell<Vec<String>>,
     controls: Controls,
     font: Cell<HFONT>,
     rows: RefCell<Rows>,
@@ -205,20 +260,27 @@ pub fn register_class() -> Result<()> {
     Ok(())
 }
 
+/// What the main window knows for this one.
+pub struct Start<'a> {
+    pub folders: [PathBuf; 2],
+    /// Names of items in either folder.
+    pub marked: HashSet<String>,
+    pub tolerance: Duration,
+    pub separator: &'a str,
+    /// Masks typed before.
+    pub masks: Vec<String>,
+    pub memory: PathBuf,
+    pub archives: Arc<Archives>,
+}
+
 /// Opens the window, or brings back the open one. The panels' folders fill
 /// the fields unless there is a comparison to look at.
-pub fn open(
-    folders: [PathBuf; 2],
-    tolerance: Duration,
-    palette: Palette,
-    separator: &str,
-    memory: PathBuf,
-    archives: Arc<Archives>,
-    main: HWND,
-) {
+pub fn open(start: Start, main: HWND) {
+    let (folders, marked) = (start.folders.clone(), start.marked.clone());
+    let tolerance = start.tolerance;
     let hwnd = match OPEN.get() {
         Some(hwnd) => hwnd,
-        None => match create(palette, separator, memory, archives, main) {
+        None => match create(start, main) {
             Ok(hwnd) => hwnd,
             Err(_) => return,
         },
@@ -226,7 +288,6 @@ pub fn open(
     let Some(window) = window_of(hwnd) else {
         return;
     };
-    window.palette.set(palette);
     window.tolerance.set(tolerance);
     let unused =
         window.scan.borrow().is_none() && *window.compared.borrow() == <[PathBuf; 2]>::default();
@@ -234,6 +295,10 @@ pub fn open(
         for (field, folder) in window.controls.roots.iter().zip(&folders) {
             set_text(*field, &folder.display().to_string());
         }
+    }
+    if window.typed_roots() == folders {
+        window.marked.replace(marked);
+        window.update_buttons();
     }
     // SAFETY: shows, raises and focuses this thread's live window.
     unsafe {
@@ -265,13 +330,7 @@ pub fn close() {
     }
 }
 
-fn create(
-    palette: Palette,
-    separator: &str,
-    memory: PathBuf,
-    archives: Arc<Archives>,
-    main: HWND,
-) -> Result<HWND> {
+fn create(start: Start, main: HWND) -> Result<HWND> {
     // SAFETY: a null module name returns the running executable's handle.
     let instance = unsafe { GetModuleHandleW(None)? };
     let mut near = RECT::default();
@@ -280,7 +339,7 @@ fn create(
         let _ = GetWindowRect(main, &mut near);
         GetDpiForWindow(main).max(96) as i32
     };
-    let (width, height) = (1110 * dpi / 96, 640 * dpi / 96);
+    let (width, height) = (1140 * dpi / 96, 700 * dpi / 96);
     let x = near.left + ((near.right - near.left) - width).max(0) / 2;
     let y = near.top + ((near.bottom - near.top) - height).max(0) / 2;
     // SAFETY: the class is registered; strings outlive the calls; every
@@ -302,7 +361,7 @@ fn create(
         )?;
         let mut all = Vec::new();
         let mut make = |class: PCWSTR, text: PCWSTR, style: u32, id: u16| -> Result<HWND> {
-            let edge = if matches!(id, ID_LEFT | ID_RIGHT | ID_MASK | ID_LIST) {
+            let edge = if matches!(id, ID_LEFT | ID_RIGHT | ID_LIST) {
                 WS_EX_CLIENTEDGE
             } else {
                 WINDOW_EX_STYLE::default()
@@ -327,46 +386,70 @@ fn create(
         let tab = WS_TABSTOP.0;
         let edit = tab | ES_AUTOHSCROLL as u32;
         let check = tab | BS_AUTOCHECKBOX;
+        let toggle = check | BS_PUSHLIKE;
+        let null = PCWSTR::null();
+        let button = WC_BUTTONW;
         // Created in tab order; each label comes just before its field so
         // its Alt+letter moves there.
-        let l_left = make(WC_STATICW, w!("&Left folder:"), SS_CENTERIMAGE, 0)?;
-        let left = make(WC_EDITW, PCWSTR::null(), edit, ID_LEFT)?;
-        let l_right = make(WC_STATICW, w!("&Right folder:"), SS_CENTERIMAGE, 0)?;
-        let right = make(WC_EDITW, PCWSTR::null(), edit, ID_RIGHT)?;
-        let l_mask = make(WC_STATICW, w!("&Files:"), SS_CENTERIMAGE, 0)?;
-        let mask = make(WC_EDITW, w!("*"), edit, ID_MASK)?;
-        let hint = make(
-            WC_STATICW,
-            w!("*.doc;*.txt, or after | what to leave out: *|*.tmp;.git\\"),
-            SS_CENTERIMAGE,
-            0,
+        let left = make(WC_EDITW, null, edit, ID_LEFT)?;
+        let browse_left = make(button, w!(">>"), tab, ID_BROWSE[0])?;
+        let drop = tab | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32;
+        let mask = make(WC_COMBOBOXW, null, drop, ID_MASK)?;
+        let right = make(WC_EDITW, null, edit, ID_RIGHT)?;
+        let browse_right = make(button, w!(">>"), tab, ID_BROWSE[1])?;
+        let compare = make(button, w!("&Compare"), tab | BS_DEFPUSHBUTTON, ID_COMPARE)?;
+        let only_marked = make(
+            button,
+            w!("On&ly selected (in main window)"),
+            check,
+            ID_ONLY_MARKED,
         )?;
-        let subfolders = make(WC_BUTTONW, w!("S&ubfolders"), check, ID_SUBFOLDERS)?;
-        let contents = make(WC_BUTTONW, w!("&By contents"), check, ID_CONTENTS)?;
-        let l_mode = make(WC_STATICW, w!("&Direction:"), SS_CENTERIMAGE, 0)?;
-        let list_style = tab | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0;
-        let mode = make(WC_COMBOBOXW, PCWSTR::null(), list_style, ID_MODE)?;
-        let same = make(WC_BUTTONW, w!("S&how the same files too"), check, ID_SAME)?;
-        let compare = make(
-            WC_BUTTONW,
-            w!("&Compare"),
-            tab | BS_DEFPUSHBUTTON,
-            ID_COMPARE,
-        )?;
-        let sync = make(WC_BUTTONW, w!("&Synchronize..."), tab, ID_SYNC)?;
-        let stop = make(WC_BUTTONW, w!("Sto&p"), tab, ID_STOP)?;
-        let close = make(WC_BUTTONW, w!("Close"), tab, ID_CLOSE)?;
+        let empty = make(button, w!("Empt&y directories"), check, ID_EMPTY)?;
+        let asymmetric = make(button, w!("&Asymmetric"), check, ID_ASYMMETRIC)?;
+        let subfolders = make(button, w!("S&ubdirs"), check, ID_SUBFOLDERS)?;
+        let contents = make(button, w!("&by content"), check, ID_CONTENTS)?;
+        let ignore_date = make(button, w!("&ignore date"), check, ID_IGNORE_DATE)?;
+        let l_show = make(WC_STATICW, w!("Show:"), SS_CENTERIMAGE, 0)?;
+        let shown = [
+            make(button, null, toggle, ID_SHOW_RIGHT)?,
+            make(button, null, toggle, ID_EQUAL)?,
+            make(button, null, toggle, ID_DIFFERENT)?,
+            make(button, null, toggle, ID_SHOW_LEFT)?,
+            make(button, w!("duplicates"), toggle, ID_PAIRS)?,
+            make(button, w!("singles"), toggle, ID_SINGLES)?,
+        ];
+        let sync = make(button, w!("&Synchronize..."), tab, ID_SYNC)?;
+        let stop = make(button, w!("Sto&p"), tab, ID_STOP)?;
+        let close = make(button, w!("Close"), tab, ID_CLOSE)?;
         let report = LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS;
-        let list = make(WC_LISTVIEWW, PCWSTR::null(), tab | report, ID_LIST)?;
-        accessible::name(list, "Differences");
+        let list = make(WC_LISTVIEWW, null, tab | report, ID_LIST)?;
         let l_rows = make(WC_STATICW, w!("Selected rows:"), SS_CENTERIMAGE, 0)?;
         let wishes = [
-            make(WC_BUTTONW, w!("Copy ri&ght"), tab, ID_TO_RIGHT)?,
-            make(WC_BUTTONW, w!("Copy l&eft"), tab, ID_TO_LEFT)?,
-            make(WC_BUTTONW, w!("Dele&te"), tab, ID_DELETE)?,
-            make(WC_BUTTONW, w!("S&kip"), tab, ID_SKIP)?,
-            make(WC_BUTTONW, w!("As pr&oposed"), tab, ID_PROPOSED)?,
+            make(button, w!("Copy ri&ght"), tab, ID_TO_RIGHT)?,
+            make(button, w!("Copy l&eft"), tab, ID_TO_LEFT)?,
+            make(button, w!("Dele&te"), tab, ID_DELETE)?,
+            make(button, w!("S&kip"), tab, ID_SKIP)?,
+            make(button, w!("As pr&oposed"), tab, ID_PROPOSED)?,
         ];
+        let l_mode = make(WC_STATICW, w!("&Direction:"), SS_CENTERIMAGE, 0)?;
+        let list_style = tab | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0;
+        let mode = make(WC_COMBOBOXW, null, list_style, ID_MODE)?;
+        for (control, name) in [
+            (left, "Left folder"),
+            (browse_left, "Choose the left folder"),
+            (mask, "Files"),
+            (right, "Right folder"),
+            (browse_right, "Choose the right folder"),
+            (shown[0], "Show what is copied to the right"),
+            (shown[1], "Show equal files"),
+            (shown[2], "Show different files"),
+            (shown[3], "Show what is copied to the left"),
+            (shown[4], "Show what is on both sides"),
+            (shown[5], "Show what is on one side"),
+            (list, "Differences"),
+        ] {
+            accessible::name(control, name);
+        }
         let status = make(STATUS_CLASS, PCWSTR::null(), SBARS_SIZEGRIP, ID_STATUS)?;
 
         let extended = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
@@ -376,11 +459,11 @@ fn create(
             Some(WPARAM(extended as usize)),
             Some(LPARAM(extended as isize)),
         );
-        for (index, (title, width, right)) in COLUMNS.iter().enumerate() {
+        for (index, (title, width, align)) in COLUMNS.iter().enumerate() {
             let mut title: Vec<u16> = title.encode_utf16().chain([0]).collect();
             let column = LVCOLUMNW {
                 mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
-                fmt: if *right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
+                fmt: [LVCFMT_LEFT, LVCFMT_RIGHT, LVCFMT_CENTER][*align as usize],
                 cx: width * dpi / 96,
                 pszText: PWSTR(title.as_mut_ptr()),
                 iSubItem: index as i32,
@@ -400,7 +483,10 @@ fn create(
         }
         SendMessageW(mode, CB_SETCURSEL, Some(WPARAM(0)), None);
         let _ = SetWindowSubclass(list, Some(list_proc), 0, hwnd.0 as usize);
-        SendMessageW(subfolders, BM_SETCHECK, Some(WPARAM(1)), None);
+        for &on in [subfolders, empty].iter().chain(&shown) {
+            SendMessageW(on, BM_SETCHECK, Some(WPARAM(1)), None);
+        }
+        set_text(mask, "*");
         for &button in [sync, stop].iter().chain(&wishes) {
             let _ = EnableWindow(button, false);
         }
@@ -412,12 +498,17 @@ fn create(
                 subfolders,
                 contents,
                 mode,
-                same,
+                asymmetric,
+                only_marked,
+                empty,
+                ignore_date,
+                browse: [browse_left, browse_right],
+                shown,
                 buttons: [compare, sync, stop, close],
                 wishes,
                 list,
                 status,
-                labels: [l_left, l_right, l_mask, hint, l_mode, l_rows],
+                labels: [l_mode, l_show, l_rows],
                 all,
             },
         )
@@ -425,9 +516,10 @@ fn create(
     let window = Box::new(SyncWindow {
         hwnd,
         main,
-        palette: Cell::new(palette),
-        separator: separator.to_owned(),
+        separator: start.separator.to_owned(),
         tolerance: Cell::default(),
+        marked: RefCell::default(),
+        masks: RefCell::new(start.masks),
         controls,
         font: Cell::default(),
         rows: RefCell::default(),
@@ -437,8 +529,8 @@ fn create(
         complete: Cell::default(),
         busy: Cell::default(),
         ran: Cell::default(),
-        memory,
-        archives,
+        memory: start.memory,
+        archives: start.archives,
         unpacking: RefCell::default(),
         ended: RefCell::default(),
         last_focus: Cell::default(),
@@ -448,11 +540,16 @@ fn create(
     OPEN.set(Some(hwnd));
     if let Some(window) = window_of(hwnd) {
         window.update_font();
+        window.fill_masks();
         window
             .set_status("Press Enter to compare. No file is changed until you have confirmed it.");
     }
+    skin::dress(hwnd);
     // SAFETY: shows the new window of this thread.
-    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWMAXIMIZED) };
+    if let Some(window) = window_of(hwnd) {
+        dialogs::fill_width(window.controls.list, COLUMNS.len(), &[0, 6, 7]);
+    }
     Ok(hwnd)
 }
 
@@ -543,14 +640,32 @@ impl SyncWindow {
                     ID_SKIP => self.choose(Wish::Skip),
                     ID_PROPOSED => self.choose(Wish::Proposed),
                     ID_MODE if code == CBN_SELCHANGE => {
-                        self.rows.borrow_mut().set_mode(self.mode());
+                        let on = self.mode() == Mode::Mirror(1);
+                        self.send(self.controls.asymmetric, BM_SETCHECK, usize::from(on), 0);
+                        self.mode_changed();
+                    }
+                    ID_ASYMMETRIC => {
+                        let mode = if checked(self.controls.asymmetric) {
+                            Mode::Mirror(1)
+                        } else {
+                            Mode::Both
+                        };
+                        let index = Mode::ALL.iter().position(|m| *m == mode);
+                        self.send(self.controls.mode, CB_SETCURSEL, index.unwrap_or(0), 0);
+                        self.mode_changed();
+                    }
+                    ID_EMPTY => {
+                        let copy = checked(self.controls.empty);
+                        self.rows.borrow_mut().set_empty_folders(copy);
                         self.show_all();
                     }
-                    ID_SAME => {
-                        let show = checked(self.controls.same);
-                        self.rows.borrow_mut().show_same(show);
+                    ID_EQUAL | ID_SHOW_RIGHT | ID_DIFFERENT | ID_SHOW_LEFT | ID_PAIRS
+                    | ID_SINGLES => {
+                        let shown = self.shown();
+                        self.rows.borrow_mut().show(shown);
                         self.show_all();
                     }
+                    _ if ID_BROWSE.contains(&id) => self.browse(usize::from(id == ID_BROWSE[1])),
                     _ => return None,
                 }
                 Some(LRESULT(0))
@@ -582,12 +697,34 @@ impl SyncWindow {
             WM_NOTIFY => {
                 // SAFETY: WM_NOTIFY's lParam points to an NMHDR.
                 let header = unsafe { &*(lparam.0 as *const NMHDR) };
-                if header.hwndFrom != self.controls.list || header.code != LVN_GETDISPINFOW {
-                    return None;
+                let list = header.hwndFrom == self.controls.list;
+                let mut answer = 0;
+                match header.code {
+                    LVN_GETDISPINFOW if list => {
+                        // SAFETY: lParam is this structure of the control, valid for the call.
+                        self.fill(unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) });
+                    }
+                    NM_CUSTOMDRAW if list => {
+                        // SAFETY: lParam is this structure of the control, valid for the call.
+                        answer = self.color(unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) });
+                    }
+                    NM_CUSTOMDRAW => {
+                        // SAFETY: lParam is this structure of the control, valid for the call.
+                        answer = self.draw_sign(unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) });
+                    }
+                    NM_CLICK if list => {
+                        // SAFETY: lParam is this structure of the control, valid for the call.
+                        let click = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
+                        if click.iSubItem == SIGN {
+                            self.next_wish(click.iItem);
+                        }
+                    }
+                    _ => return None,
                 }
-                // SAFETY: for LVN_GETDISPINFOW lParam is an NMLVDISPINFOW
-                // that the list owns for this call.
-                self.fill(unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) });
+                Some(LRESULT(answer as isize))
+            }
+            WM_CONTEXTMENU if HWND(wparam.0 as *mut _) == self.controls.list => {
+                self.offer_wishes(lparam);
                 Some(LRESULT(0))
             }
             WM_APP_SCAN => {
@@ -680,49 +817,82 @@ impl SyncWindow {
         }
         let dpi = self.dpi();
         let s = |v: i32| v * dpi / 96;
-        let (margin, row, gap, label) = (s(10), s(24), s(6), s(90));
+        let (margin, row, gap) = (s(8), s(24), s(6));
         let right = client.right - margin;
-        let field = margin + label;
         let place = |hwnd: HWND, x: i32, y: i32, w: i32, h: i32| {
             // SAFETY: moves a live child of this window.
-            let _ = unsafe { MoveWindow(hwnd, x, y, w.max(0), h, true) };
+            let _ = unsafe { MoveWindow(hwnd, x, y, w.max(0), h.max(0), true) };
         };
-        let [l_left, l_right, l_mask, hint, l_mode, l_rows] = c.labels;
+        let [l_mode, l_show, l_rows] = c.labels;
+        // The folders, and the mask between them.
+        let (more, middle) = (s(32), s(150));
+        let field = (right - margin - middle - 2 * more - 4 * gap) / 2;
         let mut y = margin;
-        for (text, edit) in [(l_left, c.roots[0]), (l_right, c.roots[1])] {
-            place(text, margin, y, label, row);
-            place(edit, field, y, right - field, row);
-            y += row + gap;
+        let mut x = margin;
+        for (side, edit) in c.roots.into_iter().enumerate() {
+            place(edit, x, y, field, row);
+            place(c.browse[side], x + field + s(2), y, more, row);
+            x += field + s(2) + more + gap;
+            if side == 0 {
+                // The height includes the open list. When its size changes a
+                // combo box takes a line of the list that begins like its text.
+                let text = get_text(c.mask);
+                place(c.mask, x, y, middle, s(260));
+                if get_text(c.mask) != text {
+                    set_text(c.mask, &text);
+                }
+                self.send(c.mask, CB_SETEDITSEL, 0, 0xFFFF_0000);
+                x += middle + gap;
+            }
         }
-        place(l_mask, margin, y, label, row);
-        place(c.mask, field, y, s(250), row);
-        let x = field + s(250) + gap;
-        let checks = right - s(210);
-        place(hint, x, y, checks - gap - x, row);
-        place(c.subfolders, checks, y, s(95), row);
-        place(c.contents, checks + s(100), y, s(110), row);
-        y += row + gap;
-        place(l_mode, margin, y, label, row);
-        // The height includes the open list.
-        place(c.mode, field, y, s(400), s(200));
-        place(c.same, field + s(400) + gap * 2, y, s(200), row);
-        y += row + gap + s(4);
-        for (i, &button) in c.buttons.iter().enumerate() {
-            place(button, field + i as i32 * (s(104) + gap), y, s(104), s(28));
+        y += row + gap + s(2);
+        let [compare, sync, stop, close] = c.buttons;
+        place(compare, margin, y, s(100), s(28));
+        let mut x = margin + s(100) + gap * 2;
+        for (above, below, width) in [
+            (c.only_marked, c.empty, s(200)),
+            (c.asymmetric, c.subfolders, s(96)),
+            (c.contents, c.ignore_date, s(96)),
+        ] {
+            place(above, x, y - s(2), width, s(22));
+            place(below, x, y + s(21), width, s(22));
+            x += width + gap;
         }
-        y += s(28) + gap + s(2);
+        place(l_show, x, y, s(38), s(28));
+        x += s(40);
+        for &toggle in &c.shown[..4] {
+            place(toggle, x, y, s(34), s(28));
+            x += s(36);
+        }
+        for (i, &toggle) in c.shown[4..].iter().enumerate() {
+            place(toggle, x + gap, y - s(2) + i as i32 * s(23), s(84), s(22));
+        }
+        x += gap + s(84);
+        // The rest at the right, or below when there is no room.
+        let wide = 3 * s(104) + 2 * gap;
+        let mut at = right - wide;
+        let mut top = y;
+        y += s(43) + gap;
+        if at < x + gap {
+            (at, top) = (margin, y);
+            y += s(28) + gap;
+        }
+        for button in [sync, stop, close] {
+            place(button, at, top, s(104), s(28));
+            at += s(104) + gap;
+        }
         let below = client.bottom - (bar.bottom - bar.top) - gap - s(28);
         place(c.list, margin, y, right - margin, below - y - gap);
-        place(l_rows, margin, below, label, s(28));
-        for (i, &button) in c.wishes.iter().enumerate() {
-            place(
-                button,
-                field + i as i32 * (s(104) + gap),
-                below,
-                s(104),
-                s(28),
-            );
+        place(l_rows, margin, below, s(90), s(28));
+        let mut x = margin + s(90);
+        for &button in &c.wishes {
+            place(button, x, below, s(96), s(28));
+            x += s(96) + gap;
         }
+        x += gap;
+        place(l_mode, x, below, s(62), s(28));
+        x += s(62);
+        place(c.mode, x, below + s(2), (right - x).min(s(400)), s(200));
     }
 
     fn set_status(&self, text: &str) {
@@ -750,6 +920,80 @@ impl SyncWindow {
         }
     }
 
+    fn send(&self, control: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
+        // SAFETY: sends to a live child; whatever `lparam` points to
+        // outlives the call.
+        unsafe { SendMessageW(control, message, Some(WPARAM(wparam)), Some(LPARAM(lparam))) }.0
+    }
+
+    fn mode_changed(&self) {
+        self.rows.borrow_mut().set_mode(self.mode());
+        self.show_all();
+    }
+
+    fn shown(&self) -> Shown {
+        let [to_right, equal, different, to_left, pairs, singles] =
+            self.controls.shown.map(checked);
+        Shown {
+            to_right,
+            equal,
+            different,
+            to_left,
+            pairs,
+            singles,
+        }
+    }
+
+    fn typed_roots(&self) -> [PathBuf; 2] {
+        let fields = self.controls.roots;
+        fields.map(|field| PathBuf::from(get_text(field).trim()))
+    }
+
+    fn browse(&self, side: usize) {
+        let field = self.controls.roots[side];
+        let from = &self.typed_roots()[side];
+        if let Some(folder) = file_dialog::ask_folder(self.hwnd, from) {
+            set_text(field, &folder.display().to_string());
+        }
+        // SAFETY: focuses a live child.
+        let _ = unsafe { SetFocus(Some(field)) };
+    }
+
+    fn fill_masks(&self) {
+        let field = self.controls.mask;
+        let shown = get_text(field);
+        self.send(field, CB_RESETCONTENT, 0, 0);
+        for mask in self.masks.borrow().iter() {
+            let mask = HSTRING::from(mask);
+            self.send(field, CB_ADDSTRING, 0, mask.as_ptr() as isize);
+        }
+        set_text(field, &shown);
+    }
+
+    /// Keeps the mask for the next time.
+    fn remember_mask(&self) {
+        let mask = get_text(self.controls.mask);
+        if self
+            .masks
+            .borrow()
+            .first()
+            .is_some_and(|m| *m == mask.trim())
+        {
+            return;
+        }
+        CopySettings::remember(&mut self.masks.borrow_mut(), &mask);
+        self.fill_masks();
+        let raw = Box::into_raw(Box::new(self.masks.borrow().clone()));
+        // SAFETY: on success the main window owns the box; on failure it is
+        // reclaimed here.
+        unsafe {
+            let lparam = LPARAM(raw as isize);
+            if PostMessageW(Some(self.main), WM_APP_SYNC_MASKS, WPARAM(0), lparam).is_err() {
+                drop(Box::from_raw(raw));
+            }
+        }
+    }
+
     fn mode(&self) -> Mode {
         // SAFETY: asks a live combo box for its choice.
         let index = unsafe { SendMessageW(self.controls.mode, CB_GETCURSEL, None, None) };
@@ -762,14 +1006,21 @@ impl SyncWindow {
         if self.busy.get() {
             return;
         }
+        self.remember_mask();
         let c = &self.controls;
-        self.scan(Query {
-            roots: c.roots.map(|field| PathBuf::from(get_text(field).trim())),
+        let marked = self.marked.borrow();
+        let only = checked(c.only_marked) && !marked.is_empty();
+        let query = Query {
+            roots: self.typed_roots(),
             mask: Mask::parse(&get_text(c.mask)),
             subfolders: checked(c.subfolders),
             contents: checked(c.contents),
+            ignore_date: checked(c.ignore_date),
             tolerance: self.tolerance.get(),
-        });
+            only: only.then(|| marked.clone()),
+        };
+        drop(marked);
+        self.scan(query);
     }
 
     fn scan(&self, query: Query) {
@@ -921,7 +1172,8 @@ impl SyncWindow {
                 } else {
                     ""
                 };
-                self.set_status(&format!("{ended}Proposed: {totals}.{hint}"));
+                let found = self.rows.borrow().found().text(sep);
+                self.set_status(&format!("{ended}{found}. Proposed: {totals}.{hint}"));
             }
         }
     }
@@ -972,6 +1224,8 @@ impl SyncWindow {
             (sync, ready && work),
             (stop, scanning),
             (c.mode, !self.busy.get() && !read_only),
+            (c.asymmetric, !self.busy.get() && !read_only),
+            (c.only_marked, !self.marked.borrow().is_empty()),
         ];
         let wishes = c.wishes.iter().map(|&button| (button, ready && some));
         // SAFETY: plain calls on live windows of this thread.
@@ -1045,6 +1299,144 @@ impl SyncWindow {
                 "Not possible for {count} of the selected {rows}; left unchanged."
             ));
         }
+    }
+
+    fn can_choose(&self) -> bool {
+        self.complete.get()
+            && self.scan.borrow().is_none()
+            && !self.busy.get()
+            && !self.rows.borrow().is_read_only()
+    }
+
+    /// A click on the sign of a row: the next thing that can be done.
+    fn next_wish(&self, row: i32) {
+        let Ok(row) = usize::try_from(row) else {
+            return;
+        };
+        if !self.can_choose() {
+            return;
+        }
+        {
+            let mut rows = self.rows.borrow_mut();
+            let Some((sides, action)) = rows.get(row).map(|(row, action)| (row.sides, action))
+            else {
+                return;
+            };
+            let wish = match (sides, action) {
+                (_, Action::Nothing) => return,
+                ([Some(_), Some(_)], Action::Copy(1)) => Wish::Copy(0),
+                ([Some(_), Some(_)], Action::Copy(_)) => Wish::Skip,
+                ([Some(_), Some(_)], _) => Wish::Copy(1),
+                (_, Action::Copy(_)) => Wish::Delete,
+                (_, Action::Delete(_)) => Wish::Skip,
+                ([left, _], _) => Wish::Copy(usize::from(left.is_some())),
+            };
+            // What must not be deleted can still be skipped.
+            if rows.choose(&[row], wish) > 0 {
+                rows.choose(&[row], Wish::Skip);
+            }
+        }
+        self.show_all();
+    }
+
+    /// The menu of the list, at the mouse or for its key.
+    fn offer_wishes(&self, at: LPARAM) {
+        let mut place = (
+            i32::from((at.0 & 0xFFFF) as i16),
+            i32::from((at.0 >> 16 & 0xFFFF) as i16),
+        );
+        if at.0 as i32 == -1 {
+            let mut list = RECT::default();
+            // SAFETY: an out-parameter for a live child.
+            let _ = unsafe { GetWindowRect(self.controls.list, &mut list) };
+            place = (list.left + 40, list.top + 40);
+        }
+        let on = self.can_choose() && !self.selected_rows().is_empty();
+        let item = if on { MenuItem::Item } else { MenuItem::Off };
+        let file = |right: bool, text| {
+            if self.selected(right).is_some() {
+                MenuItem::Item(text)
+            } else {
+                MenuItem::Off(text)
+            }
+        };
+        let menu = [
+            item("Copy left to right \u{2192}"),
+            item("Copy right to left \u{2190}"),
+            item("Delete\tDel"),
+            item("Skip"),
+            item("As proposed"),
+            MenuItem::Line,
+            file(false, "View the left file\tF3"),
+            file(true, "View the right file\tShift+F3"),
+            MenuItem::Line,
+            MenuItem::Item("Select all\tCtrl+A"),
+        ];
+        match dialogs::menu_at(self.hwnd, place, &menu) {
+            Some(0) => self.choose(Wish::Copy(1)),
+            Some(1) => self.choose(Wish::Copy(0)),
+            Some(2) => self.choose(Wish::Delete),
+            Some(3) => self.choose(Wish::Skip),
+            Some(4) => self.choose(Wish::Proposed),
+            Some(6) => self.view_selected(false),
+            Some(7) => self.view_selected(true),
+            Some(9) => self.select_all(),
+            _ => {}
+        }
+    }
+
+    /// The rows in the colors of their signs.
+    fn color(&self, draw: &mut NMLVCUSTOMDRAW) -> u32 {
+        match draw.nmcd.dwDrawStage {
+            CDDS_PREPAINT if skin::palette().shade.is_some() => CDRF_NOTIFYITEMDRAW,
+            CDDS_ITEMPREPAINT => {
+                let rows = self.rows.borrow();
+                let color = rows.get(draw.nmcd.dwItemSpec).and_then(|(_, a)| sign(a).1);
+                if let Some(color) = color {
+                    draw.clrText = color;
+                }
+                CDRF_DODEFAULT
+            }
+            _ => CDRF_DODEFAULT,
+        }
+    }
+
+    /// Draws the sign on a button that shows or hides rows.
+    fn draw_sign(&self, draw: &NMCUSTOMDRAW) -> u32 {
+        let index = self.controls.shown[..4]
+            .iter()
+            .position(|&button| button == draw.hdr.hwndFrom);
+        let Some(index) = index else {
+            return CDRF_DODEFAULT;
+        };
+        if draw.dwDrawStage == CDDS_PREPAINT {
+            return CDRF_NOTIFYPOSTPAINT;
+        }
+        if draw.dwDrawStage != CDDS_POSTPAINT {
+            return CDRF_DODEFAULT;
+        }
+        let actions = [
+            Action::Copy(1),
+            Action::Nothing,
+            Action::Conflict,
+            Action::Copy(0),
+        ];
+        let (text, color) = sign(actions[index]);
+        let color = color.filter(|_| skin::palette().shade.is_some());
+        let mut text: Vec<u16> = text.encode_utf16().collect();
+        let mut place = draw.rc;
+        // SAFETY: draws into the DC of this notification, with the font of
+        // the window; what was selected before is put back.
+        unsafe {
+            let normal = skin::palette().bar_text;
+            SetTextColor(draw.hdc, color.unwrap_or(normal));
+            SetBkMode(draw.hdc, TRANSPARENT);
+            let old = SelectObject(draw.hdc, self.font.get().into());
+            let flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+            DrawTextW(draw.hdc, &mut text, &mut place, flags);
+            SelectObject(draw.hdc, old);
+        }
+        CDRF_DODEFAULT
     }
 
     /// Asks, showing everything that is to be done, then does it.
@@ -1187,7 +1579,7 @@ impl SyncWindow {
     }
 
     fn view(&self, subject: viewer::Subject) {
-        if let Err(message) = viewer::open(subject, self.palette.get(), self.hwnd) {
+        if let Err(message) = viewer::open(subject, self.hwnd) {
             self.warn(&message);
         }
     }
@@ -1212,18 +1604,23 @@ impl SyncWindow {
             let modified = row.sides[side].and_then(|meta| meta.modified);
             modified.map(format::date_time).unwrap_or_default()
         };
+        // Only where it is.
+        let name = |side: usize| match row.sides[side] {
+            Some(_) => row.path(side).display().to_string(),
+            // Not even its kind is known.
+            None if side == 0 && row.sides == [None, None] => row.path(0).display().to_string(),
+            None => String::new(),
+        };
         let text = match item.iSubItem {
-            0 => {
-                let side = usize::from(row.sides[0].is_none());
-                row.path(side).display().to_string()
-            }
+            0 => name(0),
             1 => size(0),
             2 => date(0),
-            3 if rows.is_read_only() => String::new(),
-            3 => action.label().to_owned(),
-            4 => size(1),
-            5 => date(1),
-            6 => row.reason(),
+            SIGN => sign(action).0.to_owned(),
+            4 => date(1),
+            5 => size(1),
+            6 => name(1),
+            7 if rows.is_read_only() || action == Action::Nothing => row.reason(),
+            7 => format!("{}: {}", action.label(), row.reason()),
             _ => String::new(),
         };
         let capacity = item.cchTextMax as usize - 1;

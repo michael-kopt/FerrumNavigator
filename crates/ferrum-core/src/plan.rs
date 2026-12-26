@@ -34,6 +34,7 @@ use crate::entry::Entry;
 use crate::fileops::name_problem;
 use crate::loader::Enumerator;
 use crate::location::resolve_input;
+use crate::mask::Mask;
 
 /// Folders nested deeper than this are refused; real trees stay far below.
 const MAX_DEPTH: usize = 512;
@@ -190,6 +191,8 @@ pub struct Request {
     pub unpack: Unpack,
     /// The archive that the destination is, or is in. It may not exist yet.
     pub into: Option<PathBuf>,
+    /// Only files that this mask keeps, and the folders they are in.
+    pub only: Option<Mask>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,9 +226,51 @@ pub enum Choice {
     Overwrite,
     /// Replace it when the source is newer, otherwise skip. Files only.
     OverwriteOlder,
+    /// Replace it when the source is larger, otherwise skip. Files only.
+    OverwriteSmaller,
+    /// Replace it when the source is smaller, otherwise skip. Files only.
+    OverwriteLarger,
     Skip,
     /// Give the incoming item a free name such as `report (2).pdf`.
     KeepBoth,
+}
+
+/// What to do with files that are already there, chosen beforehand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Overwrite {
+    #[default]
+    Ask,
+    All,
+    Skip,
+    Older,
+    Smaller,
+    Larger,
+    KeepBoth,
+}
+
+impl Overwrite {
+    /// With their names in the settings file, and as shown.
+    pub const ALL: [(Overwrite, &str, &str); 7] = [
+        (Overwrite::Ask, "ask", "Ask user"),
+        (Overwrite::All, "overwrite", "Overwrite all"),
+        (Overwrite::Skip, "skip", "Skip all"),
+        (Overwrite::Older, "older", "Overwrite all older"),
+        (Overwrite::Smaller, "smaller", "Overwrite all smaller"),
+        (Overwrite::Larger, "larger", "Overwrite all larger"),
+        (Overwrite::KeepBoth, "rename", "Keep both, rename the copy"),
+    ];
+
+    pub fn choice(self) -> Option<Choice> {
+        Some(match self {
+            Overwrite::Ask => return None,
+            Overwrite::All => Choice::Overwrite,
+            Overwrite::Skip => Choice::Skip,
+            Overwrite::Older => Choice::OverwriteOlder,
+            Overwrite::Smaller => Choice::OverwriteSmaller,
+            Overwrite::Larger => Choice::OverwriteLarger,
+            Overwrite::KeepBoth => Choice::KeepBoth,
+        })
+    }
 }
 
 /// Something with the wanted name is already there.
@@ -354,6 +399,36 @@ pub enum Step {
     },
 }
 
+impl Step {
+    /// What it works on, where that goes (empty: nowhere), and its size.
+    pub fn paths(&self) -> (&Path, &Path, u64) {
+        let nowhere = Path::new("");
+        match self {
+            Step::CopyFile {
+                source,
+                target,
+                stamp,
+                ..
+            } => (source, target, stamp.size),
+            Step::CopyLink { source, target, .. }
+            | Step::Rename { source, target, .. }
+            | Step::FinishFolder { source, target } => (source, target, 0),
+            Step::RemoveFolder { source } => (source, nowhere, 0),
+            Step::MakeFolder { source, target } => (source.as_ref().unwrap_or(target), target, 0),
+            Step::Recycle { target, .. } => (target, nowhere, 0),
+        }
+    }
+
+    /// How many of [`Totals::items`] it deals with.
+    pub fn items(&self) -> u64 {
+        match self {
+            Step::CopyFile { .. } | Step::CopyLink { .. } | Step::Rename { .. } => 1,
+            Step::Recycle { inside, .. } => 1 + inside.len() as u64,
+            _ => 0,
+        }
+    }
+}
+
 /// Something in a folder to delete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inside {
@@ -376,6 +451,14 @@ pub struct Totals {
     pub skipped: u64,
     /// Items moved to the Recycle Bin, with those in folders.
     pub recycled: u64,
+}
+
+impl Totals {
+    /// What a progress display counts. Folders are not in it: they are made
+    /// on the way.
+    pub fn items(&self) -> u64 {
+        self.files + self.links + self.renames + self.recycled
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -526,12 +609,20 @@ struct Walk<'a> {
     into: Option<&'a Path>,
     /// Items that need no merging move by a rename.
     rename: bool,
+    only: Option<&'a Mask>,
 }
 
 impl Walk<'_> {
     /// Whether an item can have this name at the destination.
     fn takes(&self, name: &OsStr) -> bool {
         (self.archive.is_none() || usable(name)) && (self.into.is_none() || name.to_str().is_some())
+    }
+
+    /// Whether the mask lets an item through.
+    fn wants(&self, name: &OsStr, kind: NodeKind) -> bool {
+        let folder = kind == NodeKind::Folder;
+        self.only
+            .is_none_or(|mask| mask.keeps(&name.to_string_lossy(), folder))
     }
 
     /// Why links stay behind, where they do.
@@ -708,6 +799,7 @@ impl Planner<'_> {
                 archive: archive.as_deref(),
                 unpack,
                 into: request.into.as_deref(),
+                only: request.only.as_ref(),
                 rename: request.operation == Operation::Move
                     && *renames.entry(from.to_path_buf()).or_insert_with(|| {
                         (self.same_volume)(&request.folder.join(from), &existing_part)
@@ -769,6 +861,9 @@ impl Planner<'_> {
                     reason,
                 }),
             }
+        }
+        if request.only.as_ref().is_some_and(Mask::limits_files) {
+            plan.drop_empty_folders();
         }
         // Folders on the way to items that were then refused.
         let unused: HashSet<usize> = passages.values().filter_map(|&(id, _)| id).collect();
@@ -851,7 +946,8 @@ impl Planner<'_> {
         }
     }
 
-    /// Checks one of the chosen items. `None`: a link that is left out.
+    /// Checks one of the chosen items. `None`: it is left out, being a link
+    /// or not of the wanted type.
     fn check_root(
         &self,
         plan: &Plan,
@@ -906,7 +1002,7 @@ impl Planner<'_> {
         if !same && over {
             return Err(Reason::OverItsParent);
         }
-        if kind == NodeKind::Link && walk.links == Links::Skip {
+        if kind == NodeKind::Link && walk.links == Links::Skip || !walk.wants(&name, kind) {
             return Ok(None);
         }
         if let (NodeKind::Link, Some(reason)) = (kind, walk.no_links()) {
@@ -972,7 +1068,9 @@ impl Planner<'_> {
             left_out: false,
             children: Vec::new(),
         };
-        node.whole = walk.is_some_and(|w| w.rename) && !node.merges();
+        // A mask has to look into folders.
+        let whole = |w: &Walk| w.rename && (w.only.is_none() || kind != NodeKind::Folder);
+        node.whole = walk.is_some_and(whole) && !node.merges();
         node
     }
 
@@ -1070,7 +1168,8 @@ impl Planner<'_> {
                     continue;
                 }
             };
-            if kind == NodeKind::Link && walk.links == Links::Skip {
+            let left = kind == NodeKind::Link && walk.links == Links::Skip;
+            if left || !walk.wants(name, kind) {
                 plan.nodes[id].incomplete = true;
                 continue;
             }
@@ -1105,6 +1204,29 @@ impl Plan {
             .children
             .iter()
             .any(|&child| !passages.contains(&child) || self.leads_somewhere(child, passages))
+    }
+
+    /// Leaves out folders without a file of the wanted type. A move leaves
+    /// them, and so what they are in, where they are.
+    fn drop_empty_folders(&mut self) {
+        // Children come after their parents.
+        for id in (0..self.nodes.len()).rev() {
+            let nodes = &self.nodes;
+            let left_out: Vec<usize> = nodes[id]
+                .children
+                .iter()
+                .copied()
+                .filter(|&child| nodes[child].left_out)
+                .collect();
+            let node = &mut self.nodes[id];
+            if !left_out.is_empty() {
+                node.incomplete = true;
+                node.children.retain(|child| !left_out.contains(child));
+            }
+            node.left_out |= node.kind == NodeKind::Folder && node.children.is_empty();
+        }
+        let nodes = &self.nodes;
+        self.roots.retain(|&id| !nodes[id].left_out);
     }
 
     /// Whether items were refused because others get the same name.
@@ -1166,7 +1288,7 @@ impl Plan {
         let Some(node) = self.nodes.get_mut(id).filter(|n| n.conflicts()) else {
             return false;
         };
-        if matches!(choice, Choice::Overwrite | Choice::OverwriteOlder) && !node.can_overwrite() {
+        if !matches!(choice, Choice::Skip | Choice::KeepBoth) && !node.can_overwrite() {
             return false;
         }
         node.choice = Some(choice);
@@ -1245,6 +1367,12 @@ impl Plan {
                 match node.choice {
                     Some(Choice::Overwrite) => replace = Some(there),
                     Some(Choice::OverwriteOlder) if newer => replace = Some(there),
+                    Some(Choice::OverwriteSmaller) if there.size < node.stamp.size => {
+                        replace = Some(there);
+                    }
+                    Some(Choice::OverwriteLarger) if there.size > node.stamp.size => {
+                        replace = Some(there);
+                    }
                     Some(Choice::KeepBoth) => {
                         let name = free_name(node, target_dir, &mut taken, enumerator)?;
                         target = target_dir.join(name);
@@ -1443,6 +1571,7 @@ mod tests {
             links: Links::Keep,
             unpack: Unpack::No,
             into: None,
+            only: None,
         }
     }
 
@@ -1462,6 +1591,77 @@ mod tests {
 
     use Destination::{As, Folder};
     use Operation::{Copy, Move};
+
+    #[test]
+    fn takes_only_files_of_a_type() {
+        let t = Temp::new("only");
+        t.make(&[
+            "src\\a\\one.txt",
+            "src\\a\\two.log",
+            "src\\b\\three.log",
+            "src\\four.txt",
+            "src\\five.log",
+            "src\\c\\six.txt",
+        ]);
+        let names = ["a", "b", "c", "four.txt", "five.log"];
+        let mut wanted = request(Copy, t.at("src"), &names, Folder(t.at("to")));
+        wanted.only = Some(Mask::parse("*.txt"));
+        let steps = |request: &Request| {
+            let plan = plan_on(true, request);
+            assert!(plan.refused().is_empty());
+            let steps = plan.steps(&StdEnumerator).unwrap();
+            (t.show(&steps), steps.totals.items())
+        };
+        let (copy, count) = steps(&wanted);
+        assert_eq!(
+            copy,
+            [
+                "make to",
+                "make to\\a",
+                "copy src\\a\\one.txt > to\\a\\one.txt",
+                "finish to\\a",
+                "make to\\c",
+                "copy src\\c\\six.txt > to\\c\\six.txt",
+                "finish to\\c",
+                "copy src\\four.txt > to\\four.txt",
+            ]
+        );
+        assert_eq!(count, 3);
+        // What stays keeps its folder; an emptied one goes.
+        wanted.operation = Move;
+        let (moved, _) = steps(&wanted);
+        assert!(!moved.iter().any(|s| s == "rmdir src\\a"), "{moved:?}");
+        assert!(moved.iter().any(|s| s == "rmdir src\\c"), "{moved:?}");
+        assert!(!moved.iter().any(|s| s.contains(".log")), "{moved:?}");
+        wanted.only = Some(Mask::parse("*.none"));
+        assert!(plan_on(true, &wanted).is_empty());
+        // Excluding leaves the rest, with folders that end up empty.
+        wanted.operation = Copy;
+        wanted.only = Some(Mask::parse("|*.log"));
+        assert!(steps(&wanted).0.iter().any(|s| s == "make to\\b"));
+    }
+
+    #[test]
+    fn overwrites_by_size() {
+        let t = Temp::new("by-size");
+        t.make(&[
+            "src\\big.txt",
+            "src\\small.txt",
+            "to\\big.txt",
+            "to\\small.txt",
+        ]);
+        std::fs::write(t.at("src\\big.txt"), "longer than the other one, for sure").unwrap();
+        std::fs::write(t.at("to\\small.txt"), "longer than the other one, for sure").unwrap();
+        let names = ["big.txt", "small.txt"];
+        let request = request(Copy, t.at("src"), &names, Folder(t.at("to")));
+        for (rule, copied) in [(Overwrite::Smaller, "big"), (Overwrite::Larger, "small")] {
+            let mut plan = plan_on(true, &request);
+            assert_eq!(plan.decide_all(rule.choice().unwrap()), 0);
+            let steps = plan.steps(&StdEnumerator).unwrap();
+            assert_eq!(steps.steps.len(), 1);
+            assert!(t.show(&steps)[0].contains(copied));
+        }
+    }
 
     #[test]
     fn copies_a_tree_with_folders_before_and_after_their_contents() {

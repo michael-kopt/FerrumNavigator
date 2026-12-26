@@ -161,6 +161,36 @@ pub(crate) fn after_rename(path: &Path, from: &Path, to: &Path) -> Option<PathBu
     })
 }
 
+/// Adds up the sizes of all files in a folder. Links are not entered, and
+/// what cannot be read counts as empty. `None` when stopped.
+pub fn folder_size(
+    enumerator: &dyn Enumerator,
+    folder: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<u64> {
+    let mut size = 0u64;
+    let mut open = vec![folder.to_path_buf()];
+    let stopped = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+    while let Some(folder) = open.pop() {
+        let _ = enumerator.enumerate(&folder, &mut |entry| {
+            if !entry.is_dir() {
+                size = size.saturating_add(entry.size());
+            } else if !entry.attributes().reparse_point {
+                open.push(folder.join(entry.name()));
+            }
+            if stopped() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        if stopped() {
+            return None;
+        }
+    }
+    Some(size)
+}
+
 /// Looks single paths up, sharing the folder between neighbours.
 pub(crate) struct Lookup<'a> {
     pub enumerator: &'a dyn Enumerator,

@@ -6,15 +6,19 @@
 #[cfg(windows)]
 mod accessible;
 mod app;
+#[cfg(windows)]
+mod background;
 mod chrome;
 #[cfg(windows)]
 mod copy_ops;
 mod dark;
+mod dialogs;
 mod drives;
 #[cfg(windows)]
 mod drop_target;
 #[cfg(windows)]
 mod fidelity;
+mod file_dialog;
 mod find;
 #[cfg(windows)]
 mod format;
@@ -24,6 +28,8 @@ mod fs_enum;
 mod glyphs;
 #[cfg(windows)]
 mod icons;
+#[cfg(windows)]
+mod meter;
 mod multi_rename;
 #[cfg(windows)]
 mod panel_view;
@@ -34,6 +40,8 @@ mod shell;
 mod shell_items;
 #[cfg(windows)]
 mod shell_ops;
+#[cfg(windows)]
+mod skin;
 #[cfg(windows)]
 mod sync_window;
 #[cfg(windows)]

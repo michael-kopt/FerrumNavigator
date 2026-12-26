@@ -24,17 +24,17 @@ use ferrum_core::fileops::{self, NewFolder};
 use ferrum_core::journal::Interrupted;
 use ferrum_core::keymap::{Action, Chord, Keymap};
 use ferrum_core::plan::{self, Destination, Operation};
-use ferrum_core::rename::Preset;
+use ferrum_core::rename::{Preset, Typed};
 use ferrum_core::rename_job::{self, Renamed, Work};
 use ferrum_core::settings::{
-    ExtensionColor, Loaded, SavedTab, Settings, SettingsFile, ThemeChoice, WindowPlacement,
-    editor_command, parse_font,
+    CopySettings, ExtensionColor, Loaded, PanelSettings, SavedTab, Settings, SettingsFile, TabFile,
+    ThemeChoice, WindowPlacement, editor_command, parse_font,
 };
 use ferrum_core::update::{self, Version};
 use ferrum_core::zip::Content;
 use ferrum_core::{
-    BranchOptions, Command, Effects, Found, Navigator, Panel, Row, Side, SortKey, TabState,
-    ViewChange, Waker, location, metrics,
+    BranchOptions, Command, Effects, Found, Navigator, Panel, Row, Side, SortKey, TabLock,
+    TabState, TabTag, ViewChange, Waker, location, metrics,
 };
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -43,7 +43,9 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, FF_MODERN, FIXED_PITCH, FillRect, HBRUSH, HDC, HFONT, InvalidateRect, LOGFONTW,
     MONITOR_DEFAULTTONULL, MonitorFromRect, SetBkColor, SetTextColor, UpdateWindow,
 };
-use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ScreenToClient,
+};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -52,10 +54,10 @@ use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
-    ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
+    DRAWITEMSTRUCT, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
     INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE, LVIF_STATE, LVN_COLUMNCLICK,
-    LVN_GETDISPINFOW, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW,
-    NMLVDISPINFOW, TCN_SELCHANGE,
+    LVN_GETDISPINFOW, NM_CLICK, NM_CUSTOMDRAW, NM_RCLICK, NMCUSTOMDRAW, NMHDR, NMLISTVIEW,
+    NMLVCUSTOMDRAW, NMLVDISPINFOW, TCN_SELCHANGE,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -63,45 +65,47 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::DragDetect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture,
-    SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetActiveWindow, GetDoubleClickTime, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture,
+    SetCapture, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+    VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::Shell::IContextMenu;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetMenu,
-    GetMessageTime, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTCLIENT,
-    IDC_ARROW, IDC_SIZEWE, IDYES, IsIconic, IsZoomed, KillTimer, LoadCursorW, MB_DEFBUTTON2,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED,
-    MF_GRAYED, MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_RESTORE,
-    SW_SHOWDEFAULT, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetMenu, SetTimer,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage,
-    UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_INITMENUPOPUP,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NOTIFY,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect,
+    GetCursorPos, GetMenu, GetMessageTime, GetMessageW, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, HTCLIENT, IDC_ARROW, IDC_SIZEWE, IDYES, IsIconic, IsZoomed, KillTimer,
+    LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING,
+    MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
+    NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETHIGHCONTRAST,
+    SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_RESTORE, SW_SHOWDEFAULT, SW_SHOWMAXIMIZED,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetCursor, SetForegroundWindow, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    TrackPopupMenuEx, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
+    WM_VSCROLL, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
-use crate::chrome::{self, FunctionStrip, MenuCommand, MenuState};
+use crate::background;
+use crate::chrome::{self, FunctionStrip, MenuCommand, MenuState, PopupItem};
 use crate::copy_ops::WindowsOps;
 use crate::dark;
-use crate::drives;
+use crate::drives::{self, Space, WM_APP_SPACE};
 use crate::drop_target::{self, Dropped};
+use crate::file_dialog;
 use crate::find;
 use crate::fs_enum::FindFileEnumerator;
 use crate::icons::{IconCache, IconMode, WM_APP_ICONS, destroy_list};
 use crate::multi_rename;
-use crate::panel_view::{Palette, PanelView, Theme, column_sort_key};
+use crate::panel_view::{NameLook, Palette, PanelView, Theme, column_sort_key};
 use crate::probe;
 use crate::shell;
 use crate::shell_items;
@@ -125,6 +129,8 @@ const WM_APP_DELETED: u32 = WM_APP + 4;
 const WM_APP_UNPACKED: u32 = WM_APP + 5;
 /// lParam is a `Box<Compared>`.
 const WM_APP_COMPARED: u32 = WM_APP + 6;
+/// lParam is a `Box<FolderSize>`.
+const WM_APP_SIZED: u32 = WM_APP + 10;
 /// wParam is how much of the files was compared, in percent.
 const WM_APP_COMPARING: u32 = WM_APP + 7;
 
@@ -162,6 +168,7 @@ pub fn run() -> Result<u8> {
     multi_rename::register_class()?;
     sync_window::register_class()?;
     transfer::register_class()?;
+    background::register_class()?;
     let result = create_main_window(instance).and_then(|hwnd| {
         let file = settings_file();
         let loaded = file.load();
@@ -240,6 +247,49 @@ fn settings_file() -> SettingsFile {
     }
 }
 
+/// Saved tabs as the model takes them.
+fn restored_tabs(saved: &[SavedTab]) -> Vec<(TabState, TabTag)> {
+    saved
+        .iter()
+        .filter_map(|tab| {
+            let state = TabState {
+                location: Some(existing_location(&tab.location)?),
+                sort: tab.sort,
+                ..TabState::default()
+            };
+            Some((state, tab.tag.clone()))
+        })
+        .collect()
+}
+
+fn open_tab_at(path: PathBuf) -> (TabState, TabTag) {
+    let state = TabState {
+        location: Some(path),
+        ..TabState::default()
+    };
+    (state, TabTag::default())
+}
+
+/// A panel's tabs, for a file. Column widths are not part of them.
+fn tabs_to_save(nav: &Navigator, side: Side) -> PanelSettings {
+    let (states, active) = nav.tab_states(side);
+    let mut panel = PanelSettings::default();
+    for (index, state) in states.into_iter().enumerate() {
+        let Some(location) = state.location else {
+            continue;
+        };
+        if index == active {
+            panel.active_tab = panel.tabs.len();
+        }
+        panel.tabs.push(SavedTab {
+            location,
+            sort: state.sort,
+            tag: nav.tab_tag(side, index),
+        });
+    }
+    panel
+}
+
 /// A saved location that no longer exists falls back to its nearest
 /// existing parent. Places on the network are left alone, so that a tab is
 /// not lost because a server is off: the panel then says what is wrong.
@@ -259,6 +309,9 @@ fn existing_location(path: &Path) -> Option<PathBuf> {
     });
     found.unwrap_or_else(|| Some(path.to_path_buf()))
 }
+
+/// The panel, the listing in it, the folder there and the size of its files.
+type FolderSize = (Side, u64, String, u64);
 
 struct App {
     hwnd: HWND,
@@ -291,10 +344,18 @@ struct App {
     clicked: RefCell<Option<Clicked>>,
     /// What the rename prompt renames, from when it opened.
     renaming: RefCell<Option<(PathBuf, OsString)>>,
+    /// The tab that the prompt names.
+    naming: Cell<usize>,
+    /// The click under way chose another tab.
+    tab_chosen: Cell<bool>,
+    /// The space of each panel's drive.
+    space: RefCell<[DriveSpace; 2]>,
     /// Exit as soon as the stopped jobs have ended.
     closing: Cell<bool>,
     /// The last mask used for marking, offered again next time.
     last_mask: RefCell<String>,
+    /// Folders whose sizes are being added up.
+    sizing: RefCell<Vec<(Side, u64, Arc<AtomicBool>)>>,
     type_ahead: RefCell<TypeAhead>,
     /// Set when a key was handled, so the character it produces is not
     /// also taken as type-ahead.
@@ -306,11 +367,14 @@ struct App {
     /// edits made in the file from choices made in the menus.
     on_disk: RefCell<Prefs>,
     strip: FunctionStrip,
+    transfers: background::Bar,
 }
 
 /// Timers of the lists; their own have low numbers.
 const HOLD_TIMER: usize = 0xF401;
 const RENAME_TIMER: usize = 0xF402;
+/// Of the main window.
+const TRANSFER_TIMER: usize = 0xF403;
 /// The right button opens the menu when it is held this long.
 const HOLD_MS: u32 = 500;
 /// Clicks further apart than this are not one gesture.
@@ -318,6 +382,16 @@ const SLOW_CLICK: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A click on a name: the row and what was there, and when.
 type Clicked = ((Side, usize, OsString), Instant);
+
+/// What a panel shows about its drive.
+#[derive(Debug, Default)]
+struct DriveSpace {
+    root: String,
+    text: String,
+    /// An answer is on its way, and whether to ask again after it.
+    asked: bool,
+    again: bool,
+}
 
 /// Set `cancel` to stop.
 struct Background {
@@ -343,6 +417,9 @@ struct Prefs {
     font: String,
     function_keys: bool,
     programs_first: bool,
+    full_names: bool,
+    fit_columns: bool,
+    folder_brackets: bool,
     keys: Vec<(String, String)>,
     extension_colors: Vec<ExtensionColor>,
     editor: String,
@@ -356,6 +433,9 @@ struct Prefs {
     /// The branch view's options, as typed.
     branch: String,
     rename_presets: Vec<Preset>,
+    rename_typed: Typed,
+    sync_masks: Vec<String>,
+    copy: CopySettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,6 +447,8 @@ enum PromptKind {
     Unmark,
     NewFolder,
     Rename,
+    /// The name of the tab in `naming`.
+    TabName,
 }
 
 #[derive(Debug, Default)]
@@ -387,10 +469,14 @@ impl App {
             subclass_list(view, hwnd);
             subclass_prompt(view.prompt, hwnd);
             subclass_prompt(view.path_edit, hwnd);
+            // SAFETY: installs a subclass on a live control; it is removed in
+            // the control's WM_NCDESTROY.
+            let _ = unsafe { SetWindowSubclass(view.tabs, Some(tabs_proc), 0, hwnd.0 as usize) };
         }
         let theme = create_theme(dpi, &Prefs::default());
         let strip = FunctionStrip::create(hwnd, instance)?;
         strip.set_font(theme.font);
+        let transfers = background::Bar::create(hwnd, instance, chrome::background_id())?;
         for view in &views {
             view.set_fonts(theme.font, theme.list);
         }
@@ -434,11 +520,15 @@ impl App {
             icons: RefCell::new(IconCache::new(IconMode::from_env(), hwnd)),
             prompt: Cell::new(None),
             prompt_held: Cell::new(false),
+            naming: Cell::default(),
+            tab_chosen: Cell::default(),
+            space: RefCell::default(),
             right_press: Cell::new(None),
             clicked: RefCell::new(None),
             renaming: RefCell::new(None),
             closing: Cell::new(false),
             last_mask: RefCell::new("*.*".to_owned()),
+            sizing: RefCell::default(),
             type_ahead: RefCell::default(),
             skip_char: Cell::new(false),
             settings,
@@ -449,6 +539,7 @@ impl App {
             }),
             on_disk: RefCell::default(),
             strip,
+            transfers,
         })
     }
 
@@ -515,26 +606,18 @@ impl App {
             for side in [Side::Left, Side::Right] {
                 let saved = &settings.panels[side.index()];
                 self.view(side).set_column_widths(&saved.columns, dpi);
-                let mut states: Vec<TabState> = saved
-                    .tabs
-                    .iter()
-                    .filter_map(|tab| {
-                        Some(TabState {
-                            location: Some(existing_location(&tab.location)?),
-                            sort: tab.sort,
-                            ..TabState::default()
-                        })
-                    })
-                    .collect();
+                let mut states = restored_tabs(&saved.tabs);
                 if states.is_empty() {
-                    states.push(TabState {
-                        location: Some(default_location(side)),
-                        ..TabState::default()
-                    });
+                    states.push(open_tab_at(default_location(side)));
                 }
-                let active = saved.active_tab.min(states.len() - 1);
+                let mut active = saved.active_tab.min(states.len() - 1);
                 if let Some(path) = args[side.index()].clone() {
-                    states[active].location = Some(path);
+                    if states[active].1.lock == TabLock::Folder {
+                        active += 1;
+                        states.insert(active, open_tab_at(path));
+                    } else {
+                        states[active].0.location = Some(path);
+                    }
                 }
                 merge_effects(&mut effects, nav.open_tabs(side, states, active));
             }
@@ -613,6 +696,9 @@ impl App {
             font: source.font,
             function_keys: prefs.function_keys,
             programs_first: prefs.programs_first,
+            full_names: prefs.full_names,
+            fit_columns: prefs.fit_columns,
+            folder_brackets: prefs.folder_brackets,
             keys: source.keys,
             extension_colors: source.extension_colors,
             editor: source.editor,
@@ -630,6 +716,9 @@ impl App {
             update_found: prefs.update_found.clone(),
             branch: prefs.branch.clone(),
             rename_presets: prefs.rename_presets.clone(),
+            rename_typed: prefs.rename_typed.clone(),
+            sync_masks: prefs.sync_masks.clone(),
+            copy: prefs.copy.clone(),
             ..Settings::default()
         };
         drop(prefs);
@@ -637,20 +726,8 @@ impl App {
         if let Ok(nav) = self.nav.try_borrow() {
             settings.active = nav.active();
             for side in [Side::Left, Side::Right] {
-                let (states, active) = nav.tab_states(side);
                 let panel = &mut settings.panels[side.index()];
-                for (index, state) in states.into_iter().enumerate() {
-                    let Some(location) = state.location else {
-                        continue;
-                    };
-                    if index == active {
-                        panel.active_tab = panel.tabs.len();
-                    }
-                    panel.tabs.push(SavedTab {
-                        location,
-                        sort: state.sort,
-                    });
-                }
+                *panel = tabs_to_save(&nav, side);
                 panel.columns = self.view(side).column_widths(dpi);
             }
         }
@@ -712,9 +789,272 @@ impl App {
             height = (height - strip).max(0);
             self.strip.layout(height, width, strip);
         }
+        if self.transfers.shown() {
+            let strip = bar + self.scale(4);
+            height = (height - strip).max(0);
+            self.transfers.layout(height, width, strip);
+        }
         let left = (((width - gap).max(0)) as f32 * self.split.get()).round() as i32;
         self.views[0].layout(0, left, height, bar);
         self.views[1].layout(left + gap, (width - left - gap).max(0), height, bar);
+    }
+
+    /// Shows how far the background transfers are, as long as there are any.
+    fn show_transfers(&self) {
+        if self.transfers.refresh() {
+            // SAFETY: starts or ends a timer of a live window.
+            unsafe {
+                if self.transfers.shown() {
+                    SetTimer(Some(self.hwnd), TRANSFER_TIMER, 300, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), TRANSFER_TIMER);
+                }
+            }
+            self.layout();
+        }
+    }
+
+    /// Shows a panel's drive, and asks it anew how much is free.
+    fn show_space(&self, side: Side, location: Option<&Path>) {
+        let root = location.and_then(drives::root_of).unwrap_or_default();
+        let Ok(mut space) = self.space.try_borrow_mut() else {
+            return;
+        };
+        let space = &mut space[side.index()];
+        if space.root != root {
+            *space = DriveSpace {
+                root: root.clone(),
+                ..DriveSpace::default()
+            };
+            self.view(side).set_drive(&root, "");
+        }
+        if space.asked {
+            space.again = true;
+        } else if !root.is_empty() {
+            space.asked = drives::ask_space(self.hwnd, side, root);
+        }
+    }
+
+    fn on_space(&self, told: Space) {
+        let mut space = self.space.borrow_mut();
+        let space = &mut space[told.side.index()];
+        if space.root != told.root {
+            // The panel has gone to another drive since.
+            return;
+        }
+        space.asked = false;
+        if space.text != told.text {
+            self.view(told.side).set_drive(&told.root, &told.text);
+            space.text = told.text;
+        }
+        if std::mem::take(&mut space.again) {
+            space.asked = drives::ask_space(self.hwnd, told.side, told.root);
+        }
+    }
+
+    /// Shows a popup menu at a point on the screen. Returns the id of the
+    /// chosen item. Runs a modal loop: hold no borrows.
+    fn popup(&self, items: &[PopupItem], at: POINT) -> Option<usize> {
+        // SAFETY: builds, shows and destroys a menu owned by this thread.
+        unsafe {
+            let menu = CreatePopupMenu().ok()?;
+            for item in items {
+                let flags = match item {
+                    PopupItem { text, .. } if text.is_empty() => MF_SEPARATOR,
+                    PopupItem { checked: true, .. } => MF_STRING | MF_CHECKED,
+                    _ => MF_STRING,
+                };
+                let _ = AppendMenuW(menu, flags, item.id, &HSTRING::from(&item.text));
+            }
+            let flags = (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN).0;
+            let chosen = TrackPopupMenuEx(menu, flags, at.x, at.y, self.hwnd, None).0;
+            let _ = DestroyMenu(menu);
+            usize::try_from(chosen).ok().filter(|&id| id != 0)
+        }
+    }
+
+    /// The right mouse button on the gap between the panels: how to share
+    /// the width.
+    fn show_split_menu(&self) {
+        let items: Vec<PopupItem> = (20..=80)
+            .step_by(10)
+            .map(|left| PopupItem {
+                text: format!("{left}/{}", 100 - left),
+                id: left,
+                checked: (self.split.get() * 100.0).round() as usize == left,
+            })
+            .collect();
+        if let Some(left) = self.popup(&items, pointer()) {
+            self.split.set(left as f32 / 100.0);
+            self.layout();
+        }
+    }
+
+    /// The right mouse button on a tab strip: the menu of the tab there, or
+    /// of the shown one.
+    fn show_tab_menu(&self, side: Side) {
+        let at = pointer();
+        self.execute(Command::Activate(side));
+        let Ok(nav) = self.nav.try_borrow() else {
+            return;
+        };
+        let index = self
+            .view(side)
+            .tab_at(at)
+            .unwrap_or_else(|| nav.tabs(side).1);
+        let items = chrome::tab_menu(&self.keymap.borrow(), &nav.tab_tag(side, index).lock);
+        drop(nav);
+        let chosen = self.popup(&items, at);
+        if let Some(MenuCommand::Action(action)) =
+            chosen.and_then(|id| chrome::command_for(id as u16))
+        {
+            self.tab_action(side, index, action);
+        }
+    }
+
+    /// Runs one of the actions on tabs for a given tab.
+    fn tab_action(&self, side: Side, index: usize, action: Action) {
+        use Action as A;
+        let (tag, location, count) = {
+            let Ok(nav) = self.nav.try_borrow() else {
+                return;
+            };
+            let location = nav.tab_location(side, index).map(Path::to_path_buf);
+            (nav.tab_tag(side, index), location, nav.tabs(side).0.len())
+        };
+        let set_lock = |wanted: TabLock| {
+            let same = matches!(
+                (&tag.lock, &wanted),
+                (TabLock::Folder, TabLock::Folder) | (TabLock::Home(_), TabLock::Home(_))
+            );
+            let tag = TabTag {
+                lock: if same { TabLock::Open } else { wanted },
+                ..tag.clone()
+            };
+            self.edit_model(|nav| nav.set_tab_tag(side, index, tag));
+        };
+        match action {
+            A::DuplicateTab => self.edit_model(|nav| nav.duplicate_tab(side, index)),
+            A::RenameTab => {
+                self.naming.set(index);
+                self.open_prompt(side, PromptKind::TabName);
+            }
+            A::LockTab => set_lock(TabLock::Folder),
+            A::LockTabLoosely => {
+                if let Some(home) = location {
+                    set_lock(TabLock::Home(home));
+                }
+            }
+            A::CopyTab => self.edit_model(|nav| nav.copy_tab(side, index)),
+            A::SaveTabs | A::SaveTabsBoth => self.save_tabs(side, action == A::SaveTabsBoth),
+            A::LoadTabs | A::ReplaceTabs => self.load_tabs(side, action == A::ReplaceTabs),
+            A::CloseTab => {
+                if count < 2 {
+                    return;
+                }
+                let question = "This tab is locked. Close it anyway?";
+                if tag.lock == TabLock::Open || self.confirm(question, true) {
+                    self.edit_model(|nav| nav.close_tab(side, index));
+                }
+            }
+            A::CloseAllTabs => self.edit_model(|nav| nav.close_all_tabs(side)),
+            A::CloseDuplicateTabs => self.edit_model(|nav| nav.close_duplicate_tabs(side)),
+            A::TabList => self.show_tab_list(side),
+            A::BackgroundTransfers => background::open(self.hwnd),
+            _ => {}
+        }
+    }
+
+    /// Every tab of a panel with its folder, as a menu under its path bar.
+    fn show_tab_list(&self, side: Side) {
+        let Ok(nav) = self.nav.try_borrow() else {
+            return;
+        };
+        let (labels, active) = nav.tabs(side);
+        let items: Vec<PopupItem> = labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let folder = nav.tab_location(side, index);
+                let folder = folder.map(|p| p.display().to_string()).unwrap_or_default();
+                PopupItem {
+                    // Ampersands would turn into mnemonics.
+                    text: format!("{label}\t{folder}").replace('&', "&&"),
+                    id: index + 1,
+                    checked: index == active,
+                }
+            })
+            .collect();
+        drop(nav);
+        let mut bar = RECT::default();
+        // SAFETY: the path bar is a live window; the key preselects the
+        // first item, as a menu opened by keyboard should.
+        unsafe {
+            let _ = GetWindowRect(self.view(side).path, &mut bar);
+            let down = WPARAM(VK_DOWN.0.into());
+            for _ in 0..=active {
+                let _ = PostMessageW(Some(self.hwnd), WM_KEYDOWN, down, LPARAM(0));
+            }
+        }
+        let under = POINT {
+            x: bar.left,
+            y: bar.bottom,
+        };
+        if let Some(id) = self.popup(&items, under) {
+            self.execute(Command::Activate(side));
+            self.execute(Command::SelectTab(id - 1));
+        }
+    }
+
+    fn save_tabs(&self, side: Side, both: bool) {
+        let file = {
+            let Ok(nav) = self.nav.try_borrow() else {
+                return;
+            };
+            if both {
+                let panels = [Side::Left, Side::Right].map(|side| tabs_to_save(&nav, side));
+                TabFile::Both(Box::new(panels))
+            } else {
+                TabFile::One(tabs_to_save(&nav, side))
+            }
+        };
+        let Some(path) = file_dialog::ask_tab_file(self.hwnd, true) else {
+            return;
+        };
+        if let Err(error) = std::fs::write(&path, file.to_text()) {
+            self.warn(&format!("Cannot save the tabs:\n{error}"));
+        }
+    }
+
+    fn load_tabs(&self, side: Side, replace: bool) {
+        let Some(path) = file_dialog::ask_tab_file(self.hwnd, false) else {
+            return;
+        };
+        let file = match std::fs::read(&path) {
+            Ok(bytes) => TabFile::parse(&String::from_utf8_lossy(&bytes)),
+            Err(error) => {
+                self.warn(&format!("Cannot load the tabs:\n{error}"));
+                return;
+            }
+        };
+        let Some(file) = file else {
+            self.warn("This file has no tabs saved by Ferrum Navigator.");
+            return;
+        };
+        let panels = match file {
+            TabFile::One(panel) => vec![(side, panel)],
+            TabFile::Both(panels) => [Side::Left, Side::Right].into_iter().zip(*panels).collect(),
+        };
+        for (side, panel) in panels {
+            let tabs = restored_tabs(&panel.tabs);
+            self.edit_model(|nav| {
+                if replace {
+                    nav.open_tabs(side, tabs, panel.active_tab)
+                } else {
+                    nav.add_tabs(side, tabs)
+                }
+            });
+        }
     }
 
     /// Runs a command against the model and updates the controls.
@@ -765,8 +1105,18 @@ impl App {
                 let i = side.index();
                 if effects.tabs[i] || effects.panels[i].location {
                     let (labels, active) = nav.tabs(side);
-                    relayout |= self.view(side).set_tabs(&labels, active);
+                    self.view(side).set_tabs(&labels, active);
                 }
+                if effects.panels[i].location || effects.panels[i].layout {
+                    self.show_space(side, nav.panel(side).location());
+                }
+            }
+            // Both strips or none, so that the lists stay side by side.
+            let several = [Side::Left, Side::Right]
+                .iter()
+                .any(|&side| nav.tabs(side).0.len() > 1);
+            for view in &self.views {
+                relayout |= view.show_tabs(several);
             }
             if relayout {
                 self.layout();
@@ -1031,8 +1381,7 @@ impl App {
     }
 
     fn show_viewer(&self, subject: Subject) {
-        let palette = self.theme.borrow().palette;
-        if let Err(message) = viewer::open(subject, palette, self.hwnd) {
+        if let Err(message) = viewer::open(subject, self.hwnd) {
             post_error(self.hwnd.0 as usize, message);
         }
     }
@@ -1391,6 +1740,8 @@ impl App {
                     incomplete: panel.incomplete(),
                     unpacking: Some(self.unpacking(true)),
                     packing: None,
+                    count: Some(panel.target_count()),
+                    folders: Vec::new(),
                 },
                 other.map(Path::to_path_buf),
             ))
@@ -1436,6 +1787,8 @@ impl App {
                     archives: self.archives.clone(),
                     name: Some(name),
                 }),
+                count: Some(panel.target_count()),
+                folders: Vec::new(),
             };
             (!sources.names.is_empty()).then_some((sources, to))
         });
@@ -1462,6 +1815,11 @@ impl App {
                     archives: self.archives.clone(),
                     name: None,
                 }),
+                count: Some(panel.target_count()),
+                folders: match nav.panel(side.other()) {
+                    other if packs && !other.in_archive() => other.marked_folders(),
+                    _ => Vec::new(),
+                },
             };
             let other = nav.panel(side.other());
             let other = other
@@ -1486,7 +1844,9 @@ impl App {
     }
 
     fn ask_transfer(&self, sources: Sources, suggested: &str) {
-        if let Err(error) = transfer::ask(self.hwnd, &self.separator, sources, suggested) {
+        let settings = self.prefs.borrow().copy.clone();
+        if let Err(error) = transfer::ask(self.hwnd, &self.separator, sources, suggested, &settings)
+        {
             self.warn(&format!("Cannot open the window:\n{}", error.message()));
         }
     }
@@ -1507,6 +1867,8 @@ impl App {
             incomplete: false,
             unpacking: None,
             packing: None,
+            count: None,
+            folders: Vec::new(),
         };
         self.ask_transfer(sources, &transfer::into_folder(&dropped.target));
     }
@@ -1674,6 +2036,8 @@ impl App {
             incomplete: false,
             unpacking: None,
             packing: None,
+            count: None,
+            folders: Vec::new(),
         };
         Ok(Some((sources, to)))
     }
@@ -1816,6 +2180,11 @@ impl App {
             A::GoParent => Command::GoParent,
             A::SwitchPanel => Command::SwitchPanel,
             A::ToggleMark => Command::ToggleMarkAndAdvance,
+            A::MarkAll => Command::MarkAll,
+            A::MarkAndSize => {
+                self.size_folder(side);
+                Command::ToggleMarkAndAdvance
+            }
             A::Refresh => Command::Refresh,
             A::SortByName => Command::SortBy(SortKey::Name),
             A::SortByExtension => Command::SortBy(SortKey::Extension),
@@ -1830,7 +2199,25 @@ impl App {
                 include_folders: true,
             },
             A::NewTab => Command::NewTab,
-            A::CloseTab => Command::CloseTab,
+            A::DuplicateTab
+            | A::RenameTab
+            | A::LockTab
+            | A::LockTabLoosely
+            | A::CopyTab
+            | A::SaveTabs
+            | A::SaveTabsBoth
+            | A::LoadTabs
+            | A::ReplaceTabs
+            | A::CloseTab
+            | A::CloseAllTabs
+            | A::CloseDuplicateTabs
+            | A::TabList
+            | A::BackgroundTransfers => {
+                self.execute(Command::Activate(side));
+                let index = self.nav.try_borrow().map_or(0, |nav| nav.tabs(side).1);
+                self.tab_action(side, index, action);
+                return true;
+            }
             A::NextTab => Command::NextTab,
             A::PreviousTab => Command::PreviousTab,
             A::HistoryList => {
@@ -1884,8 +2271,7 @@ impl App {
                     .try_borrow()
                     .ok()
                     .and_then(|nav| nav.panel(side).location().map(Path::to_path_buf));
-                let palette = self.theme.borrow().palette;
-                find::open(folder.as_deref(), palette, &self.separator, self.hwnd);
+                find::open(folder.as_deref(), &self.separator, self.hwnd);
                 return true;
             }
             A::NewFolder => {
@@ -1909,22 +2295,27 @@ impl App {
                 return true;
             }
             A::Synchronize => {
-                let folders = self.nav.try_borrow().ok().map(|nav| {
-                    [Side::Left, Side::Right].map(|side| {
-                        let location = nav.panel(side).location();
-                        location.map(Path::to_path_buf).unwrap_or_default()
-                    })
-                });
-                let tolerance = Duration::from_secs(self.prefs.borrow().compare_seconds);
-                let palette = self.theme.borrow().palette;
-                if let Some(folders) = folders {
+                let start = self.nav.try_borrow().ok().map(|nav| {
                     let settings = self.settings.path();
-                    let memory = settings.parent().unwrap_or(settings).join("sync");
-                    let separator = &self.separator;
-                    let archives = self.archives.clone();
-                    sync_window::open(
-                        folders, tolerance, palette, separator, memory, archives, self.hwnd,
-                    );
+                    let prefs = self.prefs.borrow();
+                    sync_window::Start {
+                        folders: [Side::Left, Side::Right].map(|side| {
+                            let location = nav.panel(side).location();
+                            location.map(Path::to_path_buf).unwrap_or_default()
+                        }),
+                        marked: [Side::Left, Side::Right]
+                            .into_iter()
+                            .flat_map(|side| nav.panel(side).marked_in_folder())
+                            .collect(),
+                        tolerance: Duration::from_secs(prefs.compare_seconds),
+                        separator: &self.separator,
+                        masks: prefs.sync_masks.clone(),
+                        memory: settings.parent().unwrap_or(settings).join("sync"),
+                        archives: self.archives.clone(),
+                    }
+                });
+                if let Some(start) = start {
+                    sync_window::open(start, self.hwnd);
                 }
                 return true;
             }
@@ -1957,8 +2348,17 @@ impl App {
                 });
                 match asked {
                     Some((root, items)) if !items.is_empty() => {
-                        let presets = self.prefs.borrow().rename_presets.clone();
-                        multi_rename::open(self.hwnd, &self.separator, root, items, presets);
+                        let (presets, typed) = {
+                            let prefs = self.prefs.borrow();
+                            (prefs.rename_presets.clone(), prefs.rename_typed.clone())
+                        };
+                        multi_rename::open(
+                            self.hwnd,
+                            &self.separator,
+                            root,
+                            items,
+                            (presets, typed),
+                        );
                     }
                     _ => beep(),
                 }
@@ -1972,6 +2372,51 @@ impl App {
         self.execute(Command::Activate(side));
         self.execute(command);
         true
+    }
+
+    /// Adds up what is in the folder under the cursor, on a thread.
+    fn size_folder(&self, side: Side) {
+        let Ok(nav) = self.nav.try_borrow() else {
+            return;
+        };
+        let request = nav.panel(side).request();
+        let folder = nav.panel(side).folder_to_size();
+        let shown = [Side::Left, Side::Right].map(|side| nav.panel(side).request());
+        drop(nav);
+        let Some((key, path)) = folder else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sizing = self.sizing.borrow_mut();
+        // Of folders that are not shown any more nobody wants to know.
+        sizing.retain(|(side, request, cancel)| {
+            let wanted = shown[side.index()] == *request && Arc::strong_count(cancel) > 1;
+            if !wanted {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            wanted
+        });
+        sizing.push((side, request, cancel.clone()));
+        let (archives, target) = (self.archives.clone(), self.hwnd.0 as usize);
+        // Without a thread it stays a folder without a size.
+        let _ = std::thread::Builder::new()
+            .name("folder-size".to_owned())
+            .spawn(move || {
+                let size = ferrum_core::branch::folder_size(&*archives, &path, &cancel);
+                let Some(size) = size else {
+                    return;
+                };
+                let raw = Box::into_raw(Box::new((side, request, key, size)));
+                // SAFETY: on success the window takes ownership of the box; on
+                // failure it is reclaimed here.
+                unsafe {
+                    let lparam = LPARAM(raw as isize);
+                    let target = Some(HWND(target as *mut _));
+                    if PostMessageW(target, WM_APP_SIZED, WPARAM(0), lparam).is_err() {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+            });
     }
 
     /// Runs a model call that is not a plain `Command` and applies its
@@ -2049,6 +2494,16 @@ impl App {
             ),
             PromptKind::Branch => {
                 view.show_prompt("Levels|skip:", &self.prefs.borrow().branch);
+            }
+            PromptKind::TabName => {
+                let index = self.naming.get();
+                let name = self.nav.try_borrow().ok().and_then(|nav| {
+                    let folder = nav.tab_location(side, index)?;
+                    let folder = folder.file_name().unwrap_or(folder.as_os_str());
+                    let given = nav.tab_tag(side, index).name;
+                    Some(given.unwrap_or_else(|| folder.to_string_lossy().into_owned()))
+                });
+                view.show_prompt("Tab name:", &name.unwrap_or_default());
             }
             PromptKind::Mark => view.show_prompt("Mark:", &self.last_mask.borrow()),
             PromptKind::Unmark => view.show_prompt("Unmark:", &self.last_mask.borrow()),
@@ -2174,6 +2629,23 @@ impl App {
                 self.edit_model(|nav| nav.mark_by_mask(&text, mark));
             }
             (PromptKind::Mark | PromptKind::Unmark, false) => {}
+            (PromptKind::TabName, true) => {
+                let index = self.naming.get();
+                let name = text.trim();
+                self.edit_model(|nav| {
+                    // The folder's own name keeps following the folder.
+                    let plain = nav
+                        .tab_location(side, index)
+                        .and_then(Path::file_name)
+                        .is_some_and(|folder| folder == name);
+                    let tag = TabTag {
+                        name: (!name.is_empty() && !plain).then(|| name.to_owned()),
+                        ..nav.tab_tag(side, index)
+                    };
+                    nav.set_tab_tag(side, index, tag)
+                });
+            }
+            (PromptKind::TabName, false) => {}
             (PromptKind::Rename, _) => {
                 if let Some((sources, to)) = rename
                     && let Err(error) =
@@ -2225,7 +2697,7 @@ impl App {
         }
     }
 
-    /// Alt+F1 / Alt+F2: the drives as a menu under the panel's path bar.
+    /// Alt+F1 / Alt+F2: the drives as a menu under the panel's drive button.
     /// Each entry's letter is its mnemonic; the panel's drive starts
     /// selected.
     fn show_drive_menu(&self, side: Side) {
@@ -2265,7 +2737,7 @@ impl App {
                     );
                 }
             }
-            let _ = GetWindowRect(self.view(side).path, &mut bar);
+            let _ = GetWindowRect(self.view(side).drive, &mut bar);
             let chosen = TrackPopupMenuEx(
                 menu,
                 (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN).0,
@@ -2398,6 +2870,7 @@ impl App {
             && let Some(view) = self.views.iter().find(|v| v.tabs == header.hwndFrom)
         {
             let side = view.side;
+            self.tab_chosen.set(true);
             if let Some(index) = view.selected_tab() {
                 self.execute(Command::Activate(side));
                 self.execute(Command::SelectTab(index));
@@ -2405,6 +2878,18 @@ impl App {
             // SAFETY: moves focus to a live list of this thread.
             let _ = unsafe { SetFocus(Some(self.view(side).list)) };
             return Some(LRESULT(0));
+        }
+        if let Some(view) = self.views.iter().find(|v| v.tabs == header.hwndFrom) {
+            match header.code {
+                NM_RCLICK => self.show_tab_menu(view.side),
+                // A click on the tab that is shown already.
+                NM_CLICK if !self.tab_chosen.replace(false) && view.tab_at(pointer()).is_some() => {
+                    self.execute(Command::Activate(view.side));
+                    self.edit_model(|nav| nav.tab_home(view.side));
+                }
+                _ => return None,
+            }
+            return Some(LRESULT(1));
         }
         let side = [Side::Left, Side::Right]
             .into_iter()
@@ -2428,7 +2913,10 @@ impl App {
                         })
                         .flatten();
                     // SAFETY: `info` is the structure the list just sent.
-                    unsafe { PanelView::fill_display_info(info, panel, &self.separator, icon) };
+                    unsafe {
+                        self.view(side)
+                            .fill_display_info(info, panel, &self.separator, icon)
+                    };
                 }
                 Some(LRESULT(0))
             }
@@ -2465,12 +2953,12 @@ impl App {
         let view = self
             .views
             .iter()
-            .find(|v| v.path == control || v.status == control || v.prompt_label == control)?;
+            .find(|v| [v.path, v.status, v.prompt_label, v.space].contains(&control))?;
         let (text, back, brush) = if view.path == control && view.side == active {
             (
                 palette.bar_active_text,
                 palette.bar_active,
-                theme.brushes[0],
+                theme.brushes[4],
             )
         } else if view.path == control {
             (palette.bar_text, palette.bar, theme.brushes[1])
@@ -2506,6 +2994,9 @@ impl App {
             theme: prefs.theme,
             function_keys: prefs.function_keys,
             programs_first: prefs.programs_first,
+            full_names: prefs.full_names,
+            fit_columns: prefs.fit_columns,
+            folder_brackets: prefs.folder_brackets,
             update_check: prefs.update_check,
             newer: newer.as_deref(),
         };
@@ -2523,10 +3014,21 @@ impl App {
         self.strip.set_labels(&keymap);
         self.strip.show(prefs.function_keys);
         let programs_first = prefs.programs_first;
+        let look = NameLook {
+            full: prefs.full_names,
+            brackets: prefs.folder_brackets,
+        };
+        let fit = prefs.fit_columns;
         drop(prefs);
         self.edit_model(|nav| nav.set_programs_first(programs_first));
         *self.keymap.borrow_mut() = keymap;
         self.refresh_theme();
+        // After the fonts, which the widths depend on.
+        if let Ok(nav) = self.nav.try_borrow() {
+            for view in &self.views {
+                view.set_column_options(look, fit, nav.panel(view.side), &self.separator);
+            }
+        }
     }
 
     fn on_menu_command(&self, command: MenuCommand) {
@@ -2548,6 +3050,24 @@ impl App {
             MenuCommand::ToggleProgramsFirst => {
                 let mut prefs = self.prefs.borrow_mut();
                 prefs.programs_first = !prefs.programs_first;
+                drop(prefs);
+                self.apply_preferences();
+            }
+            MenuCommand::ToggleFullNames => {
+                let mut prefs = self.prefs.borrow_mut();
+                prefs.full_names = !prefs.full_names;
+                drop(prefs);
+                self.apply_preferences();
+            }
+            MenuCommand::ToggleFolderBrackets => {
+                let mut prefs = self.prefs.borrow_mut();
+                prefs.folder_brackets = !prefs.folder_brackets;
+                drop(prefs);
+                self.apply_preferences();
+            }
+            MenuCommand::ToggleFitColumns => {
+                let mut prefs = self.prefs.borrow_mut();
+                prefs.fit_columns = !prefs.fit_columns;
                 drop(prefs);
                 self.apply_preferences();
             }
@@ -2595,6 +3115,15 @@ impl App {
                     if file.programs_first != before.programs_first {
                         prefs.programs_first = file.programs_first;
                     }
+                    if file.full_names != before.full_names {
+                        prefs.full_names = file.full_names;
+                    }
+                    if file.folder_brackets != before.folder_brackets {
+                        prefs.folder_brackets = file.folder_brackets;
+                    }
+                    if file.fit_columns != before.fit_columns {
+                        prefs.fit_columns = file.fit_columns;
+                    }
                     if file.function_keys != before.function_keys {
                         prefs.function_keys = file.function_keys;
                     }
@@ -2603,9 +3132,12 @@ impl App {
                 }
             }
         }
-        // Unless the command opened a prompt or a window of its own.
-        // SAFETY: reads the state of the live main window.
-        if self.prompt.get().is_some() || !unsafe { IsWindowEnabled(self.hwnd) }.as_bool() {
+        // Unless the command opened a prompt or a window of its own, which
+        // the focus would send to the back.
+        // SAFETY: reads the state of the live main window and this thread.
+        let elsewhere =
+            unsafe { !IsWindowEnabled(self.hwnd).as_bool() || GetActiveWindow() != self.hwnd };
+        if self.prompt.get().is_some() || elsewhere {
             return;
         }
         // Menus and buttons take focus; give it back to the panel.
@@ -2681,6 +3213,7 @@ impl App {
     fn refresh_theme(&self) {
         let theme = create_theme(self.dpi.get(), &self.prefs.borrow());
         for view in &self.views {
+            dark::control(view.drive, theme.palette.is_dark());
             view.set_fonts(theme.font, theme.list);
             view.apply_palette(&theme.palette);
         }
@@ -2691,8 +3224,16 @@ impl App {
         *self.theme.borrow_mut() = theme;
         self.rebuild_icons();
         self.layout();
+        // Also the bars, which took the new font while the old colors were set.
         // SAFETY: repaints the live main window and its children.
-        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, true) };
+        let _ = unsafe {
+            RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            )
+        };
     }
 
     fn handle(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -2700,6 +3241,29 @@ impl App {
             WM_SIZE => {
                 self.layout();
                 Some(LRESULT(0))
+            }
+            WM_APP_SIZED => {
+                // SAFETY: posted only by `size_folder`, with a box from
+                // `Box::into_raw` that is taken back once.
+                let sized = unsafe { Box::from_raw(lparam.0 as *mut FolderSize) };
+                let (side, request, key, size) = *sized;
+                self.edit_model(|nav| nav.set_folder_size(side, request, &key, size));
+                Some(LRESULT(0))
+            }
+            background::WM_APP_BACKGROUND => {
+                self.show_transfers();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == TRANSFER_TIMER => {
+                self.show_transfers();
+                Some(LRESULT(0))
+            }
+            WM_DRAWITEM if wparam.0 == usize::from(chrome::background_id()) => {
+                let theme = self.theme.try_borrow().ok()?;
+                // SAFETY: a control's WM_DRAWITEM carries a DRAWITEMSTRUCT.
+                let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+                self.transfers.draw(item, &theme);
+                Some(LRESULT(1))
             }
             // The splitter gap and any uncovered edge take the bar color.
             WM_ERASEBKGND => {
@@ -2791,11 +3355,44 @@ impl App {
                 self.save_settings();
                 Some(LRESULT(0))
             }
+            multi_rename::WM_APP_TYPED => {
+                // SAFETY: as above.
+                let typed = unsafe { Box::from_raw(lparam.0 as *mut Typed) };
+                self.prefs.borrow_mut().rename_typed = *typed;
+                self.save_settings();
+                Some(LRESULT(0))
+            }
+            sync_window::WM_APP_SYNC_MASKS => {
+                // SAFETY: posted only by the window for synchronizing, as
+                // above.
+                let masks = unsafe { Box::from_raw(lparam.0 as *mut Vec<String>) };
+                self.prefs.borrow_mut().sync_masks = *masks;
+                self.save_settings();
+                Some(LRESULT(0))
+            }
+            multi_rename::WM_APP_SET_EDITOR => {
+                self.on_menu_command(MenuCommand::EditSettings);
+                Some(LRESULT(0))
+            }
+            transfer::WM_APP_COPY_SETTINGS => {
+                // SAFETY: posted only by a transfer window, as above.
+                let copy = unsafe { Box::from_raw(lparam.0 as *mut CopySettings) };
+                self.prefs.borrow_mut().copy = *copy;
+                self.save_settings();
+                Some(LRESULT(0))
+            }
             WM_APP_UNPACKED => {
                 // SAFETY: posted only by `unpack`, which leaks the box into
                 // lParam; ownership returns here.
                 let unpacked = unsafe { Box::from_raw(lparam.0 as *mut Unpacked) };
                 self.on_unpacked(*unpacked);
+                Some(LRESULT(0))
+            }
+            WM_APP_SPACE => {
+                // SAFETY: posted only by `drives`, which leaks the box into
+                // lParam; ownership returns here.
+                let space = unsafe { Box::from_raw(lparam.0 as *mut Space) };
+                self.on_space(*space);
                 Some(LRESULT(0))
             }
             WM_APP_UPDATE => {
@@ -2872,7 +3469,20 @@ impl App {
             // Menu items (lParam 0) and function-key buttons.
             WM_COMMAND
                 if (wparam.0 >> 16) as u32 == 0
-                    && (lparam.0 == 0 || self.strip.contains(HWND(lparam.0 as *mut _))) =>
+                    && let Some(view) =
+                        self.views.iter().find(|v| v.drive.0 as isize == lparam.0) =>
+            {
+                self.show_drive_menu(view.side);
+                // The button took the focus.
+                // SAFETY: moves focus to a live list of this thread.
+                let _ = unsafe { SetFocus(Some(view.list)) };
+                Some(LRESULT(0))
+            }
+            WM_COMMAND
+                if (wparam.0 >> 16) as u32 == 0
+                    && (lparam.0 == 0
+                        || self.strip.contains(HWND(lparam.0 as *mut _))
+                        || self.transfers.hwnd.0 as isize == lparam.0) =>
             {
                 if let Some(command) = chrome::command_for(wparam.0 as u16) {
                     self.on_menu_command(command);
@@ -2911,6 +3521,11 @@ impl App {
                 // SAFETY: loads and sets a shared system cursor.
                 unsafe { SetCursor(LoadCursorW(None, IDC_SIZEWE).ok()) };
                 Some(LRESULT(1))
+            }
+            // Only the gap between the panels is not covered by a control.
+            WM_RBUTTONUP => {
+                self.show_split_menu();
+                Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
                 self.dragging.set(true);
@@ -2990,6 +3605,14 @@ fn beep() {
     let _ = unsafe { MessageBeep(MB_ICONWARNING) };
 }
 
+/// Where the pointer is on the screen.
+fn pointer() -> POINT {
+    let mut at = POINT::default();
+    // SAFETY: `at` is a valid out-parameter.
+    let _ = unsafe { GetCursorPos(&mut at) };
+    at
+}
+
 fn point(lparam: LPARAM) -> (i32, i32) {
     let x = i32::from((lparam.0 & 0xFFFF) as u16 as i16);
     let y = i32::from(((lparam.0 >> 16) & 0xFFFF) as u16 as i16);
@@ -3058,6 +3681,7 @@ fn create_theme(dpi: u32, prefs: &Prefs) -> Theme {
         ThemeChoice::System if dark::windows_is_dark() => Palette::dark(),
         ThemeChoice::System => Palette::light(),
     };
+    crate::skin::set(palette);
     let extension_colors = prefs
         .extension_colors
         .iter()
@@ -3067,8 +3691,14 @@ fn create_theme(dpi: u32, prefs: &Prefs) -> Theme {
         })
         .collect();
     // SAFETY: plain GDI object creation; the theme deletes them in Drop.
-    let brushes = [palette.bar_active, palette.bar, palette.bar, palette.window]
-        .map(|color| unsafe { CreateSolidBrush(color) });
+    let brushes = [
+        palette.cursor,
+        palette.bar,
+        palette.bar,
+        palette.window,
+        palette.bar_active,
+    ]
+    .map(|color| unsafe { CreateSolidBrush(color) });
     Theme {
         font,
         list,
@@ -3244,6 +3874,15 @@ unsafe extern "system" fn list_proc(
             app.on_rename_timer(side);
             LRESULT(0)
         }
+        (WM_PAINT, Some(app)) => {
+            let result = default();
+            if let (Ok(nav), Ok(theme)) = (app.nav.try_borrow(), app.theme.try_borrow()) {
+                let active = nav.active() == side;
+                app.view(side)
+                    .erase_extension_line(nav.panel(side), active, &theme);
+            }
+            result
+        }
         // The list would color the row under the pointer.
         (WM_MOUSEMOVE, _) => LRESULT(0),
         // The name would scroll away under the edit.
@@ -3260,11 +3899,12 @@ unsafe extern "system" fn list_proc(
             let code = unsafe { (*(lparam.0 as *const NMHDR)).code };
             if code == NM_CUSTOMDRAW
                 && let Ok(theme) = app.theme.try_borrow()
-                && theme.palette.is_dark()
             {
                 // SAFETY: this notification carries an NMCUSTOMDRAW.
                 let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
-                return LRESULT(dark::draw_header(draw, theme.palette.bar_text) as isize);
+                let text = theme.palette.is_dark().then_some(theme.palette.bar_text);
+                let joined = app.view(side).joins_extension();
+                return LRESULT(dark::draw_header(draw, text, joined) as isize);
             }
             default()
         }
@@ -3282,6 +3922,38 @@ unsafe extern "system" fn list_proc(
         }
         _ => default(),
     }
+}
+
+/// Draws a tab strip in the Dark theme.
+unsafe extern "system" fn tabs_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    main: usize,
+) -> LRESULT {
+    // SAFETY: as in `list_proc`.
+    let app = unsafe { GetWindowLongPtrW(HWND(main as *mut _), GWLP_USERDATA) } as *const App;
+    // SAFETY: when non-null, the App outlives every child window.
+    if let Some(app) = unsafe { app.as_ref() }
+        && matches!(msg, WM_PAINT | WM_ERASEBKGND)
+        && let Ok(theme) = app.theme.try_borrow()
+        && theme.palette.shade.is_some()
+        && let Some(view) = app.views.iter().find(|view| view.tabs == hwnd)
+    {
+        if msg == WM_PAINT {
+            view.paint_tabs(&theme);
+            return LRESULT(0);
+        }
+        return LRESULT(1);
+    }
+    if msg == WM_NCDESTROY {
+        // SAFETY: removes the subclass installed at creation.
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(tabs_proc), id) };
+    }
+    // SAFETY: forwards the unmodified message along the subclass chain.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 fn subclass_prompt(edit: HWND, main: HWND) {
@@ -3420,6 +4092,7 @@ fn message_loop() -> Result<u8> {
                     || sync_window::translate(&msg)
                     || multi_rename::translate(&msg)
                     || transfer::translate(&msg)
+                    || background::translate(&msg)
                 {
                     continue;
                 }
@@ -3504,6 +4177,9 @@ impl From<&Settings> for Prefs {
             font: settings.font.clone(),
             function_keys: settings.function_keys,
             programs_first: settings.programs_first,
+            full_names: settings.full_names,
+            fit_columns: settings.fit_columns,
+            folder_brackets: settings.folder_brackets,
             keys: settings.keys.clone(),
             extension_colors: settings.extension_colors.clone(),
             editor: settings.editor.clone(),
@@ -3516,6 +4192,9 @@ impl From<&Settings> for Prefs {
             update_found: settings.update_found.clone(),
             branch: settings.branch.clone(),
             rename_presets: settings.rename_presets.clone(),
+            rename_typed: settings.rename_typed.clone(),
+            sync_masks: settings.sync_masks.clone(),
+            copy: settings.copy.clone(),
         }
     }
 }

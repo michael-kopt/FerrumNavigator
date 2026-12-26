@@ -6,13 +6,15 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{COLORREF, HWND};
+use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::SetTextColor;
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, FillRect, GetPixel, SetTextColor,
+};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::{
-    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, NMCUSTOMDRAW,
-    SetWindowTheme,
+    CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
+    CDRF_NOTIFYPOSTPAINT, NMCUSTOMDRAW, SetWindowTheme,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -64,14 +66,37 @@ fn set_theme(hwnd: HWND, name: Option<PCWSTR>) {
     let _ = unsafe { SetWindowTheme(hwnd, name.unwrap_or(PCWSTR::null()), PCWSTR::null()) };
 }
 
-/// Answers a dark column header's `NM_CUSTOMDRAW`: its theme has a dark
-/// ground but leaves the text black.
-pub fn draw_header(draw: &NMCUSTOMDRAW, text: COLORREF) -> u32 {
+/// Answers a column header's `NM_CUSTOMDRAW`. The dark theme has a dark
+/// ground but leaves the text black, so that comes as `text`. With `joined`
+/// there is no line between the first two columns.
+pub fn draw_header(draw: &NMCUSTOMDRAW, text: Option<COLORREF>, joined: bool) -> u32 {
     match draw.dwDrawStage {
         CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
         CDDS_ITEMPREPAINT => {
-            // SAFETY: the header owns `hdc` for the length of this message.
-            unsafe { SetTextColor(draw.hdc, text) };
+            if let Some(text) = text {
+                // SAFETY: the header owns `hdc` for the length of this message.
+                unsafe { SetTextColor(draw.hdc, text) };
+            }
+            if joined && draw.dwItemSpec == 0 {
+                CDRF_NOTIFYPOSTPAINT
+            } else {
+                CDRF_DODEFAULT
+            }
+        }
+        CDDS_ITEMPOSTPAINT => {
+            let line = RECT {
+                left: draw.rc.right - 2,
+                ..draw.rc
+            };
+            let middle = (line.top + line.bottom) / 2;
+            // SAFETY: as above; the brush is deleted after its only use.
+            unsafe {
+                // The ground differs by theme and under the mouse.
+                let ground = GetPixel(draw.hdc, line.left - 2, middle);
+                let brush = CreateSolidBrush(ground);
+                FillRect(draw.hdc, &line, brush);
+                let _ = DeleteObject(brush.into());
+            }
             CDRF_DODEFAULT
         }
         _ => CDRF_DODEFAULT,

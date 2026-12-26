@@ -56,7 +56,6 @@ use crate::accessible;
 use crate::format;
 use crate::format::local_midnight;
 use crate::fs_enum::FindFileEnumerator;
-use crate::panel_view::Palette;
 use crate::probe;
 use crate::viewer;
 
@@ -135,7 +134,6 @@ struct Controls {
 struct Finder {
     hwnd: HWND,
     main: HWND,
-    palette: Cell<Palette>,
     separator: String,
     controls: Controls,
     font: Cell<HFONT>,
@@ -174,10 +172,10 @@ pub fn register_class() -> Result<()> {
 /// Opens the find window, or brings back the open one with its results.
 /// `folder` (the active panel's location) fills "Search in" unless a
 /// search is running.
-pub fn open(folder: Option<&Path>, palette: Palette, separator: &str, main: HWND) {
+pub fn open(folder: Option<&Path>, separator: &str, main: HWND) {
     let hwnd = match OPEN.get() {
         Some(hwnd) => hwnd,
-        None => match create(palette, separator, main) {
+        None => match create(separator, main) {
             Ok(hwnd) => hwnd,
             Err(_) => return,
         },
@@ -185,7 +183,6 @@ pub fn open(folder: Option<&Path>, palette: Palette, separator: &str, main: HWND
     let Some(finder) = finder_of(hwnd) else {
         return;
     };
-    finder.palette.set(palette);
     if let Some(folder) = folder
         && finder.search.borrow().is_none()
     {
@@ -226,7 +223,7 @@ pub fn close() {
     }
 }
 
-fn create(palette: Palette, separator: &str, main: HWND) -> Result<HWND> {
+fn create(separator: &str, main: HWND) -> Result<HWND> {
     // SAFETY: a null module name returns the running executable's handle.
     let instance = unsafe { GetModuleHandleW(None)? };
     let mut near = RECT::default();
@@ -399,7 +396,6 @@ fn create(palette: Palette, separator: &str, main: HWND) -> Result<HWND> {
     let finder = Box::new(Finder {
         hwnd,
         main,
-        palette: Cell::new(palette),
         separator: separator.to_owned(),
         controls,
         font: Cell::new(HFONT::default()),
@@ -416,6 +412,7 @@ fn create(palette: Palette, separator: &str, main: HWND) -> Result<HWND> {
         finder.update_font();
         finder.set_status("Fill in what to look for, then press Enter.");
     }
+    crate::skin::dress(hwnd);
     // SAFETY: shows the new window of this thread.
     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
     Ok(hwnd)
@@ -991,9 +988,7 @@ impl Finder {
         if path.is_dir() {
             return;
         }
-        if let Err(message) =
-            viewer::open(viewer::Subject::File(path), self.palette.get(), self.hwnd)
-        {
+        if let Err(message) = viewer::open(viewer::Subject::File(path), self.hwnd) {
             // SAFETY: a modal message box owned by this window.
             unsafe {
                 MessageBoxW(

@@ -21,6 +21,22 @@ pub struct Attributes {
     pub system: bool,
     pub read_only: bool,
     pub reparse_point: bool,
+    pub archive: bool,
+}
+
+impl Attributes {
+    /// `rahs`, with a dash for each one that is not set.
+    pub fn letters(self) -> String {
+        [
+            (self.read_only, 'r'),
+            (self.archive, 'a'),
+            (self.hidden, 'h'),
+            (self.system, 's'),
+        ]
+        .map(|(set, letter)| if set { letter } else { '-' })
+        .iter()
+        .collect()
+    }
 }
 
 /// The folder of a branch view entry, relative to the view's root.
@@ -49,6 +65,8 @@ pub struct Entry {
     size: u64,
     modified: Option<SystemTime>,
     attributes: Attributes,
+    /// The size of a folder was added up.
+    counted: bool,
     /// Case-folded name used for ordering. Derived once at construction.
     sort_key: Box<str>,
     /// Byte offset of the extension in `sort_key` (after the dot), if any.
@@ -80,6 +98,7 @@ impl Entry {
             size,
             modified,
             attributes,
+            counted: false,
             sort_key,
             ext_start,
             folder: None,
@@ -139,6 +158,16 @@ impl Entry {
         self.size
     }
 
+    /// Whether [`Entry::size`] says something: not for a folder whose
+    /// contents were not added up.
+    pub fn has_size(&self) -> bool {
+        self.counted || !self.is_dir()
+    }
+
+    pub(crate) fn set_folder_size(&mut self, size: u64) {
+        (self.size, self.counted) = (size, true);
+    }
+
     pub fn modified(&self) -> Option<SystemTime> {
         self.modified
     }
@@ -195,6 +224,16 @@ mod tests {
         assert_eq!(file(".gitignore").sort_ext(), "");
         assert_eq!(file(".gitignore").display_parts().0, ".gitignore");
         assert_eq!(file("name.").sort_ext(), "");
+    }
+
+    #[test]
+    fn attributes_are_four_letters_or_dashes() {
+        let mut attributes = Attributes::default();
+        assert_eq!(attributes.letters(), "----");
+        attributes.archive = true;
+        assert_eq!(attributes.letters(), "-a--");
+        (attributes.read_only, attributes.hidden, attributes.system) = (true, true, true);
+        assert_eq!(attributes.letters(), "rahs");
     }
 
     #[test]

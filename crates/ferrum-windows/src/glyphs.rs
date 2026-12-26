@@ -113,8 +113,9 @@ pub fn name_color(group: FileGroup, shade: Shade) -> u32 {
 const KINDS: i32 = IconKind::ALL.len() as i32;
 
 /// Number of glyph images at the start of every list (each kind plain and
-/// as a link); shell icons follow.
-pub const GLYPH_IMAGES: i32 = 2 * KINDS;
+/// as a link, and the parent folder at the cursor); shell icons follow.
+pub const GLYPH_IMAGES: i32 = 2 * KINDS + 1;
+pub const PARENT_AT_CURSOR: i32 = 2 * KINDS;
 
 /// Registers the embedded font for this process only. Call once; the font
 /// stays registered until the process exits.
@@ -171,6 +172,13 @@ pub fn build_image_list(size: i32, palette: &Palette) -> Option<HIMAGELIST> {
             painter.add(list, &pixels);
         }
     }
+    let parent = painter.coverage(glyph(IconKind::Parent), size, 0, 0);
+    let color = rgb(palette.cursor_text);
+    let pixels: Vec<u32> = parent
+        .iter()
+        .map(|&ink| premultiplied(color, u32::from(ink)))
+        .collect();
+    painter.add(list, &pixels);
     Some(list)
 }
 

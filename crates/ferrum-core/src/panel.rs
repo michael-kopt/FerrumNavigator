@@ -725,7 +725,10 @@ impl Panel {
                 Some(&i) => {
                     // Present again (full update) or modified: keep its mark.
                     keep[i] = true;
-                    self.entries[i] = entry;
+                    let old = std::mem::replace(&mut self.entries[i], entry);
+                    if old.is_dir() && old.has_size() && self.entries[i].is_dir() {
+                        self.entries[i].set_folder_size(old.size());
+                    }
                     changed += 1;
                 }
                 None => {
@@ -1035,6 +1038,45 @@ impl Panel {
         self.bulk_mark_change(changed)
     }
 
+    /// Marks everything shown, folders too.
+    pub fn mark_all(&mut self) -> ViewChange {
+        let mut changed = false;
+        for &i in &self.order {
+            let i = i as usize;
+            if !std::mem::replace(&mut self.marked[i], true) {
+                adjust_mark_totals(&mut self.totals, &self.entries[i], true);
+                changed = true;
+            }
+        }
+        self.bulk_mark_change(changed)
+    }
+
+    /// The folder under the cursor, if its size should be added up now that
+    /// it gets a mark: what to give [`Panel::set_folder_size`], and its path.
+    pub fn folder_to_size(&self) -> Option<(String, PathBuf)> {
+        match self.row(self.cursor)? {
+            Row::Entry {
+                entry,
+                marked: false,
+            } if entry.is_dir() && !entry.attributes().reparse_point => Some((
+                entry.key().into_owned(),
+                self.location()?.join(entry.path()),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The size of what is in a folder of the listing `request`.
+    pub fn set_folder_size(&mut self, request: RequestId, key: &str, size: u64) -> ViewChange {
+        let found = self.entries.iter().position(|e| e.key() == key);
+        let Some(index) = found.filter(|_| request == self.request) else {
+            return ViewChange::default();
+        };
+        self.entries[index].set_folder_size(size);
+        self.recount();
+        self.bulk_mark_change(true)
+    }
+
     fn bulk_mark_change(&self, changed: bool) -> ViewChange {
         // Many rows may have changed: re-mirror every mark at once.
         ViewChange {
@@ -1080,6 +1122,29 @@ impl Panel {
         entries.map(|e| e.path().into_os_string()).collect()
     }
 
+    /// How many files and folders those are, and the size of the files.
+    pub fn target_count(&self) -> (u64, u64, u64) {
+        let mut count = (0, 0, 0);
+        for entry in self.target_entries() {
+            if entry.is_dir() {
+                count.1 += 1;
+            } else {
+                count.0 += 1;
+                count.2 += entry.size();
+            }
+        }
+        count
+    }
+
+    /// The marked folders, as full paths; not the one under the cursor.
+    pub fn marked_folders(&self) -> Vec<PathBuf> {
+        let Some(location) = self.location().filter(|_| self.totals().marked_dirs > 0) else {
+            return Vec::new();
+        };
+        let entries = self.target_entries().into_iter().filter(|e| e.is_dir());
+        entries.map(|e| location.join(e.path())).collect()
+    }
+
     fn target_entries(&self) -> Vec<&Entry> {
         let mut targets = self.targets();
         let folders: HashSet<PathBuf> = match self.branch {
@@ -1106,9 +1171,22 @@ impl Panel {
             .map(|e| rename::Item {
                 path: location.join(e.path()),
                 is_folder: e.is_dir(),
+                size: e.size(),
                 modified: e.modified(),
             })
             .collect()
+    }
+
+    /// The names of the marked items right in the folder, as
+    /// [`Entry::sort_key`] has them.
+    pub fn marked_in_folder(&self) -> impl Iterator<Item = String> {
+        let rows = (0..self.row_count()).filter_map(|row| self.row(row));
+        rows.filter_map(|row| match row {
+            Row::Entry { entry, marked } if marked && entry.path() == Path::new(entry.name()) => {
+                Some(entry.sort_key().to_owned())
+            }
+            _ => None,
+        })
     }
 
     /// What dragging `row` carries: the targets when the row is marked,
@@ -1185,8 +1263,9 @@ fn add_totals(totals: &mut Totals, entry: &Entry, marked: bool) {
         totals.dirs += 1;
     } else {
         totals.files += 1;
-        totals.bytes = totals.bytes.saturating_add(entry.size());
     }
+    // Of folders only those whose contents were added up.
+    totals.bytes = totals.bytes.saturating_add(entry.size());
     if marked {
         adjust_mark_totals(totals, entry, true);
     }
@@ -1194,8 +1273,15 @@ fn add_totals(totals: &mut Totals, entry: &Entry, marked: bool) {
 
 fn adjust_mark_totals(totals: &mut Totals, entry: &Entry, marked: bool) {
     match (entry.is_dir(), marked) {
-        (true, true) => totals.marked_dirs += 1,
-        (true, false) => totals.marked_dirs -= 1,
+        // Without a size they count as empty.
+        (true, true) => {
+            totals.marked_dirs += 1;
+            totals.marked_bytes = totals.marked_bytes.saturating_add(entry.size());
+        }
+        (true, false) => {
+            totals.marked_dirs -= 1;
+            totals.marked_bytes -= entry.size();
+        }
         (false, true) => {
             totals.marked_files += 1;
             totals.marked_bytes = totals.marked_bytes.saturating_add(entry.size());
@@ -1363,6 +1449,35 @@ mod tests {
         panel.invert_marks(true);
         let totals = panel.totals();
         assert_eq!((totals.marked_files, totals.marked_dirs), (2, 2));
+    }
+
+    #[test]
+    fn everything_can_be_marked_and_folders_get_a_size() {
+        let mut panel = sample();
+        panel.set_cursor(1);
+        let (key, path) = panel.folder_to_size().unwrap();
+        assert_eq!(
+            (key.as_str(), path.file_name().unwrap()),
+            ("docs", "docs".as_ref())
+        );
+        panel.toggle_mark_and_advance();
+        assert_eq!(panel.totals().marked_bytes, 0);
+        assert!(
+            panel
+                .set_folder_size(panel.request() + 1, "docs", 5)
+                .is_empty()
+        );
+        panel.set_folder_size(panel.request(), "docs", 5000);
+        assert_eq!(panel.totals().marked_bytes, 5000);
+        panel.set_cursor(1);
+        assert!(panel.folder_to_size().is_none(), "it loses its mark");
+        panel.toggle_mark(1);
+        assert_eq!(panel.totals().marked_bytes, 0);
+        panel.mark_all();
+        let totals = panel.totals();
+        assert_eq!((totals.marked_files, totals.marked_dirs), (totals.files, 2));
+        assert_eq!(totals.marked_bytes, totals.bytes);
+        assert!(panel.mark_all().is_empty());
     }
 
     #[test]

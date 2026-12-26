@@ -2,8 +2,17 @@
 
 use std::path::Path;
 
-use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::HSTRING;
+
+use ferrum_core::{Side, text};
+
+/// lParam is a boxed [`Space`].
+pub const WM_APP_SPACE: u32 = WM_APP + 9;
 
 // GetDriveTypeW results (WinBase.h); defined here rather than pulling in the
 // large Win32_System_WindowsProgramming feature for five constants.
@@ -39,6 +48,63 @@ impl Drive {
         };
         format!("&{}:\t{description}", self.letter)
     }
+}
+
+/// How much room a panel's drive or share has.
+#[derive(Debug)]
+pub struct Space {
+    pub side: Side,
+    pub root: String,
+    /// Empty when the drive did not say.
+    pub text: String,
+}
+
+/// The drive or share a location is on, with a trailing backslash.
+pub fn root_of(path: &Path) -> Option<String> {
+    if let Some(letter) = ferrum_core::location::drive_letter(path) {
+        return Some(format!("{letter}:\\"));
+    }
+    let text = path.to_string_lossy();
+    let mut parts = text.strip_prefix(r"\\")?.split('\\');
+    let (server, share) = (parts.next()?, parts.next()?);
+    (!server.is_empty() && !share.is_empty()).then(|| format!(r"\\{server}\{share}\"))
+}
+
+/// Posts [`WM_APP_SPACE`] to `main`. On a thread of its own, since a drive
+/// that sleeps or a server that is off takes long to answer. Returns whether
+/// it started.
+pub fn ask_space(main: HWND, side: Side, root: String) -> bool {
+    let target = main.0 as usize;
+    std::thread::Builder::new()
+        .name("drive-space".to_owned())
+        .spawn(move || {
+            let text = space_text(&root).unwrap_or_default();
+            let raw = Box::into_raw(Box::new(Space { side, root, text }));
+            // SAFETY: on success the main window takes ownership of the box;
+            // on failure it is reclaimed here.
+            unsafe {
+                let main = Some(HWND(target as *mut _));
+                if PostMessageW(main, WM_APP_SPACE, WPARAM(0), LPARAM(raw as isize)).is_err() {
+                    drop(Box::from_raw(raw));
+                }
+            }
+        })
+        .is_ok()
+}
+
+fn space_text(root: &str) -> Option<String> {
+    let root = HSTRING::from(root);
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: `root` is NUL-terminated; the out-parameters are valid.
+    unsafe {
+        GetDiskFreeSpaceExW(&root, Some(&raw mut free), Some(&raw mut total), None).ok()?;
+    }
+    Some(format!(
+        "[{}]  {} of {} free",
+        volume_label(&root).as_deref().unwrap_or("_none_"),
+        text::human_bytes(free),
+        text::human_bytes(total)
+    ))
 }
 
 /// The present drive letters. Labels are read for local disks only: asking
@@ -86,6 +152,25 @@ fn volume_label(root: &HSTRING) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_root_is_a_drive_or_a_share() {
+        let root = |path: &str| root_of(Path::new(path));
+        assert_eq!(root(r"D:\Projects\a").as_deref(), Some(r"D:\"));
+        assert_eq!(
+            root(r"\\server\share\folder").as_deref(),
+            Some(r"\\server\share\")
+        );
+        assert_eq!(root(r"\\server"), None);
+    }
+
+    #[test]
+    fn the_system_drive_says_how_much_is_free() {
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let text = space_text(&format!("{system}\\")).unwrap();
+        assert!(text.starts_with('[') && text.ends_with(" free"), "{text}");
+        assert_eq!(space_text(r"Q:\no such folder\"), None);
+    }
 
     #[test]
     fn shares_are_remote_and_the_system_drive_is_not() {

@@ -12,7 +12,7 @@
 
 use std::ffi::{OsString, c_void};
 use std::fs::{self, File, FileTimes, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt, symlink_dir, symlink_file};
@@ -23,7 +23,8 @@ use std::time::SystemTime;
 use ferrum_core::job::{FileId, FileOps, Keep, Losses};
 use ferrum_core::{Entry, Enumerator};
 use windows::Win32::Foundation::{
-    ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
+    ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+    ERROR_MORE_DATA, ERROR_NOT_SUPPORTED, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
     COPY_FILE_FAIL_IF_EXISTS, COPYPROGRESSROUTINE_PROGRESS, CopyFileExW, FILE_ATTRIBUTE_ARCHIVE,
@@ -31,14 +32,16 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FindFirstStreamW, FindNextStreamW,
-    FindStreamInfoStandard, GetDiskFreeSpaceExW, GetVolumeNameForVolumeMountPointW,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES,
+    FileStreamInfo, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, GetDiskFreeSpaceExW,
+    GetFileInformationByHandleEx, GetVolumeInformationByHandleW, GetVolumeNameForVolumeMountPointW,
     GetVolumePathNameW, LPPROGRESS_ROUTINE_CALLBACK_REASON, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, PROGRESS_CANCEL,
     PROGRESS_CONTINUE, SetFileAttributesW, WIN32_FIND_STREAM_DATA,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{FSCTL_GET_REPARSE_POINT, FSCTL_SET_REPARSE_POINT};
+use windows::Win32::System::SystemServices::FILE_NAMED_STREAMS;
 use windows::core::PCWSTR;
 
 use crate::fidelity;
@@ -49,6 +52,7 @@ use crate::fs_enum::{FindFileEnumerator, FindHandle, to_io, wide_path};
 const DOWNLOAD_MARK: &str = ":Zone.Identifier:$DATA";
 /// Named as lost data: whoever asks for them must not lose them in a move.
 const PERMISSIONS: &str = "its permissions";
+const UNKNOWN_STREAMS: &str = "its data streams, if it has any: they cannot be read";
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 /// FAT keeps none of the finer attributes; these are the ones worth copying.
 const KEPT_ATTRIBUTES: u32 = FILE_ATTRIBUTE_READONLY.0
@@ -107,7 +111,7 @@ impl FileOps for WindowsOps {
             // SAFETY: both paths are NUL-terminated and, like `context`,
             // outlive the call. `on_progress` only runs during it, on this
             // thread, and expects exactly this pointer.
-            unsafe {
+            let copied = unsafe {
                 CopyFileExW(
                     PCWSTR(from.as_ptr()),
                     PCWSTR(to.as_ptr()),
@@ -116,8 +120,19 @@ impl FileOps for WindowsOps {
                     None,
                     COPY_FILE_FAIL_IF_EXISTS,
                 )
+            };
+            match copied {
+                Ok(()) => {}
+                // Some network drives cannot answer what the system asks.
+                Err(error)
+                    if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()
+                        && !has(FILE_ATTRIBUTE_ENCRYPTED) =>
+                {
+                    let _ = fs::remove_file(staged);
+                    copy_plainly(source, staged, &metadata, context.progress)?;
+                }
+                Err(error) => return Err(to_io(&error)),
             }
-            .map_err(|e| to_io(&e))?;
         }
         let mut details = Vec::new();
         if let Some(on) = compressed {
@@ -141,7 +156,15 @@ impl FileOps for WindowsOps {
         if durable {
             flush(staged)?;
         }
-        let mut losses = missing_streams(&streams(source)?, &streams(staged)?);
+        // The contents are safe: what cannot be told is no reason to fail.
+        let mut losses = match streams(source) {
+            Ok(wanted) if wanted.is_empty() => Losses::default(),
+            Ok(wanted) => missing_streams(&wanted, &streams(staged).unwrap_or_default()),
+            Err(_) => Losses {
+                data: vec![UNKNOWN_STREAMS.to_owned()],
+                ..Losses::default()
+            },
+        };
         losses.details.append(&mut details);
         // Last, because they may not allow any of the above.
         if keep.permissions && !fidelity::copy_permissions(source, staged) {
@@ -315,6 +338,15 @@ impl FileOps for WindowsOps {
         Ok(losses)
     }
 
+    fn set_protected(&self, path: &Path, on: bool) -> io::Result<bool> {
+        let attributes = fs::symlink_metadata(path)?.file_attributes();
+        let protected = attributes & FILE_ATTRIBUTE_READONLY.0 != 0;
+        if protected != on {
+            set_attributes(path, attributes ^ FILE_ATTRIBUTE_READONLY.0)?;
+        }
+        Ok(protected)
+    }
+
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         writable(path, || fs::remove_file(path))
     }
@@ -361,7 +393,46 @@ fn copy_with_holes(
     let _ = fidelity::set_compression(HANDLE(to.as_raw_handle()), compressed);
     fidelity::copy_sparse(&from, &to, progress)?;
     drop(to);
-    for (name, _) in streams(source)? {
+    copy_the_rest(source, staged, metadata)?;
+    Ok(true)
+}
+
+/// Copies a file with its streams, attributes and modification time by
+/// reading and writing it, for drives that the system's own copy fails on.
+fn copy_plainly(
+    source: &Path,
+    staged: &Path,
+    metadata: &fs::Metadata,
+    progress: &mut dyn FnMut(u64) -> bool,
+) -> io::Result<()> {
+    // Nobody may write to it meanwhile, as with the system's own copy.
+    let mut from = OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+        .open(source)?;
+    let mut to = File::create_new(staged)?;
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut done = 0;
+    loop {
+        if !progress(done) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let got = match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(got) => got,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        to.write_all(&buffer[..got])?;
+        done += got as u64;
+    }
+    drop(to);
+    copy_the_rest(source, staged, metadata)
+}
+
+/// What a file has besides its contents.
+fn copy_the_rest(source: &Path, staged: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    for (name, _) in streams(source).unwrap_or_default() {
         // What fails here is found missing afterwards.
         let _ = copy_stream(&stream_path(source, &name), &stream_path(staged, &name));
     }
@@ -372,7 +443,7 @@ fn copy_with_holes(
     if attributes != 0 {
         set_attributes(staged, attributes)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 struct Context<'a> {
@@ -557,7 +628,8 @@ fn streams(path: &Path) -> io::Result<Vec<(OsString, i64)>> {
             return if none.iter().any(|code| error.code() == code.to_hresult()) {
                 Ok(found)
             } else {
-                Err(to_io(&error))
+                // Some network drives fail this call, but not the older one.
+                streams_by_handle(path).map_err(|_| to_io(&error))
             };
         }
     };
@@ -573,6 +645,86 @@ fn streams(path: &Path) -> io::Result<Vec<(OsString, i64)>> {
             Err(error) => return Err(to_io(&error)),
         }
     }
+}
+
+/// As [`streams`], asked in another way.
+fn streams_by_handle(path: &Path) -> io::Result<Vec<(OsString, i64)>> {
+    /// Offset of the next one, length of the name in bytes, two sizes.
+    const HEADER: usize = 24;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let handle = HANDLE(file.as_raw_handle());
+    let mut flags = 0;
+    // SAFETY: the handle is open; `flags` is a live out-parameter.
+    let told = unsafe {
+        GetVolumeInformationByHandleW(handle, None, None, None, Some(&raw mut flags), None)
+    };
+    if told.is_ok() && flags & FILE_NAMED_STREAMS == 0 {
+        return Ok(Vec::new());
+    }
+    // In u64s, for the alignment the structure needs.
+    let mut buffer = vec![0u64; 512];
+    loop {
+        // SAFETY: the handle is open and the buffer is passed with its size.
+        let result = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileStreamInfo,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * 8) as u32,
+            )
+        };
+        match result {
+            Ok(()) => break,
+            Err(error) if error.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(Vec::new()),
+            Err(error)
+                if buffer.len() < 1 << 17
+                    && [ERROR_MORE_DATA, ERROR_INSUFFICIENT_BUFFER]
+                        .iter()
+                        .any(|code| error.code() == code.to_hresult()) =>
+            {
+                buffer = vec![0; buffer.len() * 4];
+            }
+            Err(error) => return Err(to_io(&error)),
+        }
+    }
+    let bytes: Vec<u8> = buffer.iter().flat_map(|part| part.to_ne_bytes()).collect();
+    let mut found = Vec::new();
+    let mut at = 0;
+    // What a server sends is not trusted to stay within the buffer.
+    while let Some(header) = bytes.get(at..at + HEADER) {
+        let number = |from: usize| {
+            let part = [
+                header[from],
+                header[from + 1],
+                header[from + 2],
+                header[from + 3],
+            ];
+            u32::from_ne_bytes(part) as usize
+        };
+        let (next, length) = (number(0), number(4));
+        let size = i64::from_ne_bytes(std::array::from_fn(|i| header[8 + i]));
+        let Some(name) = bytes.get(at + HEADER..at + HEADER + length) else {
+            break;
+        };
+        let name: Vec<u16> = name
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+            .collect();
+        let name = OsString::from_wide(&name);
+        if !name.is_empty() && name != "::$DATA" {
+            found.push((name, size));
+        }
+        if next == 0 {
+            break;
+        }
+        at += next;
+    }
+    Ok(found)
 }
 
 fn missing_streams(wanted: &[(OsString, i64)], present: &[(OsString, i64)]) -> Losses {
@@ -663,6 +815,43 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn copies_and_lists_streams_without_the_calls_some_drives_fail() {
+        let t = Temp::new("plainly");
+        t.write("src/a.txt", &"contents ".repeat(300_000));
+        fs::write(t.at("src/a.txt:one"), "first").unwrap();
+        fs::write(t.at("src/a.txt:two"), "second one").unwrap();
+        for i in 0..90 {
+            fs::write(t.at(&format!("src/a.txt:with a longer name {i}")), "x").unwrap();
+        }
+        t.write("src/b.txt", "");
+        let (a, b) = (t.at("src/a.txt"), t.at("dst/a.txt"));
+        let sorted = |mut all: Vec<(OsString, i64)>| {
+            all.sort();
+            all
+        };
+        let listed = sorted(streams_by_handle(&a).unwrap());
+        assert_eq!(listed.len(), 92);
+        assert_eq!(listed, sorted(streams(&a).unwrap()));
+        assert_eq!(streams_by_handle(&t.at("src/b.txt")).unwrap(), []);
+        assert_eq!(streams_by_handle(&t.at("src")).unwrap(), []);
+
+        let metadata = fs::symlink_metadata(&a).unwrap();
+        let mut seen = 0;
+        copy_plainly(&a, &b, &metadata, &mut |bytes| {
+            seen = bytes;
+            true
+        })
+        .unwrap();
+        assert_eq!(seen, metadata.len());
+        assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+        assert_eq!(listed, sorted(streams(&b).unwrap()));
+        let copy = fs::symlink_metadata(&b).unwrap();
+        assert_eq!(copy.modified().unwrap(), metadata.modified().unwrap());
+        let stopped = copy_plainly(&a, &t.at("dst/c.txt"), &metadata, &mut |bytes| bytes == 0);
+        assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
     /// A folder for one test, removed afterwards.
     struct Temp(PathBuf);
 
@@ -707,6 +896,22 @@ mod tests {
             renames: bool,
             keep: Keep,
         ) -> Report {
+            let options = Options {
+                verify: Verify::Contents,
+                keep,
+                ..Options::default()
+            };
+            self.run_answering(operation, names, renames, options, Answer::Skip)
+        }
+
+        fn run_answering(
+            &self,
+            operation: Operation,
+            names: &[&str],
+            renames: bool,
+            options: Options,
+            answer: Answer,
+        ) -> Report {
             let mut plan = Planner {
                 enumerator: &WindowsOps,
                 same_volume: &|a, b| renames && same_volume(a, b),
@@ -721,15 +926,12 @@ mod tests {
                 links: Links::Keep,
                 unpack: Default::default(),
                 into: None,
+                only: None,
             })
             .unwrap();
             assert!(plan.refused().is_empty(), "{:?}", plan.refused());
             plan.decide_all(Choice::Overwrite);
             let steps = plan.steps(&WindowsOps).unwrap();
-            let options = Options {
-                verify: Verify::Contents,
-                keep,
-            };
             let job =
                 Job::start(steps, Arc::new(WindowsOps), options, None, Arc::new(|| {})).unwrap();
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -738,7 +940,7 @@ mod tests {
                     return report;
                 }
                 if job.question().is_some() {
-                    job.answer(Answer::Skip);
+                    job.answer(answer);
                 }
                 assert!(Instant::now() < deadline, "job hangs");
                 std::thread::sleep(Duration::from_millis(1));
@@ -904,6 +1106,34 @@ mod tests {
         assert_eq!(t.read("dst/ro.txt").as_deref(), Some("old"));
         assert_eq!(t.read("dst/fine.txt").as_deref(), Some("new"));
         assert_eq!(t.count("dst"), 3, "no temporary files");
+    }
+
+    #[test]
+    fn options_skip_locked_files_and_replace_read_only_ones() {
+        let t = Temp::new("options");
+        for name in ["held.txt", "ro.txt"] {
+            t.write(&format!("src/{name}"), "new");
+        }
+        t.write("dst/ro.txt", "old");
+        set_attributes(&t.at("dst/ro.txt"), 0x1).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(t.at("src/held.txt"))
+            .unwrap();
+        // The answer to any question would be to stop.
+        let options = Options {
+            skip_unreadable: true,
+            replace_protected: true,
+            ..Options::default()
+        };
+        let names = ["held.txt", "ro.txt"];
+        let report = t.run_answering(Operation::Copy, &names, false, options, Answer::Stop);
+        drop(held);
+        assert!(!report.cancelled, "{report:?}");
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(t.read("dst/ro.txt").as_deref(), Some("new"));
+        assert_eq!(t.count("dst"), 1);
     }
 
     #[test]

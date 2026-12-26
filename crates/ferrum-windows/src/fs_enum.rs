@@ -20,10 +20,10 @@ use windows::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_FLAGS,
-    FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, WIN32_FIND_DATAW,
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+    FIND_FIRST_EX_FLAGS, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
 
@@ -169,6 +169,7 @@ fn to_entry(data: &WIN32_FIND_DATAW) -> Option<Entry> {
         system: has(FILE_ATTRIBUTE_SYSTEM.0),
         read_only: has(FILE_ATTRIBUTE_READONLY.0),
         reparse_point: has(FILE_ATTRIBUTE_REPARSE_POINT.0),
+        archive: has(FILE_ATTRIBUTE_ARCHIVE.0),
     };
     Some(Entry::new(
         OsString::from_wide(name),

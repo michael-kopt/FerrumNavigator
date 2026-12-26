@@ -36,7 +36,7 @@ pub fn is_archive_name(name: &OsStr) -> bool {
 }
 
 /// The name of an archive without its ending, for a folder to unpack to.
-pub(crate) fn stem(name: &str) -> &str {
+pub fn stem(name: &str) -> &str {
     let lower = name.to_lowercase();
     // The lower-case form of an ending has the same length, but what comes
     // before it may not.
@@ -46,15 +46,61 @@ pub(crate) fn stem(name: &str) -> &str {
 }
 
 /// All endings, those within others last.
-const ENDINGS: [&str; 12] = [
+const ENDINGS: [&str; 13] = [
     ".zip", ".rar", ".7z", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz",
-    ".tzst", ".tar",
+    ".tzst", ".tar", ".gz",
 ];
 
 fn name_parts(lower: &str) -> Option<(&str, &str)> {
     let ending = ENDINGS.iter().find(|ending| lower.ends_with(**ending))?;
     let (before, ending) = lower.split_at(lower.len() - ending.len());
     (!before.is_empty()).then_some((before, ending))
+}
+
+/// The formats that can be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Zip,
+    Seven,
+    /// By WinRAR.
+    Rar,
+    Tar,
+    TarGz,
+    /// A single file.
+    Gz,
+}
+
+impl Format {
+    pub const ALL: [Format; 6] = [
+        Format::Zip,
+        Format::Seven,
+        Format::Rar,
+        Format::Tar,
+        Format::TarGz,
+        Format::Gz,
+    ];
+
+    pub fn ending(self) -> &'static str {
+        match self {
+            Format::Zip => ".zip",
+            Format::Seven => ".7z",
+            Format::Rar => ".rar",
+            Format::Tar => ".tar",
+            Format::TarGz => ".tgz",
+            Format::Gz => ".gz",
+        }
+    }
+
+    /// What the name of a new archive asks for; `None` for formats that can
+    /// only be read, and for other names.
+    pub fn of(name: &OsStr) -> Option<Format> {
+        let name = name.to_string_lossy().to_lowercase();
+        let (_, ending) = name_parts(&name)?;
+        match ending {
+            ".tar.gz" => Some(Format::TarGz),
+            _ => Format::ALL.into_iter().find(|f| f.ending() == ending),
+        }
+    }
 }
 
 /// Whether files can be put into an archive of this name.
@@ -144,13 +190,23 @@ impl Archives {
         setting.clone_into(&mut winrar);
     }
 
+    /// The program that writes RAR archives, if WinRAR is there.
+    pub fn rar(&self) -> Option<PathBuf> {
+        rar::packer(&self.winrar.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     fn unrar(&self) -> Option<PathBuf> {
         rar::program(&self.winrar.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Unpacks a file from start to end. Only when this succeeds were all
     /// the pieces right. An empty piece asks whether to go on.
-    fn unpack(&self, archive: &Archive, member: &Member, each: &mut Sink) -> io::Result<()> {
+    pub(crate) fn unpack(
+        &self,
+        archive: &Archive,
+        member: &Member,
+        each: &mut Sink,
+    ) -> io::Result<()> {
         self.unpack_on(archive, member, &mut Session::default(), each)
     }
 
@@ -656,6 +712,13 @@ impl<O: FileOps> FileOps for Extracting<O> {
         }
     }
 
+    fn set_protected(&self, path: &Path, on: bool) -> io::Result<bool> {
+        if within(path).is_some() {
+            return Err(read_only());
+        }
+        self.ops.set_protected(path, on)
+    }
+
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         if within(path).is_some() {
             return Err(read_only());
@@ -709,7 +772,8 @@ mod tests {
         );
         assert!(split("/d/.zip/a.zipx").is_empty());
         assert_eq!(split("/d/b.TAR.gz/x"), ["/d/b.TAR.gz|x"]);
-        assert!(split("/d/b.gz/x").is_empty());
+        assert_eq!(split("/d/b.txt.gz"), ["/d/b.txt.gz|"]);
+        assert!(split("/d/b.bz2/x").is_empty());
         for (name, folder) in [
             ("a.tar.gz", "a"),
             ("B.7Z", "B"),
@@ -866,6 +930,7 @@ mod tests {
                 links: Links::Keep,
                 unpack,
                 into: None,
+                only: None,
             };
             let planner = Planner {
                 enumerator: &self.ops(),

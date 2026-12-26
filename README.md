@@ -7,7 +7,7 @@ A keyboard-driven file manager with two panels for Windows 11 (x64), written in 
 ![Two panels side by side, with the function keys below](docs/screenshot.png)
 
 - Copy, move and rename with a preview of conflicts before anything is written
-- ZIP, TAR and 7z archives as folders; RAR with an installed WinRAR
+- ZIP, TAR and 7z archives as folders; packs ZIP, 7z, TAR, TGZ and GZ; RAR with an installed WinRAR
 - Multi-rename with undo, branch view, tabs, quick filter and file search
 - Compare panels, and synchronize folders one way or both ways
 - Quick with 100,000 files in a folder

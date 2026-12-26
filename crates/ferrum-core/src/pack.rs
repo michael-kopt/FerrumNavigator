@@ -1,4 +1,5 @@
-//! Putting files into ZIP archives, new or existing.
+//! Putting files into ZIP archives, new or existing. The other formats are
+//! written by `pack_new.rs`.
 //!
 //! An archive is never changed in place. The new one is written beside it
 //! under a temporary name: first the new files, then everything the old one
@@ -22,6 +23,7 @@ use miniz_oxide::deflate::core::CompressorOxide;
 use miniz_oxide::deflate::stream::deflate;
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
+use crate::archive::Format;
 use crate::entry::Entry;
 use crate::job::{Answer, Failure, FileOps, Halt, Job, JobError, Losses, Options, Runner};
 use crate::journal::{self, Journal, Record};
@@ -32,9 +34,10 @@ use crate::zip::{self, Archive, Content, LocalTime, crc32, read_at, u16_at, u32_
 /// The opposite of [`LocalTime`]: what a clock on the wall shows.
 pub type ClockTime = fn(SystemTime) -> Option<[u16; 6]>;
 
-/// Of 1 to 9. Twice as fast as the usual 6, and the result was 2% larger at
-/// most for the source text and the program measured.
-const LEVEL: u8 = 4;
+/// Of 0 to 9, for copies into an archive, and at first in the window for
+/// packing. With ZIP it takes half as long as the usual 6, and the result was
+/// 2% larger at most for the source text and the program measured.
+pub const LEVEL: u8 = 4;
 const CHUNK: usize = 64 * 1024;
 const FULL: u32 = 0xFFFF_FFFF;
 /// From this size on a file gets 64-bit sizes: data that cannot be
@@ -52,6 +55,12 @@ pub struct Packing {
     pub archive: PathBuf,
     pub local: LocalTime,
     pub clock: ClockTime,
+    /// Of 0, which only stores, to 9.
+    pub level: u8,
+    /// Deletes the files once the archive is complete and checked.
+    pub remove_sources: bool,
+    /// The program for RAR archives.
+    pub rar: Option<PathBuf>,
 }
 
 /// Starts a job for steps whose targets are in the archive.
@@ -59,6 +68,7 @@ pub fn start(
     mut steps: Steps,
     ops: Arc<dyn FileOps>,
     packing: Packing,
+    options: Options,
     record: Option<Record>,
     waker: Waker,
 ) -> io::Result<Job> {
@@ -70,6 +80,7 @@ pub fn start(
             runner,
             packing,
             steps: steps.len(),
+            skipped: HashSet::new(),
         };
         job.runner.journal =
             record.and_then(|r| Journal::create(&r, &job.runner.tag, steps.len()).ok());
@@ -77,7 +88,10 @@ pub fn start(
             let _ = journal.begin_archive(&job.packing.archive);
         }
         let started = std::time::Instant::now();
-        job.run(steps);
+        match Format::of(job.packing.archive.file_name().unwrap_or_default()) {
+            None | Some(Format::Zip) => job.run(steps),
+            Some(format) => job.run_new(steps, format),
+        }
         let mut report = job.runner.report;
         report.elapsed = started.elapsed();
         if let Some(journal) = job.runner.journal {
@@ -85,7 +99,7 @@ pub fn start(
         }
         report
     };
-    Job::spawn(steps, ops, Options::default(), waker, run)
+    Job::spawn(steps, ops, options, waker, run)
 }
 
 /// The archive as it was. It is opened only while it is read: an open file
@@ -237,7 +251,8 @@ struct Header {
 }
 
 impl Header {
-    fn new(name: String, entry: &Entry, size: u64, clock: ClockTime) -> Self {
+    fn new(name: String, entry: &Entry, size: u64, packing: &Packing) -> Self {
+        let clock = packing.clock;
         let dos = entry
             .modified()
             .and_then(clock)
@@ -248,7 +263,7 @@ impl Header {
             .extension()
             .is_some_and(|e| STORED.iter().any(|s| e.eq_ignore_ascii_case(s)));
         Self {
-            method: if entry.is_dir() || size == 0 || packed {
+            method: if entry.is_dir() || size == 0 || packed || packing.level == 0 {
                 0
             } else {
                 8
@@ -365,14 +380,14 @@ fn copy_range(
 }
 
 impl New {
-    fn create(path: &Path, old: Option<&Old>) -> io::Result<Self> {
+    fn create(path: &Path, old: Option<&Old>, level: u8) -> io::Result<Self> {
         let mut file = File::options()
             .read(true)
             .write(true)
             .create_new(true)
             .open(path)?;
         let mut compressor = Box::new(CompressorOxide::default());
-        compressor.set_format_and_level(DataFormat::Raw, LEVEL);
+        compressor.set_format_and_level(DataFormat::Raw, level.clamp(1, 9));
         let (mut at, mut before) = (0, 0);
         if let Some(old) = old {
             // A program in front that unpacks the archive by itself.
@@ -597,15 +612,17 @@ impl New {
     }
 }
 
-struct Packer<'a> {
-    runner: Runner<'a>,
-    packing: Packing,
+pub(crate) struct Packer<'a> {
+    pub runner: Runner<'a>,
+    pub packing: Packing,
     steps: usize,
+    /// Steps whose files did not go in.
+    skipped: HashSet<usize>,
 }
 
 impl Packer<'_> {
     /// Nothing comes of it: the old archive stays.
-    fn give_up(&mut self, cancelled: bool) {
+    pub(crate) fn give_up(&mut self, cancelled: bool) {
         let report = &mut self.runner.report;
         report.done = Totals::default();
         report.lost.clear();
@@ -615,7 +632,7 @@ impl Packer<'_> {
 
     /// Asks about a failure that concerns the archive as a whole. `false`:
     /// give up.
-    fn again(&mut self, error: Halt) -> bool {
+    pub(crate) fn again(&mut self, error: Halt) -> bool {
         let error = match error {
             Halt::Failed(error) if !self.runner.shared.cancelled() => error,
             _ => {
@@ -655,7 +672,7 @@ impl Packer<'_> {
         };
         let staged = path.with_file_name(journal::staged_name(&self.runner.tag, 0));
         let mut new = loop {
-            match New::create(&staged, old.as_ref()) {
+            match New::create(&staged, old.as_ref(), self.packing.level) {
                 Ok(new) => break new,
                 Err(error) => {
                     // A name this unique is ours.
@@ -685,6 +702,10 @@ impl Packer<'_> {
             }
         }
         drop(new);
+        if placed {
+            let skipped = std::mem::take(&mut self.skipped);
+            self.remove_sources(steps, &skipped);
+        }
         if !placed && self.runner.ops.remove_file(&staged).is_err() && staged.exists() {
             self.runner.report.leftovers.push(staged);
         }
@@ -692,29 +713,29 @@ impl Packer<'_> {
 
     /// Adds the new files; `false` when stopped.
     fn fill(&mut self, steps: &[Step], old: Option<&Old>, new: &mut New) -> bool {
-        let mut bytes = 0u64;
+        let (mut bytes, mut items) = (0u64, 0);
         for (index, step) in steps.iter().enumerate() {
-            let (current, size) = match step {
-                Step::CopyFile { source, stamp, .. } => (source.clone(), stamp.size),
-                Step::MakeFolder { target, .. } => (target.clone(), 0),
-                _ => (PathBuf::new(), 0),
-            };
+            let (current, target, size) = step.paths();
             {
                 let mut state = self.runner.shared.lock();
                 state.progress.steps = index;
+                state.progress.items = items;
                 state.progress.bytes = bytes;
-                state.progress.current = current;
+                state.progress.current = current.to_path_buf();
+                state.progress.target = target.to_path_buf();
                 state.progress.current_bytes = 0;
                 state.progress.current_size = size;
             }
-            if self.runner.shared.cancelled() || !self.step(step, old, new) {
+            if self.runner.shared.cancelled() || !self.step(index, step, old, new) {
                 self.give_up(true);
                 return false;
             }
             bytes = bytes.saturating_add(size);
+            items += step.items();
         }
         let mut state = self.runner.shared.lock();
         state.progress.steps = steps.len();
+        state.progress.items = items;
         state.progress.bytes = bytes;
         state.progress.current_bytes = 0;
         state.progress.current = self.packing.archive.clone();
@@ -722,10 +743,11 @@ impl Packer<'_> {
     }
 
     /// Runs a step until it is done or skipped; `false` to stop.
-    fn step(&mut self, step: &Step, old: Option<&Old>, new: &mut New) -> bool {
+    fn step(&mut self, index: usize, step: &Step, old: Option<&Old>, new: &mut New) -> bool {
         if self.runner.blocked(step) {
             self.runner.report.not_run += 1;
             self.runner.unmade(step);
+            self.skipped.insert(index);
             return true;
         }
         loop {
@@ -750,6 +772,7 @@ impl Packer<'_> {
                 Answer::Skip | Answer::SkipAll => {
                     self.runner.report.failed.push(failure);
                     self.runner.unmade(step);
+                    self.skipped.insert(index);
                     return true;
                 }
             }
@@ -769,7 +792,7 @@ impl Packer<'_> {
                     return Err(JobError::TargetExists.into());
                 }
                 let entry = self.source_entry(source)?;
-                let header = Header::new(format!("{name}/"), &entry, 0, self.packing.clock);
+                let header = Header::new(format!("{name}/"), &entry, 0, &self.packing);
                 new.add(&header, None, &|_| true)?;
                 self.runner.report.done.folders += 1;
                 Ok(())
@@ -793,7 +816,7 @@ impl Packer<'_> {
                 let before = self.runner.check_source(source, *stamp)?;
                 let entry = self.source_entry(source)?;
                 let mut file = File::open(source)?;
-                let header = Header::new(name, &entry, before.size, self.packing.clock);
+                let header = Header::new(name, &entry, before.size, &self.packing);
                 let shared = self.runner.shared;
                 let go_on = |done| {
                     shared.lock().progress.current_bytes = done;
@@ -828,7 +851,7 @@ impl Packer<'_> {
     }
 
     /// The place in the archive, and its name as ZIP writes it.
-    fn name(&self, target: &Path) -> Result<(PathBuf, String), JobError> {
+    pub(crate) fn name(&self, target: &Path) -> Result<(PathBuf, String), JobError> {
         let inside = target
             .strip_prefix(&self.packing.archive)
             .map_err(|_| JobError::from(io::Error::from(io::ErrorKind::InvalidInput)))?;
@@ -842,7 +865,7 @@ impl Packer<'_> {
         Ok((inside.to_path_buf(), name))
     }
 
-    fn source_entry(&self, source: &Path) -> Result<Entry, JobError> {
+    pub(crate) fn source_entry(&self, source: &Path) -> Result<Entry, JobError> {
         let (Some(dir), Some(name)) = (source.parent(), source.file_name()) else {
             return Err(JobError::SourceGone);
         };
@@ -900,7 +923,14 @@ mod tests {
 
     const TIME: u64 = 1_700_000_000;
 
-    struct Place(PathBuf);
+    struct Place(PathBuf, std::cell::Cell<bool>);
+
+    /// With the WinRAR of the tests, if one is set.
+    fn archives() -> Archives {
+        let archives = Archives::new(Arc::new(StdEnumerator), |_| None);
+        archives.set_winrar(&std::env::var("FERRUM_WINRAR").unwrap_or_default());
+        archives
+    }
 
     impl Place {
         fn new(name: &str) -> Self {
@@ -908,7 +938,7 @@ mod tests {
                 .join(format!("ferrum-pack-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("src")).unwrap();
-            Self(root)
+            Self(root, Default::default())
         }
 
         fn at(&self, path: &str) -> PathBuf {
@@ -935,7 +965,11 @@ mod tests {
         }
 
         fn plan(&self, names: &[&str], to: &str) -> Plan {
-            let archive = self.at(to.split_inclusive(".zip").next().unwrap());
+            let ending = [".zip", ".7z", ".rar", ".tar", ".tgz", ".gz"]
+                .into_iter()
+                .find(|e| to.contains(e))
+                .unwrap();
+            let archive = self.at(to.split_inclusive(ending).next().unwrap());
             let request = Request {
                 operation: Operation::Copy,
                 folder: self.at("src"),
@@ -945,6 +979,7 @@ mod tests {
                 links: Links::Keep,
                 unpack: Unpack::No,
                 into: Some(archive),
+                only: None,
             };
             let planner = Planner {
                 enumerator: &self.ops(|_, _| Ok(())),
@@ -965,9 +1000,22 @@ mod tests {
                 archive: self.at(archive),
                 local: |_| None,
                 clock: |_| Some([2024, 7, 15, 10, 30, 0]),
+                level: LEVEL,
+                remove_sources: self.1.get(),
+                rar: std::env::var("FERRUM_WINRAR")
+                    .ok()
+                    .and_then(|folder| crate::rar::packer(&folder)),
             };
             let steps = plan.steps(&ops).unwrap();
-            let job = start(steps, Arc::new(ops), packing, None, Arc::new(|| {})).unwrap();
+            let job = start(
+                steps,
+                Arc::new(ops),
+                packing,
+                Options::default(),
+                None,
+                Arc::new(|| {}),
+            )
+            .unwrap();
             let mut answers = answers.iter();
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
@@ -1009,11 +1057,12 @@ mod tests {
                     }
                     let member = archive.member(&path).unwrap();
                     let mut data = Vec::new();
-                    Content::unpack(archive, &member, false, &mut |piece| {
-                        data.extend_from_slice(piece);
-                        Ok(())
-                    })
-                    .unwrap();
+                    archives()
+                        .unpack(archive, &member, &mut |piece| {
+                            data.extend_from_slice(piece);
+                            Ok(())
+                        })
+                        .unwrap();
                     let text = String::from_utf8_lossy(&data[..data.len().min(20)]).into_owned();
                     out.push(format!("{}={text}", path.display()).replace('\\', "/"));
                 }
@@ -1040,6 +1089,114 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// One of everything, in archive `name`, and what it holds.
+    fn pack_all(p: &Place, name: &str) -> (Report, Vec<String>, Vec<String>) {
+        let long = format!("deep/{}/{}.txt", "a".repeat(80), "b".repeat(80));
+        for (file, text) in [
+            ("src/docs/Grüße 中文.txt", "umlaut".to_owned()),
+            ("src/docs/empty", String::new()),
+            (&format!("src/docs/{long}"), "long".to_owned()),
+            ("src/one.txt", "same again ".repeat(40_000)),
+            ("src/two.bin", "x".to_owned()),
+        ] {
+            p.file(file, text);
+        }
+        std::fs::create_dir_all(p.at("src/docs/none")).unwrap();
+        let report = p.run(&p.plan(&["docs", "one.txt", "two.bin"], name), name);
+        p.file("zip.txt", "");
+        p.1.set(false);
+        let zip = p.at("compare.zip");
+        let _ = std::fs::remove_file(&zip);
+        let mut expected = Vec::new();
+        if p.at("src/one.txt").exists() {
+            p.run(
+                &p.plan(&["docs", "one.txt", "two.bin"], "compare.zip"),
+                "compare.zip",
+            );
+            expected = p.contents("compare.zip");
+        }
+        (report, p.contents(name), expected)
+    }
+
+    #[test]
+    fn the_other_formats_hold_the_same_as_zip() {
+        for name in ["n.7z", "n.tar", "n.tgz"] {
+            let p = Place::new(&format!("formats-{}", &name[2..]));
+            let (report, found, expected) = pack_all(&p, name);
+            assert!(report.is_clean(), "{name}: {}", report.text());
+            assert_eq!(report.done.files, 5, "{name}");
+            assert_eq!(found, expected, "{name}");
+            assert!(expected.len() > 5);
+            let size = std::fs::metadata(p.at(name)).unwrap().len();
+            assert_eq!(size < 100_000, name != "n.tar", "{name}: {size}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs WinRAR; run with FERRUM_WINRAR set to its folder"]
+    fn winrar_packs_the_same_as_zip() {
+        let p = Place::new("formats-rar");
+        let (report, found, expected) = pack_all(&p, "n.rar");
+        assert!(report.is_clean(), "{}", report.text());
+        assert_eq!(found, expected);
+        assert!(!p.files().iter().any(|f| f.contains(".lst")));
+    }
+
+    #[test]
+    fn gzip_holds_one_file() {
+        let p = Place::new("gz");
+        p.file("src/notes.txt", "some notes");
+        let report = p.run(&p.plan(&["notes.txt"], "notes.txt.gz"), "notes.txt.gz");
+        assert!(report.is_clean(), "{}", report.text());
+        let found = p.contents("notes.txt.gz");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].contains("notes.txt"), "{found:?}");
+        p.file("src/more.txt", "more");
+        let plan = p.plan(&["notes.txt", "more.txt"], "both.gz");
+        let ops = p.ops(|_, _| Ok(()));
+        let report = p.run_with(&plan, "both.gz", ops, &[Answer::Stop]);
+        assert!(!report.is_clean() && !p.at("both.gz").exists());
+    }
+
+    #[test]
+    fn a_new_archive_can_go_without_a_file_that_changed() {
+        for name in ["n.7z", "n.tgz", "n.tar", "n.zip"] {
+            let p = Place::new(&format!("changed-{}", &name[2..]));
+            for file in ["a.txt", "b.txt", "c.txt"] {
+                p.file(&format!("src/{file}"), file);
+            }
+            let plan = p.plan(&["a.txt", "b.txt", "c.txt"], name);
+            std::fs::write(p.at("src/b.txt"), "longer than before").unwrap();
+            p.1.set(true);
+            let ops = p.ops(|_, _| Ok(()));
+            let report = p.run_with(&plan, name, ops, &[Answer::Retry, Answer::Skip]);
+            assert_eq!(report.failed.len(), 1, "{name}: {}", report.text());
+            assert_eq!(p.contents(name).len(), 2, "{name}");
+            // Packing moved the others, and only them.
+            let left = ["a.txt", "b.txt", "c.txt"].map(|f| p.at(&format!("src/{f}")).exists());
+            assert_eq!(left, [false, true, false], "{name}");
+        }
+    }
+
+    #[test]
+    fn moved_folders_go_and_an_existing_archive_stays() {
+        let p = Place::new("moved");
+        p.1.set(true);
+        let (report, found, _) = pack_all(&p, "n.7z");
+        assert!(report.is_clean(), "{}", report.text());
+        assert!(found.len() > 5);
+        assert_eq!(std::fs::read_dir(p.at("src")).unwrap().count(), 0);
+        p.file("src/new.txt", "new");
+        p.file("there.tar", "not to be lost");
+        let ops = p.ops(|_, _| Ok(()));
+        let mut plan = p.plan(&["new.txt"], "other.tar");
+        let report = p.run_with(&plan, "there.tar", ops, &[Answer::Stop]);
+        assert!(!report.is_clean());
+        plan = p.plan(&["new.txt"], "other.tar");
+        assert!(p.run(&plan, "other.tar").is_clean());
+        assert_eq!(std::fs::read(p.at("there.tar")).unwrap(), b"not to be lost");
     }
 
     #[test]
@@ -1282,7 +1439,7 @@ mod tests {
     #[test]
     fn more_files_than_16_bits_count() {
         let p = Place::new("many");
-        let mut new = New::create(&p.at("m.zip"), None).unwrap();
+        let mut new = New::create(&p.at("m.zip"), None, LEVEL).unwrap();
         for index in 0..70_000 {
             let header = Header {
                 name: format!("{}/{index}", index % 100),

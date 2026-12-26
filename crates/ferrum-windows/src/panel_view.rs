@@ -13,22 +13,25 @@
 //!
 //! Thread contract: UI thread only.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use ferrum_core::{Entry, FileGroup, Panel, Row, Side, SortKey, ViewChange, text};
+use ferrum_core::{Entry, FileGroup, IconKind, Panel, Row, Side, SortKey, ViewChange, text};
 
 use crate::glyphs::{self, Shade};
 use crate::{accessible, dark};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW,
+    EndPaint, PAINTSTRUCT, ScreenToClient, SetBkMode, SetTextColor, TRANSPARENT,
+};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
-    COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, FillRect, FrameRect, GetSysColor, HBRUSH, HDC,
-    HFONT, InflateRect, InvalidateRect, MapWindowPoints, SelectObject,
+    COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, FillRect, FrameRect, GetDC, GetSysColor,
+    HBRUSH, HDC, HFONT, InflateRect, InvalidateRect, MapWindowPoints, ReleaseDC, SelectObject,
 };
 use windows::Win32::System::SystemServices::{
-    SS_CENTERIMAGE, SS_LEFTNOWORDWRAP, SS_NOPREFIX, SS_NOTIFY, SS_PATHELLIPSIS,
+    SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFTNOWORDWRAP, SS_NOPREFIX, SS_NOTIFY, SS_PATHELLIPSIS,
 };
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDIS_SELECTED,
@@ -40,40 +43,49 @@ use windows::Win32::UI::Controls::{
     LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_CUT, LVIS_FOCUSED,
     LVIS_SELECTED, LVITEMW, LVM_DELETECOLUMN, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH,
     LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETIMAGELIST, LVM_GETITEMRECT, LVM_GETITEMW,
-    LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETBKCOLOR, LVM_SETCALLBACKMASK,
+    LVM_GETSTRINGWIDTHW, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETBKCOLOR, LVM_SETCALLBACKMASK,
     LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
     LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVM_SUBITEMHITTEST,
     LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS,
-    LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW, NMLVDISPINFOW, TCIF_TEXT,
-    TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCS_FOCUSNEVER,
-    WC_EDITW, WC_LISTVIEWW, WC_STATICW, WC_TABCONTROLW,
+    LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NMLVCUSTOMDRAW, NMLVDISPINFOW, TCHITTESTINFO,
+    TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_GETITEMRECT, TCM_HITTEST,
+    TCM_INSERTITEMW, TCM_SETCURSEL, TCS_FOCUSNEVER, WC_BUTTONW, WC_EDITW, WC_LISTVIEWW, WC_STATICW,
+    WC_TABCONTROLW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, ES_AUTOHSCROLL, GetClientRect, GetParent, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, HWND_TOP, MoveWindow, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SendMessageW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETFONT,
-    WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+    BS_PUSHBUTTON, CreateWindowExW, ES_AUTOHSCROLL, GetClientRect, GetParent, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, HWND_TOP, MoveWindow, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_GETFONT, WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_TABSTOP,
+    WS_VISIBLE,
 };
 use windows::core::{HSTRING, PWSTR, Result};
 
-/// Column titles, widths at 96 DPI, alignment and sort key.
+/// Column titles, widths at 96 DPI, alignment and sort key, if it has one.
 /// The last one is there only in a branch view.
-const COLUMNS: [(&str, i32, bool, SortKey); 5] = [
-    ("Name", 280, false, SortKey::Name),
-    ("Ext", 60, false, SortKey::Extension),
-    ("Size", 110, true, SortKey::Size),
-    ("Modified", 160, false, SortKey::Modified),
-    ("Folder", 0, false, SortKey::Folder),
+const COLUMNS: [(&str, i32, bool, Option<SortKey>); 6] = [
+    ("Name", 280, false, Some(SortKey::Name)),
+    ("Ext", 60, false, Some(SortKey::Extension)),
+    ("Size", 110, true, Some(SortKey::Size)),
+    ("Modified", 160, false, Some(SortKey::Modified)),
+    ("Attr", 52, false, None),
+    ("Folder", 0, false, Some(SortKey::Folder)),
 ];
 const FOLDER: usize = COLUMNS.len() - 1;
+const EXTENSION: usize = 1;
+const SIZE: usize = 2;
+const MODIFIED: usize = 3;
+const ATTRIBUTES: usize = 4;
+/// Above this many rows, dates are taken to be as wide as they get.
+const DATES_MEASURED: usize = 1000;
 
 pub fn column_sort_key(column: i32) -> Option<SortKey> {
     usize::try_from(column)
         .ok()
         .and_then(|c| COLUMNS.get(c))
-        .map(|c| c.3)
+        .and_then(|c| c.3)
 }
 
 /// Control ids: path bar, list and status per side.
@@ -95,11 +107,10 @@ pub struct Theme {
     pub palette: Palette,
     /// Text colors by lower-case extension. Ignored in high contrast.
     pub extension_colors: HashMap<String, COLORREF>,
-    /// Solid brushes for the path bars and status lines: active bar (also
-    /// the cursor),
-    /// inactive bar, status; and the ground of the lists, for text fields.
+    /// Solid brushes: the cursor, inactive path bars, status lines, the ground
+    /// of the lists and text fields, and the active path bar.
     /// Deleted with the theme.
-    pub brushes: [HBRUSH; 4],
+    pub brushes: [HBRUSH; 5],
 }
 
 /// Colors for one look of the panels.
@@ -112,7 +123,10 @@ pub struct Palette {
     pub dim: COLORREF,
     pub cursor: COLORREF,
     pub cursor_text: COLORREF,
+    /// Marked names under the cursor.
+    pub cursor_mark: COLORREF,
     pub mark: COLORREF,
+    /// The path of the active panel, like the tab that is shown.
     pub bar_active: COLORREF,
     pub bar_active_text: COLORREF,
     pub bar: COLORREF,
@@ -133,6 +147,7 @@ impl Palette {
             dim: sys_color(COLOR_GRAYTEXT),
             cursor: sys_color(COLOR_HIGHLIGHT),
             cursor_text: sys_color(COLOR_HIGHLIGHTTEXT),
+            cursor_mark: sys_color(COLOR_HIGHLIGHTTEXT),
             mark: sys_color(COLOR_HOTLIGHT),
             bar_active: sys_color(COLOR_HIGHLIGHT),
             bar_active_text: sys_color(COLOR_HIGHLIGHTTEXT),
@@ -150,25 +165,29 @@ impl Palette {
             dim: rgb(0x5C, 0x5C, 0x5C),
             cursor: rgb(0, 0xAA, 0xAA),
             cursor_text: rgb(0, 0, 0),
+            // The red of marks, darker to be read on cyan.
+            cursor_mark: rgb(0x80, 0, 0),
             mark: rgb(0xB8, 0, 0),
-            bar_active: rgb(0, 0xAA, 0xAA),
+            bar_active: rgb(0xEC, 0xEC, 0xEC),
             bar_active_text: rgb(0, 0, 0),
             bar: rgb(0xDA, 0xDA, 0xDA),
             bar_text: rgb(0, 0, 0),
         }
     }
 
-    /// White and grey on near black, with yellow marks and a teal cursor.
+    /// White and grey on near black, with yellow marks and black on teal for
+    /// the cursor.
     pub fn dark() -> Self {
         Self {
             shade: Some(Shade::Dark),
             window: rgb(0x14, 0x17, 0x18),
             text: rgb(0xFF, 0xFF, 0xFF),
             dim: rgb(0x90, 0x90, 0x90),
-            cursor: rgb(0, 0x80, 0x80),
-            cursor_text: rgb(0xFF, 0xFF, 0xFF),
+            cursor: rgb(0, 0x83, 0x83),
+            cursor_text: rgb(0, 0, 0),
+            cursor_mark: rgb(0xED, 0xD4, 0),
             mark: rgb(0xED, 0xD4, 0),
-            bar_active: rgb(0, 0x80, 0x80),
+            bar_active: rgb(0x14, 0x17, 0x18),
             bar_active_text: rgb(0xFF, 0xFF, 0xFF),
             bar: rgb(0x2A, 0x2F, 0x31),
             bar_text: rgb(0xD8, 0xDC, 0xDE),
@@ -226,6 +245,15 @@ fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> LRESULT {
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam))) }
 }
 
+/// How names look in the list.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NameLook {
+    /// With their extension.
+    pub full: bool,
+    /// Folders as `[name]`.
+    pub brackets: bool,
+}
+
 #[derive(Debug)]
 pub struct PanelView {
     pub side: Side,
@@ -241,13 +269,26 @@ pub struct PanelView {
     prompt_home: Cell<Option<RECT>>,
     /// Edits the location in place of the path bar (Ctrl+L, or a click).
     pub path_edit: HWND,
-    /// The tab strip above the path bar, shown while the panel has more
+    /// Shows the drive and opens the list of drives.
+    pub drive: HWND,
+    /// The drive's name and free space.
+    pub space: HWND,
+    /// The tab strip above the path bar, shown while either panel has more
     /// than one tab. It never takes focus: tabs are switched by keyboard
     /// through the model.
     pub tabs: HWND,
     tabs_shown: Cell<bool>,
+    /// What the strip shows, to draw it in the Dark theme.
+    tab_labels: RefCell<Vec<String>>,
     /// The folder column is there.
     branch: Cell<bool>,
+    /// Extensions are shown with the names.
+    names: Cell<NameLook>,
+    /// The columns are as wide as what is in them.
+    fit_columns: Cell<bool>,
+    /// The user's widths of the fixed columns at 96 DPI. Behind the ones in
+    /// the list unless an option sets those.
+    widths: RefCell<Vec<i32>>,
 }
 
 impl PanelView {
@@ -319,6 +360,18 @@ impl PanelView {
             TCS_FOCUSNEVER,
             6,
         )?;
+        let drive = child(
+            WC_BUTTONW,
+            WINDOW_EX_STYLE::default(),
+            BS_PUSHBUTTON as u32,
+            7,
+        )?;
+        let space = child(
+            WC_STATICW,
+            WINDOW_EX_STYLE::default(),
+            SS_NOPREFIX.0 | SS_ENDELLIPSIS.0 | SS_CENTERIMAGE.0,
+            8,
+        )?;
         accessible::name(path_edit, "Path");
         for hidden in [prompt_label, prompt, path_edit, tabs] {
             // SAFETY: hides a live child window until the prompt opens.
@@ -344,9 +397,15 @@ impl PanelView {
             prompt,
             prompt_home: Cell::new(None),
             path_edit,
+            drive,
+            space,
             tabs,
             tabs_shown: Cell::new(false),
+            tab_labels: RefCell::default(),
             branch: Cell::new(false),
+            names: Cell::default(),
+            fit_columns: Cell::new(false),
+            widths: RefCell::new(COLUMNS[1..FOLDER].iter().map(|c| c.1).collect()),
         })
     }
 
@@ -361,6 +420,8 @@ impl PanelView {
             self.prompt_label,
             self.prompt,
             self.path_edit,
+            self.drive,
+            self.space,
             self.tabs,
         ] {
             send(hwnd, WM_SETFONT, font.0 as usize, 1);
@@ -368,13 +429,26 @@ impl PanelView {
     }
 
     pub fn layout(&self, x: i32, width: i32, height: i32, bar: i32) {
-        let top = if self.tabs_shown.get() { bar } else { 0 };
+        let drives = bar + bar / 6;
+        let tabs = if self.tabs_shown.get() { bar } else { 0 };
+        let top = drives + tabs;
+        let button = (bar * 2).min(width);
+        let beside = button + bar / 4;
         let list_height = (height - top - 2 * bar).max(0);
         let list_top = top + bar;
         let status_top = list_top + list_height;
         // SAFETY: moves live child windows of this thread.
         unsafe {
-            let _ = MoveWindow(self.tabs, x, 0, width, top, true);
+            let _ = MoveWindow(self.drive, x, 0, button, drives, true);
+            let _ = MoveWindow(
+                self.space,
+                x + beside,
+                0,
+                (width - beside).max(0),
+                drives,
+                true,
+            );
+            let _ = MoveWindow(self.tabs, x, drives, width, tabs, true);
             let _ = MoveWindow(self.path, x, top, width, bar, true);
             let _ = MoveWindow(self.path_edit, x, top, width, bar, true);
             let _ = MoveWindow(self.list, x, list_top, width, list_height, true);
@@ -411,10 +485,10 @@ impl PanelView {
             return;
         }
         if on {
-            // Half of what the name had, shown right after it.
+            // Half of what the name had, shown after the extension.
             let width = send(self.list, LVM_GETCOLUMNWIDTH, 0, 0).0 as i32 / 2;
             insert_column(self.list, FOLDER, width);
-            let order = [0, FOLDER as i32, 1, 2, 3];
+            let order = [0, 1, FOLDER as i32, 2, 3, 4];
             send(
                 self.list,
                 LVM_SETCOLUMNORDERARRAY,
@@ -461,10 +535,26 @@ impl PanelView {
         let _ = unsafe { InvalidateRect(Some(self.list), None, true) };
     }
 
-    /// Shows the tab labels with `active` selected; the strip is hidden for
-    /// a single tab. Returns true when it was shown or hidden, so the
-    /// panel needs a new layout.
-    pub fn set_tabs(&self, labels: &[String], active: usize) -> bool {
+    /// Shows the drive's letter, or that the panel is on a share, and what
+    /// is known of its space.
+    pub fn set_drive(&self, root: &str, space: &str) {
+        let name = match root.strip_suffix(":\\") {
+            Some(letter) => letter,
+            None if root.is_empty() => "",
+            None => "\\\\",
+        };
+        let label = HSTRING::from(format!("{name} \u{25BE}"));
+        // SAFETY: both are live controls.
+        unsafe {
+            let _ = SetWindowTextW(self.drive, &label);
+            let _ = SetWindowTextW(self.space, &HSTRING::from(space));
+        }
+        accessible::name(self.drive, &format!("Drive {name}"));
+    }
+
+    /// Shows the tab labels with `active` selected.
+    pub fn set_tabs(&self, labels: &[String], active: usize) {
+        labels.clone_into(&mut self.tab_labels.borrow_mut());
         send(self.tabs, TCM_DELETEALLITEMS, 0, 0);
         for (index, label) in labels.iter().enumerate() {
             // Ampersands would turn into mnemonics.
@@ -482,7 +572,11 @@ impl PanelView {
             );
         }
         send(self.tabs, TCM_SETCURSEL, active, 0);
-        let show = labels.len() > 1;
+    }
+
+    /// Shows or hides the tab strip. Returns true when that is a change, so
+    /// the panel needs a new layout.
+    pub fn show_tabs(&self, show: bool) -> bool {
         if show == self.tabs_shown.replace(show) {
             return false;
         }
@@ -491,30 +585,185 @@ impl PanelView {
         true
     }
 
+    /// Paints the tab strip in the colors of the theme, but in high contrast.
+    pub fn paint_tabs(&self, theme: &Theme) {
+        let selected = self.selected_tab();
+        // SAFETY: paints a live window of this thread between BeginPaint and
+        // EndPaint; font and brushes are owned by the theme.
+        unsafe {
+            let mut paint = PAINTSTRUCT::default();
+            let hdc = BeginPaint(self.tabs, &mut paint);
+            let mut client = RECT::default();
+            let _ = GetClientRect(self.tabs, &mut client);
+            FillRect(hdc, &client, theme.brushes[1]);
+            let font = SelectObject(hdc, theme.font.into());
+            SetBkMode(hdc, TRANSPARENT);
+            for (index, label) in self.tab_labels.borrow().iter().enumerate() {
+                let mut tab = RECT::default();
+                send(self.tabs, TCM_GETITEMRECT, index, (&raw mut tab) as isize);
+                (tab.top, tab.bottom) = (client.top, client.bottom);
+                let shown = selected == Some(index);
+                if shown {
+                    FillRect(hdc, &tab, theme.brushes[3]);
+                } else {
+                    // A line between it and the next one.
+                    let edge = RECT {
+                        left: tab.right - 1,
+                        top: tab.top + 4,
+                        bottom: tab.bottom - 4,
+                        ..tab
+                    };
+                    FillRect(hdc, &edge, theme.brushes[3]);
+                }
+                SetTextColor(
+                    hdc,
+                    if shown {
+                        theme.palette.text
+                    } else {
+                        theme.palette.bar_text
+                    },
+                );
+                let mut text: Vec<u16> = label.encode_utf16().collect();
+                let how = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+                DrawTextW(hdc, &mut text, &mut tab, how);
+            }
+            SelectObject(hdc, font);
+            let _ = EndPaint(self.tabs, &paint);
+        }
+    }
+
+    /// The tab under a point on the screen.
+    pub fn tab_at(&self, mut point: POINT) -> Option<usize> {
+        // SAFETY: `point` is a valid in-out parameter for a live window.
+        let _ = unsafe { ScreenToClient(self.tabs, &mut point) };
+        let mut hit = TCHITTESTINFO {
+            pt: point,
+            ..Default::default()
+        };
+        usize::try_from(send(self.tabs, TCM_HITTEST, 0, (&raw mut hit) as isize).0).ok()
+    }
+
     /// The tab a click selected.
     pub fn selected_tab(&self) -> Option<usize> {
         usize::try_from(send(self.tabs, TCM_GETCURSEL, 0, 0).0).ok()
     }
 
-    /// Widths of the fixed columns (all but the name), at 96 DPI.
+    /// The user's widths of the fixed columns (all but the name), at 96 DPI.
     pub fn column_widths(&self, dpi: u32) -> Vec<i32> {
-        (1..FOLDER)
-            .map(|column| {
-                let width = send(self.list, LVM_GETCOLUMNWIDTH, column, 0).0 as i32;
-                width * 96 / dpi.max(1) as i32
-            })
-            .collect()
+        let mut widths = self.widths.borrow().clone();
+        for (column, width) in (1..).zip(&mut widths) {
+            if !self.fit_columns.get() && !(self.names.get().full && column == EXTENSION) {
+                let live = send(self.list, LVM_GETCOLUMNWIDTH, column, 0).0 as i32;
+                *width = live * 96 / dpi.max(1) as i32;
+            }
+        }
+        widths
     }
 
-    /// Restores saved fixed-column widths (at 96 DPI); a list of the wrong
-    /// length is ignored.
-    pub fn set_column_widths(&self, widths: &[i32], dpi: u32) {
-        if widths.len() != FOLDER - 1 {
+    /// Restores saved fixed-column widths (at 96 DPI). There may be fewer
+    /// than there are columns now: the last ones then keep theirs.
+    pub fn set_column_widths(&self, saved: &[i32], dpi: u32) {
+        if saved.len() < ATTRIBUTES - 1 || saved.len() > FOLDER - 1 {
             return;
         }
-        for (column, width) in (1..).zip(widths) {
-            let scaled = width * dpi as i32 / 96;
+        self.widths.borrow_mut()[..saved.len()].copy_from_slice(saved);
+        self.restore_widths(dpi);
+    }
+
+    fn restore_widths(&self, dpi: u32) {
+        if self.fit_columns.get() {
+            return;
+        }
+        for (column, width) in (1..).zip(self.widths.borrow().iter()) {
+            let scaled = if self.names.get().full && column == EXTENSION {
+                self.cell_width(COLUMNS[EXTENSION].0)
+            } else {
+                width * dpi as i32 / 96
+            };
             send(self.list, LVM_SETCOLUMNWIDTH, column, scaled as isize);
+        }
+        self.fit_name_column();
+    }
+
+    /// Extensions are next to the names, so no line belongs between them.
+    pub fn joins_extension(&self) -> bool {
+        self.names.get().full
+    }
+
+    /// How names are shown, and whether columns follow their content.
+    pub fn set_column_options(&self, names: NameLook, fit: bool, panel: &Panel, separator: &str) {
+        // SAFETY: reads the DPI of a live window.
+        let dpi = unsafe { GetDpiForWindow(self.list) };
+        let widths = self.column_widths(dpi);
+        *self.widths.borrow_mut() = widths;
+        self.names.set(names);
+        self.fit_columns.set(fit);
+        self.restore_widths(dpi);
+        self.fit_to_content(panel, separator);
+        // SAFETY: repaints a live control.
+        let _ = unsafe { InvalidateRect(Some(self.list), None, true) };
+    }
+
+    /// How wide a column must be for `text`, with some space beside it.
+    fn cell_width(&self, text: &str) -> i32 {
+        let text = HSTRING::from(text);
+        let width = send(self.list, LVM_GETSTRINGWIDTHW, 0, text.as_ptr() as isize).0 as i32;
+        // SAFETY: reads the DPI of a live window.
+        width + 18 * unsafe { GetDpiForWindow(self.list) } as i32 / 96
+    }
+
+    /// Makes each fixed column as wide as the longest text in it; the name
+    /// gets the rest. The font is monospaced, so the longest is the widest.
+    fn fit_to_content(&self, panel: &Panel, separator: &str) {
+        if !self.fit_columns.get() {
+            return;
+        }
+        let mut longest = COLUMNS.map(|column| column.0.to_owned());
+        let grow = |longest: &mut String, text: String| {
+            if text.chars().count() > longest.chars().count() {
+                *longest = text;
+            }
+        };
+        let rows = panel.row_count();
+        let (mut largest, mut extension) = (0, "");
+        let mut extension_length = 0;
+        let mut folders = false;
+        for row in 0..rows {
+            let Some(Row::Entry { entry, .. }) = panel.row(row) else {
+                folders = true;
+                continue;
+            };
+            folders |= entry.is_dir();
+            largest = largest.max(entry.size());
+            let length = entry.sort_ext().chars().count();
+            if length > extension_length {
+                (extension, extension_length) = (entry.sort_ext(), length);
+            }
+            if rows <= DATES_MEASURED {
+                let text = cell_text(panel, row, MODIFIED as i32, separator, NameLook::default());
+                grow(&mut longest[MODIFIED], text);
+            }
+        }
+        if !self.names.get().full {
+            grow(&mut longest[EXTENSION], extension.to_owned());
+        }
+        if folders {
+            grow(&mut longest[SIZE], "<LINK>".to_owned());
+        }
+        grow(&mut longest[SIZE], text::group_digits(largest, separator));
+        if rows > DATES_MEASURED {
+            // Two digits everywhere, before and after noon.
+            for hours in [10, 22] {
+                let day = std::time::Duration::from_secs(86_400 * 20_082 + 3_600 * hours);
+                let text = crate::format::date_time(std::time::UNIX_EPOCH + day);
+                grow(&mut longest[MODIFIED], text);
+            }
+        }
+        for (column, text) in longest.iter().enumerate().take(FOLDER).skip(1) {
+            let width = self.cell_width(text);
+            if send(self.list, LVM_GETCOLUMNWIDTH, column, 0).0 as i32 != width {
+                send(self.list, LVM_SETCOLUMNWIDTH, column, width as isize);
+            }
         }
         self.fit_name_column();
     }
@@ -635,6 +884,7 @@ impl PanelView {
         if change.layout {
             // The vertical scroll bar may have just appeared or gone.
             self.fit_name_column();
+            self.fit_to_content(panel, separator);
         }
         if rows > 0 && (change.layout || change.cursor_from.is_some()) {
             let cursor = panel.cursor();
@@ -695,7 +945,7 @@ impl PanelView {
             };
             send(header, HDM_GETITEMW, index, (&raw mut item) as isize);
             let mut format = item.fmt.0 & !(HDF_SORTUP.0 | HDF_SORTDOWN.0);
-            if column.3 == sort.key {
+            if column.3 == Some(sort.key) {
                 format |= if sort.descending {
                     HDF_SORTDOWN.0
                 } else {
@@ -863,6 +1113,7 @@ impl PanelView {
     /// # Safety
     /// `info` must be the notification structure the list just sent.
     pub unsafe fn fill_display_info(
+        &self,
         info: &mut NMLVDISPINFOW,
         panel: &Panel,
         separator: &str,
@@ -887,7 +1138,7 @@ impl PanelView {
         let Ok(row) = usize::try_from(item.iItem) else {
             return;
         };
-        let text = cell_text(panel, row, item.iSubItem, separator);
+        let text = cell_text(panel, row, item.iSubItem, separator, self.names.get());
         let capacity = item.cchTextMax as usize - 1;
         let mut written = 0;
         for (i, unit) in text.encode_utf16().take(capacity).enumerate() {
@@ -921,6 +1172,10 @@ impl PanelView {
         let known = send(self.list, LVM_GETITEMW, 0, (&raw mut item) as isize).0 != 0;
         if list.is_invalid() || !known || item.iImage < 0 {
             return;
+        }
+        // The arrow to the parent folder is black like the text beside it.
+        if item.iImage == glyphs::image_index(IconKind::Parent, false) {
+            item.iImage = glyphs::PARENT_AT_CURSOR;
         }
         let icon = self.row_rect(row, LVIR_ICON);
         let ground = RECT {
@@ -956,6 +1211,55 @@ impl PanelView {
         }
     }
 
+    /// The dark theme of Windows draws lines between the columns: takes away
+    /// the one between names and extensions that are shown together. They
+    /// come after everything else, so call this when the list has painted.
+    pub fn erase_extension_line(&self, panel: &Panel, active: bool, theme: &Theme) {
+        if !self.joins_extension() || !theme.palette.is_dark() {
+            return;
+        }
+        let mut area = RECT::default();
+        // SAFETY: measures a live list.
+        if unsafe { GetClientRect(self.list, &mut area) }.is_err() {
+            return;
+        }
+        let end = send(self.list, LVM_GETCOLUMNWIDTH, 0, 0).0 as i32;
+        // SAFETY: reads the DPI of a live window. The line keeps a distance
+        // from the edge that grows with it.
+        let dpi = unsafe { GetDpiForWindow(self.list) }.max(96) as i32;
+        let line = RECT {
+            left: end - 3 * dpi / 96,
+            right: end + 1,
+            ..area
+        };
+        let cursor = self.row_rect(panel.cursor(), LVIR_BOUNDS);
+        let (bar, ground) = (theme.brushes[0], theme.brushes[3]);
+        // SAFETY: paints a live list with its own DC, released at the end; the
+        // brushes outlive the paint.
+        unsafe {
+            let hdc = GetDC(Some(self.list));
+            FillRect(hdc, &line, ground);
+            if cursor.bottom > cursor.top {
+                let row = RECT {
+                    top: cursor.top,
+                    bottom: cursor.bottom,
+                    ..line
+                };
+                FillRect(hdc, &row, bar);
+                if !active {
+                    // Only its frame, two pixels thick.
+                    let inside = RECT {
+                        top: row.top + 2,
+                        bottom: row.bottom - 2,
+                        ..row
+                    };
+                    FillRect(hdc, &inside, ground);
+                }
+            }
+            ReleaseDC(Some(self.list), hdc);
+        }
+    }
+
     /// Handles `NM_CUSTOMDRAW` for the list.
     pub fn custom_draw(
         &self,
@@ -982,7 +1286,11 @@ impl PanelView {
             // The model, not the native selection, decides how rows look.
             draw.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_FOCUS);
             if is_cursor && active {
-                draw.clrText = theme.palette.cursor_text;
+                draw.clrText = if marked {
+                    theme.palette.cursor_mark
+                } else {
+                    theme.palette.cursor_text
+                };
                 draw.clrTextBk = theme.palette.cursor;
             } else {
                 draw.clrText = match panel.row(row) {
@@ -1046,25 +1354,31 @@ fn insert_column(list: HWND, index: usize, width: i32) {
     send(list, LVM_INSERTCOLUMNW, index, (&raw const column) as isize);
 }
 
-fn cell_text(panel: &Panel, row: usize, column: i32, separator: &str) -> String {
+fn cell_text(panel: &Panel, row: usize, column: i32, separator: &str, look: NameLook) -> String {
+    let NameLook { full, brackets } = look;
     match panel.row(row) {
         None => String::new(),
         Some(Row::Parent) => match column {
+            0 if brackets => "[..]".to_owned(),
             0 => "..".to_owned(),
             2 => "<DIR>".to_owned(),
             _ => String::new(),
         },
         Some(Row::Entry { entry, .. }) => match column {
+            0 if brackets && entry.is_dir() => format!("[{}]", entry.name().to_string_lossy()),
+            0 if full => entry.name().to_string_lossy().into_owned(),
             0 => entry.display_parts().0,
+            1 if full => String::new(),
             1 => entry.display_parts().1,
+            2 if entry.has_size() => text::group_digits(entry.size(), separator),
             2 if entry.is_dir() && entry.attributes().reparse_point => "<LINK>".to_owned(),
-            2 if entry.is_dir() => "<DIR>".to_owned(),
-            2 => text::group_digits(entry.size(), separator),
+            2 => "<DIR>".to_owned(),
             3 => entry
                 .modified()
                 .map(crate::format::date_time)
                 .unwrap_or_default(),
-            4 => entry.folder().into_owned(),
+            4 => entry.attributes().letters(),
+            5 => entry.folder().into_owned(),
             _ => String::new(),
         },
     }

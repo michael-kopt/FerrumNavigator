@@ -146,6 +146,7 @@ fn windows_attributes(bits: u64) -> Attributes {
         hidden: bits & 2 != 0,
         system: bits & 4 != 0,
         reparse_point: bits & 0x400 != 0,
+        archive: bits & 0x20 != 0,
     }
 }
 
@@ -508,6 +509,45 @@ pub fn program(setting: &str) -> Option<PathBuf> {
         .iter()
         .map(|name| folder.join(name))
         .find(|path| path.is_file())
+}
+
+/// `Rar.exe`, which can also pack, in the folder that is set.
+pub fn packer(setting: &str) -> Option<PathBuf> {
+    let found = program(setting)?.with_file_name("Rar.exe");
+    found.is_file().then_some(found)
+}
+
+/// Checks all checksums in an archive.
+pub(crate) fn test(program: &Path, archive: &Path, go_on: &dyn Fn() -> bool) -> io::Result<()> {
+    let mut command = Command::new(program);
+    command
+        .args(["t", "-cfg-", "-inul", "-p-", "-y", "--"])
+        .arg(archive)
+        .env_remove("RAR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn()?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return match status.success() {
+                true => Ok(()),
+                false => Err(io::Error::other("The new archive is not as it should be.")),
+            };
+        }
+        if !go_on() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(crate::packed::stopped());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Prints `names`, or everything when empty, one after another.

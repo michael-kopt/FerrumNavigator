@@ -57,7 +57,7 @@ there:
     editor="C:\Program Files\Editor\editor.exe" "%1"
                                 The editor for F4; empty is Notepad
     winrar=C:\Program Files\WinRAR
-                                Needed to unpack RAR archives
+                                Needed to unpack and to make RAR archives
     compare_seconds=2           Dates this far apart count as the same
     unpack_ask_gb=10            Unpacking more than this asks first
     unpack_ask_files=100000
@@ -65,6 +65,11 @@ there:
                                 is Consolas 10
     programs_first=1            Files that can be run right after the folders;
                                 also in the View menu
+    full_names=1                Extensions next to the names; also in the View
+                                menu
+    fit_columns=1               Columns as wide as what is in them; also in the
+                                View menu
+    folder_brackets=1           Folders as [name]; also in the View menu
     color=#c04040 exe bat cmd   The color of names with these extensions, in
                                 place of the one of their type
     key.copy=F5                 Shortcuts, see SHORTCUTS.txt

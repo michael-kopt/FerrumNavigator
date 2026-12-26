@@ -53,8 +53,13 @@ pub struct Query {
     pub subfolders: bool,
     /// Reads files of the same size, whatever their dates.
     pub contents: bool,
+    /// Files of the same size are the same, and no file is newer.
+    pub ignore_date: bool,
     /// Dates no further apart than this are the same.
     pub tolerance: Duration,
+    /// Takes only the items with these names in the two folders, which are
+    /// as [`Entry::sort_key`] has them.
+    pub only: Option<HashSet<String>>,
 }
 
 impl Query {
@@ -62,6 +67,14 @@ impl Query {
     fn sees(&self, path: &Path, kind: NodeKind) -> bool {
         // Then folders on one side have no row.
         if kind == NodeKind::Folder && self.mask.limits_files() {
+            return false;
+        }
+        let first = path.iter().next().unwrap_or_default();
+        if self
+            .only
+            .as_ref()
+            .is_some_and(|o| !o.contains(&folded(first)))
+        {
             return false;
         }
         let mut names: Vec<_> = path.iter().map(OsStr::to_string_lossy).collect();
@@ -139,6 +152,10 @@ pub struct Row {
     choice: Option<Action>,
     /// For a folder: what the actions in it require.
     forced: Option<Action>,
+    /// A folder on one side with no file in it.
+    empty: bool,
+    /// Such a folder that is not to be copied.
+    ignored: bool,
 }
 
 impl Row {
@@ -154,7 +171,15 @@ impl Row {
     fn action(&self, mode: Mode) -> Action {
         self.forced
             .or(self.choice)
-            .unwrap_or_else(|| propose(self, mode))
+            .unwrap_or_else(|| match propose(self, mode) {
+                Action::Copy(_) if self.ignored => Action::Skip,
+                action => action,
+            })
+    }
+
+    /// Left out for good, so there is nothing to say about it.
+    fn is_hidden(&self, action: Action) -> bool {
+        self.ignored && self.choice.is_none() && action == Action::Skip
     }
 
     /// The side of a folder that the other side does not have. The rows of
@@ -279,8 +304,8 @@ impl Action {
     pub fn label(self) -> &'static str {
         match self {
             Action::Nothing => "=",
-            Action::Copy(0) => "\u{2190} Copy left",
-            Action::Copy(_) => "Copy right \u{2192}",
+            Action::Copy(0) => "Copy left",
+            Action::Copy(_) => "Copy right",
             Action::Delete(0) => "Delete left",
             Action::Delete(_) => "Delete right",
             Action::Skip => "Skip",
@@ -444,18 +469,114 @@ impl Differences {
     }
 }
 
+/// How many files were compared, and with what result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Found {
+    pub identical: usize,
+    pub different: usize,
+    /// By side.
+    pub unique: [usize; 2],
+    pub unknown: usize,
+}
+
+impl Found {
+    pub fn text(&self, separator: &str) -> String {
+        let number = |count: usize| group_digits(count as u64, separator);
+        let [left, right] = self.unique;
+        let all = self.identical + self.different + left + right + self.unknown;
+        let mut text = format!(
+            "Files found: {} (Identical: {}, Different: {}, Unique left: {}, Unique right: {}",
+            number(all),
+            number(self.identical),
+            number(self.different),
+            number(left),
+            number(right),
+        );
+        if self.unknown > 0 {
+            text.push_str(&format!(", Not compared: {}", number(self.unknown)));
+        }
+        text.push(')');
+        text
+    }
+}
+
+/// Which rows are listed: by what is to be done, and by the sides that have
+/// the item. A row must pass both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shown {
+    /// Copied to the right, or only on the left and to be deleted.
+    pub to_right: bool,
+    pub equal: bool,
+    /// Everything else, also what is skipped.
+    pub different: bool,
+    pub to_left: bool,
+    /// On both sides.
+    pub pairs: bool,
+    /// On one side.
+    pub singles: bool,
+}
+
+impl Default for Shown {
+    fn default() -> Self {
+        Self {
+            to_right: true,
+            equal: true,
+            different: true,
+            to_left: true,
+            pairs: true,
+            singles: true,
+        }
+    }
+}
+
+impl Shown {
+    fn includes(&self, row: &Row, action: Action) -> bool {
+        let direction = match action {
+            Action::Nothing => self.equal,
+            // A deletion belongs to the side that has the item.
+            Action::Copy(1) | Action::Delete(0) => self.to_right,
+            Action::Copy(_) | Action::Delete(_) => self.to_left,
+            Action::Skip | Action::Conflict => self.different,
+        };
+        let sides = if row.sides.iter().all(Option::is_some) {
+            self.pairs
+        } else {
+            self.singles
+        };
+        direction && sides && !row.is_hidden(action)
+    }
+}
+
 /// The rows found so far, as they are shown.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Rows {
     rows: Vec<Row>,
     mode: Mode,
-    show_same: bool,
+    shown: Shown,
+    /// Folders on one side are copied even if there is no file in them.
+    empty_folders: bool,
     visible: Vec<u32>,
     totals: Totals,
     /// Folders that are on both sides; they have no rows.
     folders: Vec<[PathBuf; 2]>,
     memory: Option<Memory>,
     read_only: bool,
+}
+
+impl Default for Rows {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            mode: Mode::default(),
+            shown: Shown::default(),
+            empty_folders: true,
+            visible: Vec::new(),
+            totals: Totals::default(),
+            folders: Vec::new(),
+            memory: None,
+            read_only: false,
+        }
+    }
 }
 
 impl Rows {
@@ -471,6 +592,23 @@ impl Rows {
     /// Whether an archive is among the two, so that nothing can be done.
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    pub fn found(&self) -> Found {
+        let mut found = Found::default();
+        for row in &self.rows {
+            if row.sides.iter().flatten().all(|meta| meta.is_folder) {
+                continue;
+            }
+            match (&row.state, &row.sides) {
+                (State::Unreadable(_), _) => found.unknown += 1,
+                (State::Same | State::SameButCase, _) => found.identical += 1,
+                (_, [Some(_), None]) => found.unique[0] += 1,
+                (_, [None, Some(_)]) => found.unique[1] += 1,
+                _ => found.different += 1,
+            }
+        }
+        found
     }
 
     pub fn differences(&self) -> Differences {
@@ -495,7 +633,7 @@ impl Rows {
             row.past = self.past(&row);
             let action = propose(&row, self.mode);
             self.totals.count(&row, action, true);
-            if self.show_same || action != Action::Nothing {
+            if self.shown.includes(&row, action) {
                 self.visible.push(self.rows.len() as u32);
             }
             self.rows.push(row);
@@ -546,7 +684,26 @@ impl Rows {
                 row.past = Past::Emptied;
             }
         }
+        // From the end, so that what is in a folder is known before it.
+        for index in (0..self.rows.len()).rev() {
+            let empty = self.rows[index].lone_folder().is_some()
+                && self.rows[self.inside(index)]
+                    .iter()
+                    .all(|row| row.lone_folder().is_some());
+            self.rows[index].empty = empty;
+        }
+        self.set_empty_folders(self.empty_folders);
+    }
+
+    /// Whether folders on one side without a file in them are copied, or
+    /// else neither copied nor shown.
+    pub fn set_empty_folders(&mut self, copy: bool) {
+        self.empty_folders = copy;
+        for row in &mut self.rows {
+            row.ignored = row.empty && !copy;
+        }
         self.settle();
+        self.list();
     }
 
     /// Whether these folders were synchronized before.
@@ -616,6 +773,7 @@ impl Rows {
             row.choice = None;
         }
         self.settle();
+        self.list();
     }
 
     /// Changes what is done about the shown rows `indices`, and about
@@ -695,7 +853,10 @@ impl Rows {
             }
         }
         for row in &self.rows {
-            self.totals.count(row, row.action(mode), true);
+            let action = row.action(mode);
+            if !row.is_hidden(action) {
+                self.totals.count(row, action, true);
+            }
         }
     }
 
@@ -728,12 +889,19 @@ impl Rows {
         plan
     }
 
-    pub fn show_same(&mut self, show: bool) {
-        self.show_same = show;
-        let shown = |row: &Row| show || row.state != State::Same;
-        self.visible = (0..self.rows.len())
-            .filter(|&i| shown(&self.rows[i]))
-            .map(|i| i as u32)
+    pub fn show(&mut self, shown: Shown) {
+        self.shown = shown;
+        self.list();
+    }
+
+    /// A row stays listed when another action is chosen for it, until this
+    /// is done again.
+    fn list(&mut self) {
+        let (mode, shown) = (self.mode, self.shown);
+        let rows = self.rows.iter().zip(0u32..);
+        self.visible = rows
+            .filter(|(row, _)| shown.includes(row, row.action(mode)))
+            .map(|(_, index)| index)
             .collect();
     }
 
@@ -1060,6 +1228,8 @@ impl<'a> Walker<'a> {
             past: Past::Unknown,
             choice: None,
             forced: None,
+            empty: false,
+            ignored: false,
         });
         self.count += 1;
         self.count - 1
@@ -1128,7 +1298,13 @@ impl<'a> Walker<'a> {
     }
 
     /// Whether an item takes part.
-    fn wanted(&self, entry: &Entry) -> bool {
+    fn wanted(&self, place: &Place, entry: &Entry) -> bool {
+        let is_root = place.paths[0].as_os_str().is_empty();
+        if let Some(only) = self.query.only.as_ref().filter(|_| is_root)
+            && !only.contains(entry.sort_key())
+        {
+            return false;
+        }
         self.query
             .mask
             .keeps(&entry.name().to_string_lossy(), entry.is_dir())
@@ -1164,7 +1340,10 @@ impl<'a> Walker<'a> {
             [0, 1].map(|side| listed[side].iter().map(|e| key(side, e.name())).collect());
         let all = listed.each_ref().map(Vec::len);
         let [left, right] = listed.map(|entries| -> Vec<Entry> {
-            entries.into_iter().filter(|e| self.wanted(e)).collect()
+            entries
+                .into_iter()
+                .filter(|e| self.wanted(place, e))
+                .collect()
         });
         if left.len() < all[0] || right.len() < all[1] {
             self.batch.keep.extend(&place.owners);
@@ -1317,6 +1496,8 @@ impl<'a> Walker<'a> {
         let [left, right] = metas.map(|m| (m.size, m.modified));
         let verdict = judge(left, right, self.query.tolerance);
         let mut state = match verdict {
+            _ if self.query.ignore_date && left.0 == right.0 => State::Same,
+            _ if self.query.ignore_date => State::Different,
             Verdict::Same => State::Same,
             Verdict::Newer(side) => State::Newer(side),
             Verdict::Different => State::Different,
@@ -1380,7 +1561,9 @@ pub(crate) mod tests {
                 mask: Mask::parse(""),
                 subfolders: true,
                 contents: false,
+                ignore_date: false,
                 tolerance: Duration::from_secs(2),
+                only: None,
             }
         }
     }
@@ -1411,7 +1594,6 @@ pub(crate) mod tests {
         });
         let scan = Scan::start(query, enumerator, sensitive, memory, waker);
         let mut rows = Rows::default();
-        rows.show_same(true);
         loop {
             rx.recv_timeout(Duration::from_secs(20)).unwrap();
             let (batch, done) = scan.drain();
@@ -1422,6 +1604,15 @@ pub(crate) mod tests {
             }
         }
     }
+
+    pub(crate) const DIFFERENCES: Shown = Shown {
+        to_right: true,
+        equal: false,
+        different: true,
+        to_left: true,
+        pairs: true,
+        singles: true,
+    };
 
     pub(crate) fn scan(query: Query) -> (Rows, Summary) {
         scan_with(query, Arc::new(StdEnumerator), Arc::new(|_| false))
@@ -1531,8 +1722,119 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(rows.totals().deletes, [4, 0]);
-        rows.show_same(false);
+        rows.show(DIFFERENCES);
         assert_eq!(rows.len(), 11);
+    }
+
+    #[test]
+    fn the_list_can_be_limited_by_direction_and_sides() {
+        let temp = Temp::new("shown");
+        temp.put("l/both", "a", 0);
+        temp.put("r/both", "a", 0);
+        temp.put("l/new", "b", 60);
+        temp.put("r/new", "a", 0);
+        temp.put("l/left", "a", 0);
+        temp.put("r/right", "a", 0);
+        temp.put("l/size", "a", 0);
+        temp.put("r/size", "ab", 0);
+        let (mut rows, _) = scan(temp.query());
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            rows.found().text(","),
+            "Files found: 5 (Identical: 1, Different: 2, Unique left: 1, Unique right: 1)"
+        );
+        type Change = fn(&mut Shown);
+        let cases: [(Change, &[&str]); 6] = [
+            (|s| s.to_right = false, &["both =", "right <", "size !"]),
+            (
+                |s| s.to_left = false,
+                &["both =", "left >", "new >", "size !"],
+            ),
+            (
+                |s| s.equal = false,
+                &["left >", "new >", "right <", "size !"],
+            ),
+            (
+                |s| s.different = false,
+                &["both =", "left >", "new >", "right <"],
+            ),
+            (|s| s.pairs = false, &["left >", "right <"]),
+            (|s| s.singles = false, &["both =", "new >", "size !"]),
+        ];
+        for (change, expected) in cases {
+            let mut wanted = Shown::default();
+            change(&mut wanted);
+            rows.show(wanted);
+            assert_eq!(shown(&rows), expected, "{wanted:?}");
+        }
+        // What is deleted is on the side of what is there.
+        rows.show(Shown {
+            to_right: false,
+            ..Shown::default()
+        });
+        assert_eq!(lines(&mut rows, Mode::Mirror(1)), ["both =", "right >x"]);
+    }
+
+    #[test]
+    fn dates_other_items_and_empty_folders_can_be_ignored() {
+        let temp = Temp::new("ignored");
+        temp.put("l/date", "a", 60);
+        temp.put("r/date", "b", 0);
+        temp.put("l/size", "abc", 60);
+        temp.put("r/size", "b", 0);
+        temp.put("l/Sub/date", "b", 0);
+        temp.put("l/full/deep/x", "b", 0);
+        for folder in ["l/full/none", "l/none/none", "r/void"] {
+            std::fs::create_dir_all(temp.0.join(folder)).unwrap();
+        }
+        let query = Query {
+            ignore_date: true,
+            ..temp.query()
+        };
+        let (rows, _) = scan(query.clone());
+        assert_eq!(shown(&rows)[..2], ["date =", "size !"]);
+        let (rows, _) = scan(Query {
+            contents: true,
+            ..query.clone()
+        });
+        assert_eq!(shown(&rows)[0], "date !");
+
+        let (mut rows, _) = scan(Query {
+            only: Some(["sub".to_owned(), "size".to_owned()].into()),
+            ..query.clone()
+        });
+        assert_eq!(shown(&rows), ["size !", "Sub >", "Sub/date >"]);
+        rows.set_empty_folders(false);
+        assert_eq!(rows.len(), 3, "it has a file");
+        let only = Query {
+            only: Some(["sub".to_owned()].into()),
+            ..query.clone()
+        };
+        assert!(only.sees(Path::new("SUB/x"), NodeKind::File));
+        assert!(!only.sees(Path::new("size"), NodeKind::File));
+
+        let (mut rows, _) = scan(query);
+        let all = rows.totals();
+        rows.set_empty_folders(false);
+        assert_eq!(
+            shown(&rows)[2..],
+            [
+                "full >",
+                "full/deep >",
+                "full/deep/x >",
+                "Sub >",
+                "Sub/date >"
+            ]
+        );
+        let less = rows.totals();
+        assert_eq!((all.copies[0], less.copies[0]), (1, 0));
+        assert_eq!((all.copies[1] - less.copies[1], less.skipped), (3, 0));
+        // Deleting is another matter.
+        rows.set_mode(Mode::Mirror(1));
+        assert_eq!(rows.totals().deletes, [0, 1]);
+        rows.set_empty_folders(true);
+        rows.set_mode(Mode::Both);
+        assert_eq!(rows.totals(), all);
     }
 
     #[test]

@@ -42,6 +42,7 @@ pub enum Command {
     InvertMarks {
         include_folders: bool,
     },
+    MarkAll,
     /// Opens a copy of the active tab next to it.
     NewTab,
     /// Closes the active tab, unless it is the last one.
@@ -87,15 +88,61 @@ pub struct History {
     pub forward: Vec<Place>,
 }
 
-/// A tab that is not shown: its view and its own history.
+/// Whether a tab may leave its folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TabLock {
+    #[default]
+    Open,
+    /// Other folders open in a new tab.
+    Folder,
+    /// It may, but keeps the title of the folder it belongs to, and is back
+    /// there when it is shown again after another tab.
+    Home(PathBuf),
+}
+
+/// What the user gave a tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabTag {
+    /// Shown in place of the folder's name.
+    pub name: Option<String>,
+    pub lock: TabLock,
+}
+
+/// A tab. While it is shown, only its tag is here.
 #[derive(Debug, Default)]
 struct Tab {
     state: TabState,
     history: History,
+    tag: TabTag,
+}
+
+impl Tab {
+    /// For a tab that is not shown (any more): one that belongs to a folder
+    /// is there again. The place it was at is a step back in its history.
+    fn go_home(&mut self) {
+        let TabLock::Home(home) = &self.tag.lock else {
+            return;
+        };
+        let Some(at) = self.state.location.as_ref() else {
+            return;
+        };
+        if same_place(at, home) {
+            return;
+        }
+        self.history.back.push(Place {
+            path: at.clone(),
+            focus: None,
+        });
+        self.history.forward.clear();
+        self.state = TabState {
+            location: Some(home.clone()),
+            ..TabState::default()
+        };
+    }
 }
 
 /// A panel's tabs. The shown tab lives in the panel and the navigator's
-/// history; its slot here is empty until another tab is shown.
+/// history; its slot here has only its tag until another tab is shown.
 #[derive(Debug)]
 struct Tabs {
     list: Vec<Tab>,
@@ -147,11 +194,20 @@ impl Navigator {
         self.active
     }
 
-    /// Where choosing drive `letter` takes a panel: its root when the panel
-    /// is already on that drive, else the last location it showed there.
+    /// Where choosing drive `letter` takes a panel: to the folder of the
+    /// other panel when that is on this drive. Otherwise, or when both show
+    /// the same folder already, to its root when the panel is on that drive,
+    /// else to the last location it showed there.
     pub fn drive_target(&self, side: Side, letter: char) -> PathBuf {
         let letter = letter.to_ascii_uppercase();
-        let current = self.panel(side).location().and_then(location::drive_letter);
+        let here = self.panel(side).location();
+        let there = self.panel(side.other()).location();
+        if let Some(there) = there.filter(|at| location::drive_letter(at) == Some(letter))
+            && here.is_none_or(|at| !same_place(at, there))
+        {
+            return there.to_path_buf();
+        }
+        let current = here.and_then(location::drive_letter);
         if current == Some(letter) {
             return location::drive_root(letter);
         }
@@ -161,8 +217,9 @@ impl Navigator {
             .unwrap_or_else(|| location::drive_root(letter))
     }
 
-    /// Tab labels of a panel (the folder name, or the drive for a root) and
-    /// the index of the shown tab.
+    /// Tab labels of a panel and the index of the shown tab. A label is the
+    /// given name, the folder name, or the drive for a root; `*` marks a
+    /// locked tab, which has the name of the folder it belongs to.
     pub fn tabs(&self, side: Side) -> (Vec<String>, usize) {
         let tabs = &self.tabs[side.index()];
         let labels = tabs
@@ -170,14 +227,42 @@ impl Navigator {
             .iter()
             .enumerate()
             .map(|(i, tab)| {
-                if i == tabs.active {
-                    tab_label(self.panel(side).location())
-                } else {
-                    tab_label(tab.state.location.as_deref())
+                let location = match &tab.tag.lock {
+                    TabLock::Home(home) => Some(home.as_path()),
+                    _ => self.tab_location(side, i),
+                };
+                let label = match &tab.tag.name {
+                    Some(name) => name.clone(),
+                    None => tab_label(location),
+                };
+                match &tab.tag.lock {
+                    TabLock::Open => label,
+                    TabLock::Folder | TabLock::Home(_) => format!("*{label}"),
                 }
             })
             .collect();
         (labels, tabs.active)
+    }
+
+    pub fn tab_location(&self, side: Side, index: usize) -> Option<&Path> {
+        let tabs = &self.tabs[side.index()];
+        if index == tabs.active {
+            self.panel(side).location()
+        } else {
+            tabs.list.get(index)?.state.location.as_deref()
+        }
+    }
+
+    pub fn tab_tag(&self, side: Side, index: usize) -> TabTag {
+        let tab = self.tabs[side.index()].list.get(index);
+        tab.map(|tab| tab.tag.clone()).unwrap_or_default()
+    }
+
+    pub fn set_tab_tag(&mut self, side: Side, index: usize, tag: TabTag) -> Effects {
+        if let Some(tab) = self.tabs[side.index()].list.get_mut(index) {
+            tab.tag = tag;
+        }
+        tabs_changed(side)
     }
 
     /// Every tab's state, the shown one taken live, for saving: a branch
@@ -200,7 +285,12 @@ impl Navigator {
     }
 
     /// Replaces a panel's tabs (restoring a session) and shows `active`.
-    pub fn open_tabs(&mut self, side: Side, states: Vec<TabState>, active: usize) -> Effects {
+    pub fn open_tabs(
+        &mut self,
+        side: Side,
+        states: Vec<(TabState, TabTag)>,
+        active: usize,
+    ) -> Effects {
         if states.is_empty() {
             return Effects::default();
         }
@@ -208,9 +298,17 @@ impl Navigator {
         let tabs = &mut self.tabs[side.index()];
         tabs.list = states
             .into_iter()
-            .map(|state| Tab {
-                state,
-                history: History::default(),
+            .enumerate()
+            .map(|(i, (state, tag))| {
+                let mut tab = Tab {
+                    state,
+                    tag,
+                    ..Tab::default()
+                };
+                if i != active {
+                    tab.go_home();
+                }
+                tab
             })
             .collect();
         tabs.active = active;
@@ -226,25 +324,166 @@ impl Navigator {
         let state = self.panel(side).snapshot();
         let history = self.history[side.index()].clone();
         let tabs = &mut self.tabs[side.index()];
-        tabs.list[tabs.active] = Tab { state, history };
+        let shown = &mut tabs.list[tabs.active];
+        (shown.state, shown.history) = (state, history);
+        shown.go_home();
         tabs.active += 1;
         tabs.list.insert(tabs.active, Tab::default());
-        let mut effects = Effects::default();
-        effects.tabs[side.index()] = true;
-        effects
+        tabs_changed(side)
     }
 
-    fn close_tab(&mut self, side: Side) -> Effects {
+    /// Adds tabs behind the last one without showing them.
+    pub fn add_tabs(&mut self, side: Side, added: Vec<(TabState, TabTag)>) -> Effects {
         let tabs = &mut self.tabs[side.index()];
-        if tabs.list.len() < 2 {
+        tabs.list.extend(added.into_iter().map(|(state, tag)| Tab {
+            state,
+            tag,
+            ..Tab::default()
+        }));
+        tabs_changed(side)
+    }
+
+    /// A tab's view and history, whether it is shown or not.
+    fn tab_copy(&self, side: Side, index: usize) -> Option<Tab> {
+        let tabs = &self.tabs[side.index()];
+        let tab = tabs.list.get(index)?;
+        let (state, history) = if index == tabs.active {
+            (
+                self.panel(side).snapshot(),
+                self.history[side.index()].clone(),
+            )
+        } else {
+            (tab.state.clone(), tab.history.clone())
+        };
+        Some(Tab {
+            state,
+            history,
+            tag: TabTag::default(),
+        })
+    }
+
+    /// Puts a copy of a tab right behind it, without showing it.
+    pub fn duplicate_tab(&mut self, side: Side, index: usize) -> Effects {
+        let Some(copy) = self.tab_copy(side, index) else {
+            return Effects::default();
+        };
+        let tabs = &mut self.tabs[side.index()];
+        tabs.list.insert(index + 1, copy);
+        if index < tabs.active {
+            tabs.active += 1;
+        }
+        tabs_changed(side)
+    }
+
+    /// Puts a copy of a tab behind the other panel's shown one, name and
+    /// lock included.
+    pub fn copy_tab(&mut self, side: Side, index: usize) -> Effects {
+        let Some(mut copy) = self.tab_copy(side, index) else {
+            return Effects::default();
+        };
+        copy.tag = self.tab_tag(side, index);
+        let other = side.other();
+        let tabs = &mut self.tabs[other.index()];
+        tabs.list.insert(tabs.active + 1, copy);
+        tabs_changed(other)
+    }
+
+    /// Closes every tab but the shown one and the locked ones.
+    pub fn close_all_tabs(&mut self, side: Side) -> Effects {
+        self.retain_tabs(side, |_, tag| tag.lock != TabLock::Open)
+    }
+
+    /// Closes tabs whose folder another tab shows. The shown tab and the
+    /// locked ones stay.
+    pub fn close_duplicate_tabs(&mut self, side: Side) -> Effects {
+        let key = |path: &Path| path.to_string_lossy().to_lowercase();
+        let tabs = &self.tabs[side.index()];
+        let mut seen: HashSet<Option<String>> = tabs
+            .list
+            .iter()
+            .enumerate()
+            .filter(|(i, tab)| *i == tabs.active || tab.tag.lock != TabLock::Open)
+            .map(|(i, _)| self.tab_location(side, i).map(key))
+            .collect();
+        self.retain_tabs(side, |state, tag| {
+            tag.lock != TabLock::Open || seen.insert(state.location.as_deref().map(key))
+        })
+    }
+
+    /// Keeps the shown tab, and others as `keep` says.
+    fn retain_tabs(
+        &mut self,
+        side: Side,
+        mut keep: impl FnMut(&TabState, &TabTag) -> bool,
+    ) -> Effects {
+        let tabs = &mut self.tabs[side.index()];
+        let (shown, mut index, mut before) = (tabs.active, 0, 0);
+        tabs.list.retain(|tab| {
+            let kept = index == shown || keep(&tab.state, &tab.tag);
+            before += usize::from(kept && index < shown);
+            index += 1;
+            kept
+        });
+        tabs.active = before;
+        tabs_changed(side)
+    }
+
+    /// Takes a tab back to the folder it is locked to.
+    pub fn tab_home(&mut self, side: Side) -> Effects {
+        let index = self.tabs[side.index()].active;
+        match self.tab_tag(side, index).lock {
+            TabLock::Home(home)
+                if self
+                    .tab_location(side, index)
+                    .is_some_and(|at| !same_place(at, &home)) =>
+            {
+                self.navigate(side, home, None)
+            }
+            _ => Effects::default(),
+        }
+    }
+
+    /// A tab locked to its folder stays there: `path` gets a new tab.
+    /// Returns whether it did.
+    fn spare_locked_tab(&mut self, side: Side, path: &Path) -> bool {
+        let index = self.tabs[side.index()].active;
+        let leaves = self.tab_tag(side, index).lock == TabLock::Folder
+            && self
+                .tab_location(side, index)
+                .is_some_and(|at| !same_place(at, path));
+        if leaves {
+            self.new_tab(side);
+        }
+        leaves
+    }
+
+    fn close_shown_tab(&mut self, side: Side) -> Effects {
+        self.close_tab(side, self.tabs[side.index()].active)
+    }
+
+    /// Closes a tab, unless it is the last one.
+    pub fn close_tab(&mut self, side: Side, index: usize) -> Effects {
+        let tabs = &mut self.tabs[side.index()];
+        if tabs.list.len() < 2 || index >= tabs.list.len() {
             return Effects::default();
         }
-        tabs.list.remove(tabs.active);
+        tabs.list.remove(index);
+        if index != tabs.active {
+            tabs.active -= usize::from(index < tabs.active);
+            return tabs_changed(side);
+        }
         // The tab to the right takes its place, or the new last one.
         tabs.active = tabs.active.min(tabs.list.len() - 1);
-        let tab = std::mem::take(&mut tabs.list[tabs.active]);
-        self.history[side.index()] = tab.history;
-        let mut effects = self.show_state(side, tab.state);
+        self.show_tab(side)
+    }
+
+    /// Moves the active tab's view from its slot into the panel.
+    fn show_tab(&mut self, side: Side) -> Effects {
+        let tabs = &mut self.tabs[side.index()];
+        let tab = &mut tabs.list[tabs.active];
+        let state = std::mem::take(&mut tab.state);
+        self.history[side.index()] = std::mem::take(&mut tab.history);
+        let mut effects = self.show_state(side, state);
         effects.tabs[side.index()] = true;
         effects
     }
@@ -257,13 +496,11 @@ impl Navigator {
         let state = self.panel(side).snapshot();
         let history = std::mem::take(&mut self.history[side.index()]);
         let tabs = &mut self.tabs[side.index()];
-        tabs.list[tabs.active] = Tab { state, history };
+        let shown = &mut tabs.list[tabs.active];
+        (shown.state, shown.history) = (state, history);
+        shown.go_home();
         tabs.active = index;
-        let tab = std::mem::take(&mut tabs.list[index]);
-        self.history[side.index()] = tab.history;
-        let mut effects = self.show_state(side, tab.state);
-        effects.tabs[side.index()] = true;
-        effects
+        self.show_tab(side)
     }
 
     fn step_tab(&mut self, side: Side, forward: bool) -> Effects {
@@ -309,7 +546,9 @@ impl Navigator {
 
     /// Shows `path` in a panel, with the cursor on `focus` once it arrives.
     /// The place being left goes into the panel's history.
+    /// A locked tab stays where it is, and a new one shows `path`.
     pub fn navigate(&mut self, side: Side, path: PathBuf, focus: Option<OsString>) -> Effects {
+        let opened = self.spare_locked_tab(side, &path);
         if let Some(current) = self.place(side)
             && current.path != path
         {
@@ -320,7 +559,9 @@ impl Navigator {
             }
             history.forward.clear();
         }
-        self.load(side, path, focus, false)
+        let mut effects = self.load(side, path, focus, false);
+        effects.tabs[side.index()] |= opened;
+        effects
     }
 
     fn place(&self, side: Side) -> Option<Place> {
@@ -346,7 +587,14 @@ impl Navigator {
             target_stack.push(target.replace(place).unwrap_or_else(|| current.clone()));
         }
         match target {
-            Some(place) => self.load(side, place.path, place.focus, false),
+            Some(place) => {
+                // The stacks have moved on, so the new tab takes them along
+                // and the locked one keeps a copy.
+                let opened = self.spare_locked_tab(side, &place.path);
+                let mut effects = self.load(side, place.path, place.focus, false);
+                effects.tabs[side.index()] |= opened;
+                effects
+            }
             None => Effects::default(),
         }
     }
@@ -705,6 +953,15 @@ impl Navigator {
         effects
     }
 
+    /// Shows the size of what is in a folder, see
+    /// [`Panel::set_folder_size`].
+    pub fn set_folder_size(&mut self, side: Side, request: u64, key: &str, size: u64) -> Effects {
+        let mut effects = Effects::default();
+        let change = self.panels[side.index()].set_folder_size(request, key, size);
+        effects.panel(side).merge(change);
+        effects
+    }
+
     pub fn execute(&mut self, command: Command) -> Effects {
         let side = self.active;
         let panel = &mut self.panels[side.index()];
@@ -733,11 +990,12 @@ impl Navigator {
                     None => Effects::default(),
                 };
             }
+            Command::MarkAll => panel.mark_all(),
             Command::InvertMarks { include_folders } => panel.invert_marks(include_folders),
             Command::HistoryBack(steps) => return self.step_history(side, true, steps),
             Command::HistoryForward(steps) => return self.step_history(side, false, steps),
             Command::NewTab => return self.new_tab(side),
-            Command::CloseTab => return self.close_tab(side),
+            Command::CloseTab => return self.close_shown_tab(side),
             Command::NextTab => return self.step_tab(side, true),
             Command::PreviousTab => return self.step_tab(side, false),
             Command::SelectTab(index) => return self.select_tab(side, index),
@@ -821,6 +1079,16 @@ impl Navigator {
         }
         effects
     }
+}
+
+fn tabs_changed(side: Side) -> Effects {
+    let mut effects = Effects::default();
+    effects.tabs[side.index()] = true;
+    effects
+}
+
+fn same_place(a: &Path, b: &Path) -> bool {
+    a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 /// A tab's label: the folder name, or the drive or share for a root.
@@ -1174,6 +1442,17 @@ mod tests {
             PathBuf::from(r"D:\"),
             "per panel"
         );
+        assert_eq!(
+            nav.drive_target(Side::Right, 'c'),
+            PathBuf::from(r"C:\Windows"),
+            "where the other panel is"
+        );
+        nav.navigate(Side::Right, r"c:\windows".into(), None);
+        assert_eq!(
+            nav.drive_target(Side::Right, 'c'),
+            PathBuf::from(r"C:\"),
+            "both there already"
+        );
         drop(rx);
     }
 
@@ -1244,6 +1523,108 @@ mod tests {
         );
     }
 
+    fn labels(nav: &Navigator, side: Side) -> (Vec<String>, usize) {
+        nav.tabs(side)
+    }
+
+    fn tag(name: Option<&str>, lock: TabLock) -> TabTag {
+        TabTag {
+            name: name.map(str::to_owned),
+            lock,
+        }
+    }
+
+    #[test]
+    fn a_locked_tab_opens_other_folders_in_a_new_one() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/".into(), None);
+        settle(&mut nav, &rx);
+        nav.set_tab_tag(Side::Left, 0, tag(Some("Home"), TabLock::Folder));
+        let effects = nav.navigate(Side::Left, "/docs".into(), None);
+        assert!(effects.tabs[0]);
+        settle(&mut nav, &rx);
+        assert_eq!(
+            labels(&nav, Side::Left),
+            (vec!["*Home".into(), "docs".into()], 1)
+        );
+        // Reading it again is no change of folder.
+        nav.execute(Command::SelectTab(0));
+        settle(&mut nav, &rx);
+        nav.navigate(Side::Left, "/".into(), None);
+        assert_eq!(labels(&nav, Side::Left).0.len(), 2);
+    }
+
+    #[test]
+    fn a_loosely_locked_tab_goes_away_and_back() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/docs".into(), None);
+        settle(&mut nav, &rx);
+        nav.set_tab_tag(Side::Left, 0, tag(None, TabLock::Home("/docs".into())));
+        assert_eq!(labels(&nav, Side::Left).0, ["*docs"]);
+        nav.navigate(Side::Left, "/docs/old".into(), None);
+        settle(&mut nav, &rx);
+        assert_eq!(labels(&nav, Side::Left).0, ["*docs"], "the title stays");
+        nav.tab_home(Side::Left);
+        settle(&mut nav, &rx);
+        assert_eq!(nav.panel(Side::Left).location(), Some(Path::new("/docs")));
+
+        nav.navigate(Side::Left, "/docs/old".into(), None);
+        settle(&mut nav, &rx);
+        nav.execute(Command::NewTab);
+        nav.execute(Command::SelectTab(0));
+        settle(&mut nav, &rx);
+        assert_eq!(nav.panel(Side::Left).location(), Some(Path::new("/docs")));
+        assert_eq!(labels(&nav, Side::Left).0, ["*docs", "old"]);
+        nav.execute(Command::HistoryBack(1));
+        settle(&mut nav, &rx);
+        assert_eq!(
+            nav.panel(Side::Left).location(),
+            Some(Path::new("/docs/old"))
+        );
+    }
+
+    #[test]
+    fn tabs_are_copied_and_closed_around_the_shown_one() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/".into(), None);
+        settle(&mut nav, &rx);
+        nav.execute(Command::NewTab);
+        nav.navigate(Side::Left, "/docs".into(), None);
+        settle(&mut nav, &rx);
+        nav.duplicate_tab(Side::Left, 0);
+        nav.duplicate_tab(Side::Left, 2);
+        assert_eq!(
+            labels(&nav, Side::Left),
+            (
+                vec!["/".into(), "/".into(), "docs".into(), "docs".into()],
+                2
+            )
+        );
+        nav.set_tab_tag(Side::Left, 0, tag(Some("root"), TabLock::Folder));
+        nav.copy_tab(Side::Left, 0);
+        assert_eq!(labels(&nav, Side::Right).0[1], "*root");
+        assert_eq!(labels(&nav, Side::Right).1, 0);
+
+        nav.close_duplicate_tabs(Side::Left);
+        assert_eq!(
+            labels(&nav, Side::Left),
+            (vec!["*root".into(), "docs".into()], 1)
+        );
+        nav.duplicate_tab(Side::Left, 1);
+        nav.close_tab(Side::Left, 0);
+        assert_eq!(
+            labels(&nav, Side::Left),
+            (vec!["docs".into(), "docs".into()], 0)
+        );
+        nav.set_tab_tag(Side::Left, 1, tag(None, TabLock::Folder));
+        nav.add_tabs(Side::Left, vec![(TabState::default(), TabTag::default())]);
+        nav.close_all_tabs(Side::Left);
+        assert_eq!(
+            labels(&nav, Side::Left),
+            (vec!["docs".into(), "*docs".into()], 0)
+        );
+    }
+
     #[test]
     fn tab_states_round_trip_through_open_tabs() {
         let (mut nav, rx) = navigator();
@@ -1258,7 +1639,8 @@ mod tests {
         assert_eq!(states[1].location.as_deref(), Some(Path::new("/")));
 
         let (mut other, rx2) = navigator();
-        let effects = other.open_tabs(Side::Right, states, 7);
+        let states = states.into_iter().map(|s| (s, TabTag::default()));
+        let effects = other.open_tabs(Side::Right, states.collect(), 7);
         assert!(effects.tabs[1] && effects.panels[1].location);
         settle(&mut other, &rx2);
         assert_eq!(

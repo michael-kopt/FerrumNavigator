@@ -58,10 +58,27 @@ pub enum Action {
     Move,
     NewFolder,
     Delete,
+    DuplicateTab,
+    RenameTab,
+    LockTab,
+    /// Locked, but other folders may be shown in it.
+    LockTabLoosely,
+    CopyTab,
+    SaveTabs,
+    SaveTabsBoth,
+    LoadTabs,
+    ReplaceTabs,
+    CloseAllTabs,
+    CloseDuplicateTabs,
+    TabList,
+    BackgroundTransfers,
+    MarkAll,
+    /// Marks, and adds up what is in a folder.
+    MarkAndSize,
 }
 
 impl Action {
-    pub const ALL: [Action; 43] = [
+    pub const ALL: [Action; 58] = [
         Action::Open,
         Action::GoParent,
         Action::SwitchPanel,
@@ -106,6 +123,21 @@ impl Action {
         Action::Compare,
         Action::CompareContents,
         Action::Synchronize,
+        Action::DuplicateTab,
+        Action::RenameTab,
+        Action::LockTab,
+        Action::LockTabLoosely,
+        Action::CopyTab,
+        Action::SaveTabs,
+        Action::SaveTabsBoth,
+        Action::LoadTabs,
+        Action::ReplaceTabs,
+        Action::CloseAllTabs,
+        Action::CloseDuplicateTabs,
+        Action::TabList,
+        Action::BackgroundTransfers,
+        Action::MarkAll,
+        Action::MarkAndSize,
     ];
 
     /// The name used in the settings file (`key.<id>=…`).
@@ -167,6 +199,21 @@ impl Action {
             Action::Move => ("move", "Move"),
             Action::NewFolder => ("new_folder", "New folder"),
             Action::Delete => ("delete", "Delete"),
+            Action::DuplicateTab => ("duplicate_tab", "Duplicate this tab"),
+            Action::RenameTab => ("rename_tab", "Rename this tab"),
+            Action::LockTab => ("lock_tab", "Lock this tab"),
+            Action::LockTabLoosely => ("lock_tab_loosely", "Locked, but folder changes allowed"),
+            Action::CopyTab => ("copy_tab", "Copy tab to other panel"),
+            Action::SaveTabs => ("save_tabs", "Save tabs to file"),
+            Action::SaveTabsBoth => ("save_tabs_both", "Save tabs on both sides to file"),
+            Action::LoadTabs => ("load_tabs", "Load tabs from file, keep current"),
+            Action::ReplaceTabs => ("replace_tabs", "Load tabs from file, replace tabs"),
+            Action::CloseAllTabs => ("close_all_tabs", "Close all tabs"),
+            Action::CloseDuplicateTabs => ("close_duplicate_tabs", "Close duplicate tabs"),
+            Action::TabList => ("tab_list", "Show list of all tabs"),
+            Action::BackgroundTransfers => ("background_transfers", "Background transfers"),
+            Action::MarkAll => ("mark_all", "Mark all"),
+            Action::MarkAndSize => ("mark_size", "Mark, with the size of a folder"),
         }
     }
 }
@@ -352,6 +399,8 @@ impl Default for Keymap {
             (Chord::new(0x08), A::GoParent),
             (Chord::new(0x09), A::SwitchPanel),
             (Chord::new(0x2D), A::ToggleMark),
+            (Chord::new(0x20), A::MarkAndSize),
+            (Chord::ctrl(0x41), A::MarkAll),
             (Chord::ctrl(0x52), A::Refresh),
             (Chord::ctrl(0x72), A::SortByName),
             (Chord::ctrl(0x73), A::SortByExtension),
@@ -370,6 +419,9 @@ impl Default for Keymap {
             (Chord::shift(0x6A), A::InvertMarksAll),
             (Chord::ctrl(0x54), A::NewTab),
             (Chord::ctrl(0x57), A::CloseTab),
+            (Chord::ctrl_shift(0x54), A::DuplicateTab),
+            (Chord::ctrl_shift(0x57), A::CloseAllTabs),
+            (Chord::ctrl_shift(0x41), A::TabList),
             (Chord::ctrl(0x09), A::NextTab),
             (Chord::ctrl_shift(0x09), A::PreviousTab),
             (Chord::new(0x72), A::View),

@@ -30,8 +30,22 @@ Ctrl+T                  New tab                                 new_tab
 Ctrl+W                  Close the tab                           close_tab
 Ctrl+Tab                Next tab                                next_tab
 Ctrl+Shift+Tab          Previous tab                            previous_tab
+Ctrl+Shift+T            Copy of the tab, not shown yet          duplicate_tab
+Ctrl+Shift+W            Close all tabs but this and locked ones close_all_tabs
+Ctrl+Shift+A            List of all tabs                        tab_list
+                        Name the tab; empty is the folder's name rename_tab
+                        Lock: other folders open in a new tab   lock_tab
+                        Lock, but allow other folders           lock_tab_loosely
+                        Copy the tab to the other panel         copy_tab
+                        Close tabs that show the same folder    close_duplicate_tabs
+                        Save the tabs to a file                 save_tabs
+                        The same, for both panels               save_tabs_both
+                        Add the tabs saved in a file            load_tabs
+                        Replace the tabs by saved ones          replace_tabs
 
 Insert                  Mark, and go to the next item           toggle_mark
+Space                   The same; adds up the size of a folder  mark_size
+Ctrl+A                  Mark everything                         mark_all
 Num+                    Mark by mask                            mark_mask
 Num-                    Unmark by mask                          unmark_mask
 Num*                    Invert the marks of files               invert_marks
@@ -49,12 +63,13 @@ F3                      View                                    view
 F4                      Edit                                    edit
 F5                      Copy                                    copy
 F6                      Move                                    move
+                        Background transfers                    background_transfers
 F7                      New folder                              new_folder
 F8, Delete              Move to the Recycle Bin                 delete
 Shift+F8, Shift+Delete  Delete permanently                      delete_permanently
 Shift+F6                Rename                                  rename
 Ctrl+M                  Rename many items by rules              multi_rename
-Alt+F5                  Pack into a ZIP archive                 pack
+Alt+F5                  Pack into an archive                    pack
 Alt+F9                  Unpack archives                         unpack
 
 Alt+F7                  Find files                              find_files
@@ -76,6 +91,9 @@ In the panels
 Commands work on the marked items, or on the one under the cursor when
 nothing is marked.
 
+Choosing a drive that the other panel shows opens the folder it shows there;
+choosing it again goes to the root.
+
 With the mouse in the panels
   Click, double click                     Move the cursor; open
   Two slow clicks on a name               Rename it in place
@@ -83,6 +101,13 @@ With the mouse in the panels
   Hold the right button                   Explorer's menu for that item, or for
                                           the marked ones if it is one of them
   Right click below the last item         Explorer's menu for the folder
+  Right click on a tab                    The menu for that tab
+  Click on the tab that is shown          Back to its folder, if it is locked
+                                          and others are allowed. Shown again
+                                          later it is there, too. * is a locked
+                                          tab
+  Drag the gap between the panels         Share the width; a right click offers
+                                          20/80 to 80/20
 
 In the viewer (F3)
   H or 3, 1       Hexadecimal, text
@@ -92,6 +117,18 @@ In the viewer (F3)
   F3, Shift+F3    Next, previous match
   Esc             Stop the search; close
 
+In the window for copying and moving
+  Enter           Start
+  F2              Start when the transfers before this one have ended
+  F7              Add a new folder to the path
+  F8              Choose a type of files
+  Alt+A           Show or hide the advanced options
+
+In the window for packing
+  The name of the archive decides the format: .zip, .7z, .rar, .tar, .tgz
+  or .gz. Files can be added later only to ZIP archives. RAR needs WinRAR
+  (winrar= in the settings file); .gz holds a single file.
+
 In the windows for finding, renaming and synchronizing
   Alt+letter      The field or button with that letter underlined
   Enter           Start; in the list of found files, go to the file
@@ -99,6 +136,12 @@ In the windows for finding, renaming and synchronizing
   Shift+F3        View the right one of the two files (synchronizing)
   F4              Edit the selected file (finding)
   Del, Ctrl+A     Propose to delete, select all (synchronizing)
+  Click on the sign between the two sides
+                  The next thing that can be done with it (synchronizing)
+  Right click     What can be done with the selected rows (synchronizing)
+  F2              Saved settings (renaming)
+  Click on a column header
+                  Sort by it; the counter follows (renaming)
   Esc             Stop what is running; close
 
 
@@ -111,9 +154,15 @@ MASKS
 
 RULES FOR RENAMING MANY ITEMS (Ctrl+M)
 
-  [N] [E] [P]     Name, extension, name of the parent folder
-  [N2-5]          Characters 2 to 5 of the name
+  [N] [E] [A]     Name, extension, both
+  [P] [G]         Parent folder, the folder above it
+  [N2-5]          Characters 2 to 5 of the name; [N2,5] five from the second,
+                  [N-3-] the last three
   [C]             Counter; [C:3] with three digits, [C10+5:3] from 10 in
                   steps of 5
-  [Y] [M] [D]     Year, month and day of the last change
+  [YMD] [hms]     Date and time of the last change; [Y] [M] and so on alone
+  [U] [L] [n]     From here on capitals, small letters, as it was
+  1x              Replace only the first place that is found
+  a|b             Several texts to search for, and as many to replace them with
+  ?               The button in the window that lists all the others
   [[ ]]           The brackets themselves

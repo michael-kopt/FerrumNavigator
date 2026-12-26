@@ -1,30 +1,36 @@
 //! Multi-rename: from rules to proposed names, and whether they can be used.
 //! Nothing here writes to the disk; `rename_job` does the renaming.
 //!
-//! A new name is made in three steps: the two masks, search and replace over
-//! the whole name with its extension, then the change of case.
-//!
-//! Mask grammar:
+//! A new name is made in three steps: the two masks, search and replace,
+//! then the change of case. The masks are those of Total Commander:
 //!
 //! ```text
-//! mask        = { text | "[[" | "]]" | "[" placeholder "]" }
-//! placeholder = ( "N" | "E" | "P" ) [ range ]   name, extension, parent folder
-//!             | "C" [ start ] [ "+" step ] [ ":" width ]   counter
-//!             | "Y" | "M" | "D"                 modified: 2026, 01, 31
-//! range       = from [ "-" [ to ] ]             characters, counted from 1
+//! mask        = { text | "[[" | "]]" | "[[]" | "[]]" | "[" placeholder "]" }
+//! placeholder = ( "N" | "E" | "A" | "P" | "G" ) [ range ]
+//!                              name, extension, both, parent folder, its parent
+//!             | range          of the whole path
+//!             | "C" [ start ] [ "+" step ] [ ":" digits ]   counter
+//!             | "S"            size in bytes
+//!             | "d" | "t"      date and time as Windows shows them
+//!             | { "Y" | "y" | "M" | "D" | "h" | "m" | "s" }   2026 26 01 31 ...
+//!             | "U" | "L" | "F" | "f" | "n"   case of all that follows
+//!             | "%" name "%"   environment variable
+//! range       = position [ "-" [ position ] | "," count ]
+//! position    = number         characters, counted from 1
+//!             | "-" number     counted from the end
 //! ```
 //!
 //! `[N2]` is the second character, `[N2-5]` the second to the fifth, `[N2-]`
-//! all from the second on; positions past the end give nothing. Letters may
-//! be small. Anything else in brackets, and a bracket without its partner,
-//! is an error rather than text.
+//! all from the second on, `[N2,5]` five from the second on and `[N-3-]` the
+//! last three; positions past the end give nothing. Anything else in
+//! brackets, and a bracket without its partner, is an error rather than text.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use regex::{NoExpand, Regex, RegexBuilder};
+use regex::{Captures, NoExpand, Regex, RegexBuilder};
 
 use crate::fileops::name_problem;
 use crate::job::FileOps;
@@ -39,16 +45,48 @@ pub enum Case {
     First,
     /// `Holiday Photo.jpg`
     Words,
+    /// `Photos of the Holiday.jpg`
+    Titles,
 }
 
 impl Case {
-    pub const ALL: [Case; 5] = [
+    pub const ALL: [Case; 6] = [
         Case::Keep,
         Case::Lower,
         Case::Upper,
         Case::First,
         Case::Words,
+        Case::Titles,
     ];
+}
+
+/// Small in English titles, unless they are the first or last word.
+const SMALL_WORDS: [&str; 24] = [
+    "a", "an", "and", "as", "at", "but", "by", "for", "from", "if", "in", "into", "nor", "of",
+    "off", "on", "onto", "or", "over", "so", "the", "to", "up", "with",
+];
+
+/// What `[C]` counts with where it does not say so itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counter {
+    pub start: u64,
+    pub step: u64,
+    /// At least this many, 1 to [`Counter::MOST_DIGITS`].
+    pub digits: usize,
+}
+
+impl Counter {
+    pub const MOST_DIGITS: usize = 20;
+}
+
+impl Default for Counter {
+    fn default() -> Self {
+        Self {
+            start: 1,
+            step: 1,
+            digits: 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,13 +95,21 @@ pub struct Rules {
     pub name: String,
     /// Mask for the extension, without the dot.
     pub extension: String,
-    /// Nothing is replaced when empty.
+    /// Nothing is replaced when empty. Without `regex` several texts can
+    /// stand between `|`, each with its replacement in `replace`.
     pub find: String,
     /// With `regex`, `$1` stands for the first group.
     pub replace: String,
     pub regex: bool,
     pub match_case: bool,
+    /// Only the first place found.
+    pub once: bool,
+    /// The extension stays as its mask made it.
+    pub name_only: bool,
+    /// With `regex`: `replace` is all of the new name, where it was found.
+    pub substitute: bool,
     pub case: Case,
+    pub counter: Counter,
 }
 
 impl Default for Rules {
@@ -75,7 +121,11 @@ impl Default for Rules {
             replace: String::new(),
             regex: false,
             match_case: false,
+            once: false,
+            name_only: false,
+            substitute: false,
             case: Case::Keep,
+            counter: Counter::default(),
         }
     }
 }
@@ -94,11 +144,25 @@ impl Preset {
         let r = &self.rules;
         let clean = |text: &str| text.replace(['\t', '\r', '\n'], " ");
         let mut options = format!("case{}", r.case as usize);
-        if r.regex {
-            options.push_str(" regex");
+        for (on, name) in [
+            (r.regex, "regex"),
+            (r.match_case, "match_case"),
+            (r.once, "once"),
+            (r.name_only, "name_only"),
+            (r.substitute, "substitute"),
+        ] {
+            if on {
+                options.push(' ');
+                options.push_str(name);
+            }
         }
-        if r.match_case {
-            options.push_str(" match_case");
+        if r.counter != Counter::default() {
+            let Counter {
+                start,
+                step,
+                digits,
+            } = r.counter;
+            options.push_str(&format!(" counter={start}+{step}:{digits}"));
         }
         [
             clean(self.name.trim()),
@@ -123,6 +187,9 @@ impl Preset {
         let case = Case::ALL
             .into_iter()
             .find(|c| has(&format!("case{}", *c as usize)))?;
+        let counter = options
+            .split(' ')
+            .find_map(|o| counter(o.strip_prefix("counter=")?, Counter::default()));
         Some(Preset {
             name: name.trim().to_owned(),
             rules: Rules {
@@ -132,7 +199,11 @@ impl Preset {
                 replace: replace.to_owned(),
                 regex: has("regex"),
                 match_case: has("match_case"),
+                once: has("once"),
+                name_only: has("name_only"),
+                substitute: has("substitute"),
                 case,
+                counter: counter.unwrap_or_default(),
             },
         })
     }
@@ -143,6 +214,7 @@ impl Preset {
 pub struct Item {
     pub path: PathBuf,
     pub is_folder: bool,
+    pub size: u64,
     pub modified: Option<SystemTime>,
 }
 
@@ -155,39 +227,164 @@ impl Item {
     pub fn name(&self) -> Option<&str> {
         self.path.file_name()?.to_str()
     }
+
+    /// The name in its two parts, for showing.
+    pub fn parts(&self) -> (String, String) {
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        let (stem, extension) = split(&name, self.is_folder);
+        (stem.to_owned(), extension.to_owned())
+    }
+
+    /// The text a [`Field`] stands for.
+    pub fn field(&self, field: Field) -> String {
+        let folder = |path: Option<&Path>| {
+            let name = path.and_then(Path::file_name).unwrap_or_default();
+            name.to_string_lossy().into_owned()
+        };
+        match field {
+            Field::Name => self.parts().0,
+            Field::Extension => self.parts().1,
+            Field::Both => folder(Some(&self.path)),
+            Field::Parent => folder(Some(self.folder())),
+            Field::Grandparent => folder(self.folder().parent()),
+            Field::Path => self.path.to_string_lossy().into_owned(),
+        }
+    }
 }
 
-/// Year, month and day of a time where the user is.
-pub type LocalDate<'a> = &'a dyn Fn(SystemTime) -> Option<(i32, u32, u32)>;
+/// How the user's part of the world tells the time.
+#[derive(Clone, Copy)]
+pub struct Clock<'a> {
+    /// Year, month, day, hour, minute and second.
+    pub parts: &'a dyn Fn(SystemTime) -> Option<[u16; 6]>,
+    /// Date and time in the format of the country.
+    pub date: &'a dyn Fn(SystemTime) -> Option<String>,
+    pub time: &'a dyn Fn(SystemTime) -> Option<String>,
+}
 
+impl std::fmt::Debug for Clock<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Clock").finish_non_exhaustive()
+    }
+}
+
+/// Something of an item of which a range can be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Name,
+    Extension,
+    /// Name and extension.
+    Both,
+    Parent,
+    Grandparent,
+    /// Everything, from the drive on.
+    Path,
+}
+
+impl Field {
+    /// What stands before the range in a placeholder.
+    pub fn letter(self) -> &'static str {
+        match self {
+            Field::Name => "N",
+            Field::Extension => "E",
+            Field::Both => "A",
+            Field::Parent => "P",
+            Field::Grandparent => "G",
+            Field::Path => "",
+        }
+    }
+}
+
+/// Characters counted from 1, or from the end with -1 for the last one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Range {
+    from: i64,
+    to: To,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum To {
+    /// Only the character `from`.
+    Same,
+    End,
+    At(i64),
+    Count(usize),
+}
+
+const ALL: Range = Range {
+    from: 1,
+    to: To::End,
+};
+
+/// The range of characters `from..to` (counted from 0) in a text of `len`,
+/// as it is written in a placeholder. `None` when it is empty.
+pub fn range_text(
     from: usize,
-    to: Option<usize>,
+    to: usize,
+    len: usize,
+    first_from_end: bool,
+    last_from_end: bool,
+    with_length: bool,
+) -> Option<String> {
+    if from >= to || to > len {
+        return None;
+    }
+    let first = if first_from_end {
+        format!("-{}", len - from)
+    } else {
+        (from + 1).to_string()
+    };
+    Some(if with_length {
+        format!("{first},{}", to - from)
+    } else if last_from_end && to == len {
+        format!("{first}-")
+    } else if last_from_end && first_from_end {
+        format!("{first}-{}", len - to + 1)
+    } else if last_from_end {
+        format!("{first}--{}", len - to + 1)
+    } else if first_from_end {
+        // Two different ends: only the length says it.
+        format!("{first},{}", to - from)
+    } else {
+        format!("{first}-{to}")
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clocked {
+    Year,
+    ShortYear,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {
     Text(String),
-    Name(Range),
-    Extension(Range),
-    Parent(Range),
-    Counter { start: u64, step: u64, width: usize },
-    Year,
-    Month,
-    Day,
+    Field(Field, Range),
+    Counter(Counter),
+    Size,
+    Date,
+    Time,
+    Clock(Clocked),
+    /// For all that comes after it.
+    Case(Case),
 }
 
-fn parse_mask(mask: &str) -> Result<Vec<Part>, String> {
+fn parse_mask(mask: &str, defaults: Counter) -> Result<Vec<Part>, String> {
     let mut parts = Vec::new();
     let mut text = String::new();
     let mut rest = mask;
     while let Some(c) = rest.chars().next() {
-        if let Some(after) = rest.strip_prefix("[[") {
-            text.push('[');
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("]]") {
-            text.push(']');
+        let bracket = [("[[]]", "[]"), ("[[]", "["), ("[]]", "]")]
+            .into_iter()
+            .chain([("[[", "["), ("]]", "]")])
+            .find_map(|(typed, meant)| Some((rest.strip_prefix(typed)?, meant)));
+        if let Some((after, meant)) = bracket {
+            text.push_str(meant);
             rest = after;
         } else if c == ']' {
             return Err("\"]\" without \"[\". Type ]] for a bracket".to_owned());
@@ -195,12 +392,20 @@ fn parse_mask(mask: &str) -> Result<Vec<Part>, String> {
             let Some((inside, after)) = rest[1..].split_once(']') else {
                 return Err("\"[\" without \"]\". Type [[ for a bracket".to_owned());
             };
-            if !text.is_empty() {
-                parts.push(Part::Text(std::mem::take(&mut text)));
+            if let Some(name) = variable(inside) {
+                text.push_str(
+                    &std::env::var(name)
+                        .map_err(|_| format!("There is no environment variable {name}"))?,
+                );
+            } else {
+                if !text.is_empty() {
+                    parts.push(Part::Text(std::mem::take(&mut text)));
+                }
+                parts.extend(
+                    placeholder(inside, defaults)
+                        .ok_or_else(|| format!("[{inside}] is not a placeholder"))?,
+                );
             }
-            parts.push(
-                placeholder(inside).ok_or_else(|| format!("[{inside}] is not a placeholder"))?,
-            );
             rest = after;
         } else {
             text.push(c);
@@ -213,34 +418,83 @@ fn parse_mask(mask: &str) -> Result<Vec<Part>, String> {
     Ok(parts)
 }
 
-fn placeholder(text: &str) -> Option<Part> {
-    let kind = text.chars().next()?.to_ascii_uppercase();
-    let rest = &text[text.chars().next()?.len_utf8()..];
-    match kind {
-        'N' => Some(Part::Name(range(rest)?)),
-        'E' => Some(Part::Extension(range(rest)?)),
-        'P' => Some(Part::Parent(range(rest)?)),
-        'C' => {
-            let (rest, width) = match rest.split_once(':') {
-                Some((rest, width)) => (rest, number(width).filter(|w| (1..=20).contains(w))?),
-                None => (rest, 1),
-            };
-            let (start, step) = match rest.split_once('+') {
-                Some((start, step)) => (start, number(step)?),
-                None => (rest, 1),
-            };
-            let start = if start.is_empty() { 1 } else { number(start)? };
-            Some(Part::Counter {
-                start,
-                step,
-                width: width as usize,
-            })
-        }
-        'Y' if rest.is_empty() => Some(Part::Year),
-        'M' if rest.is_empty() => Some(Part::Month),
-        'D' if rest.is_empty() => Some(Part::Day),
-        _ => None,
+fn variable(text: &str) -> Option<&str> {
+    let name = text.strip_prefix('%')?.strip_suffix('%')?;
+    // Others would make `var` panic.
+    (!name.is_empty() && !name.contains(['=', '\0'])).then_some(name)
+}
+
+fn placeholder(text: &str, defaults: Counter) -> Option<Vec<Part>> {
+    let first = text.chars().next()?;
+    let rest = &text[first.len_utf8()..];
+    let field = |field| Some(vec![Part::Field(field, range(rest)?)]);
+    match first {
+        '0'..='9' | '-' => return Some(vec![Part::Field(Field::Path, range(text)?)]),
+        'N' => return field(Field::Name),
+        'n' if !rest.is_empty() => return field(Field::Name),
+        'E' | 'e' => return field(Field::Extension),
+        'A' | 'a' => return field(Field::Both),
+        'P' | 'p' => return field(Field::Parent),
+        'G' | 'g' => return field(Field::Grandparent),
+        'C' | 'c' => return Some(vec![Part::Counter(counter(rest, defaults)?)]),
+        _ => {}
     }
+    let single = match text {
+        "S" => Some(Part::Size),
+        "d" => Some(Part::Date),
+        "t" => Some(Part::Time),
+        "U" => Some(Part::Case(Case::Upper)),
+        "L" => Some(Part::Case(Case::Lower)),
+        "F" => Some(Part::Case(Case::Words)),
+        "f" => Some(Part::Case(Case::Titles)),
+        "n" => Some(Part::Case(Case::Keep)),
+        // A folder's name is never cut at a dot, so there is nothing to do.
+        "I" => return Some(Vec::new()),
+        _ => None,
+    };
+    if let Some(part) = single {
+        return Some(vec![part]);
+    }
+    text.chars()
+        .map(|c| {
+            Some(Part::Clock(match c {
+                'Y' => Clocked::Year,
+                'y' => Clocked::ShortYear,
+                'M' => Clocked::Month,
+                'D' => Clocked::Day,
+                'h' => Clocked::Hour,
+                'm' => Clocked::Minute,
+                's' => Clocked::Second,
+                _ => return None,
+            }))
+        })
+        .collect()
+}
+
+/// `[ start ] [ "+" step ] [ ":" digits ]`
+fn counter(text: &str, defaults: Counter) -> Option<Counter> {
+    let (rest, digits) = match text.split_once(':') {
+        Some((rest, digits)) => {
+            let most = Counter::MOST_DIGITS as u64;
+            let digits = number(digits).filter(|d| (1..=most).contains(d))?;
+            (rest, digits as usize)
+        }
+        None => (text, defaults.digits),
+    };
+    let (start, step) = match rest.split_once('+') {
+        Some((start, step)) => (start, number(step)?),
+        None => (rest, defaults.step),
+    };
+    let start = if start.is_empty() {
+        defaults.start
+    } else {
+        number(start)?
+    };
+    Some(Counter {
+        start,
+        step,
+        digits,
+    })
 }
 
 fn number(text: &str) -> Option<u64> {
@@ -250,20 +504,62 @@ fn number(text: &str) -> Option<u64> {
 
 fn range(text: &str) -> Option<Range> {
     if text.is_empty() {
-        return Some(Range { from: 1, to: None });
+        return Some(ALL);
     }
-    let position = |text| number(text).filter(|&n| n > 0).map(|n| n as usize);
-    let (from, to) = match text.split_once('-') {
-        Some((from, "")) => (position(from)?, None),
-        Some((from, to)) => (position(from)?, Some(position(to)?)),
-        None => (position(text)?, Some(position(text)?)),
+    let position = |text: &str| {
+        let position = i64::try_from(number(text)?).ok()?;
+        (position > 0).then_some(position)
     };
-    to.is_none_or(|to| to >= from).then_some(Range { from, to })
+    let (from_end, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (first, rest) = rest.split_at(digits);
+    let first = position(first)?;
+    let to = if rest.is_empty() {
+        To::Same
+    } else if let Some(count) = rest.strip_prefix(',') {
+        To::Count(usize::try_from(position(count)?).ok()?)
+    } else {
+        match rest.strip_prefix('-')? {
+            "" => To::End,
+            // From one end only: `-8-5` is up to the last but four.
+            last => match last.strip_prefix('-') {
+                Some(last) => To::At(-position(last)?),
+                None if from_end => To::At(-position(last)?),
+                None => To::At(position(last)?),
+            },
+        }
+    };
+    let from = if from_end { -first } else { first };
+    let backward = matches!(to, To::At(to) if (to > 0) == (from > 0) && to < from);
+    (!backward).then_some(Range { from, to })
 }
 
 fn cut(text: &str, range: Range) -> String {
-    let count = range.to.map_or(usize::MAX, |to| to - range.from + 1);
-    text.chars().skip(range.from - 1).take(count).collect()
+    if range == ALL {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len() as i64;
+    // Before the first one for a position too far from the end.
+    let index = |position: i64| {
+        if position > 0 {
+            position - 1
+        } else {
+            len + position
+        }
+    };
+    let from = index(range.from);
+    let to = match range.to {
+        To::Same => from + 1,
+        To::End => len,
+        To::At(last) => index(last) + 1,
+        To::Count(count) => from.saturating_add(count as i64),
+    };
+    let (from, to) = (from.clamp(0, len), to.clamp(0, len));
+    chars[from as usize..to.max(from) as usize].iter().collect()
 }
 
 /// Name and extension; a folder's name is all name, as is `.gitignore`.
@@ -276,133 +572,360 @@ fn split(name: &str, is_folder: bool) -> (&str, &str) {
     }
 }
 
+/// What a match is replaced with.
+#[derive(Debug)]
+enum Replacement {
+    /// `$1` stands for a group.
+    Expanded(String),
+    Text(String),
+    /// Each for the group with its number, from 1 on.
+    Each(Vec<String>),
+}
+
+#[derive(Debug)]
+struct Search {
+    find: Regex,
+    with: Replacement,
+    /// At most this many places; 0 for all.
+    limit: usize,
+    substitute: bool,
+}
+
+impl Search {
+    /// `None` when there is nothing to find.
+    fn new(rules: &Rules) -> Result<Option<Self>, String> {
+        if rules.find.is_empty() {
+            return Ok(None);
+        }
+        // No name has a "|" in it.
+        let texts: Vec<&str> = rules.find.split('|').collect();
+        let (pattern, with) = if rules.regex {
+            let with = Replacement::Expanded(rules.replace.clone());
+            (rules.find.clone(), with)
+        } else if texts.len() == 1 {
+            let with = Replacement::Text(rules.replace.clone());
+            (regex::escape(&rules.find), with)
+        } else {
+            let mut new = rules.replace.split('|').map(str::to_owned);
+            let one = !rules.replace.contains('|');
+            // An empty text is nowhere.
+            let pairs: Vec<(String, String)> = texts
+                .into_iter()
+                .map(|text| {
+                    let with = if one {
+                        rules.replace.clone()
+                    } else {
+                        new.next().unwrap_or_default()
+                    };
+                    (text.to_owned(), with)
+                })
+                .filter(|(text, _)| !text.is_empty())
+                .collect();
+            if pairs.is_empty() {
+                return Ok(None);
+            }
+            let groups: Vec<String> = pairs
+                .iter()
+                .map(|(text, _)| format!("({})", regex::escape(text)))
+                .collect();
+            let with = pairs.into_iter().map(|(_, with)| with).collect();
+            (groups.join("|"), Replacement::Each(with))
+        };
+        let built = RegexBuilder::new(&pattern)
+            .case_insensitive(!rules.match_case)
+            .build();
+        let find = built.map_err(|error| {
+            // The last line says what is wrong, the others where.
+            let text = error.to_string();
+            let reason = text.lines().last().unwrap_or_default();
+            format!(
+                "Regular expression: {}",
+                reason.trim_start_matches("error: ")
+            )
+        })?;
+        Ok(Some(Self {
+            find,
+            with,
+            limit: usize::from(rules.once),
+            substitute: rules.regex && rules.substitute,
+        }))
+    }
+
+    fn replace(&self, text: &str) -> String {
+        let (find, limit) = (&self.find, self.limit);
+        match &self.with {
+            Replacement::Expanded(with) if self.substitute => match find.captures(text) {
+                Some(found) => {
+                    let mut new = String::new();
+                    found.expand(with, &mut new);
+                    new
+                }
+                None => text.to_owned(),
+            },
+            Replacement::Expanded(with) => find.replacen(text, limit, with.as_str()).into_owned(),
+            Replacement::Text(with) => find.replacen(text, limit, NoExpand(with)).into_owned(),
+            Replacement::Each(with) => find
+                .replacen(text, limit, |found: &Captures| {
+                    let group = (1..=with.len()).find(|&i| found.get(i).is_some());
+                    group.map_or("", |i| with[i - 1].as_str()).to_owned()
+                })
+                .into_owned(),
+        }
+    }
+}
+
 /// Rules ready for use.
 #[derive(Debug)]
 pub struct Renamer {
     name: Vec<Part>,
     extension: Vec<Part>,
-    find: Option<Regex>,
-    replace: String,
-    expand: bool,
+    search: Option<Search>,
+    name_only: bool,
     case: Case,
 }
 
 impl Renamer {
     pub fn new(rules: &Rules) -> Result<Self, String> {
-        let find = if rules.find.is_empty() {
-            None
-        } else {
-            let pattern = if rules.regex {
-                rules.find.clone()
-            } else {
-                regex::escape(&rules.find)
-            };
-            let built = RegexBuilder::new(&pattern)
-                .case_insensitive(!rules.match_case)
-                .build();
-            Some(built.map_err(|error| {
-                // The last line says what is wrong, the others where.
-                let text = error.to_string();
-                let reason = text.lines().last().unwrap_or_default();
-                format!(
-                    "Regular expression: {}",
-                    reason.trim_start_matches("error: ")
-                )
-            })?)
+        let mask = |text: &str, what: &str| {
+            parse_mask(text, rules.counter).map_err(|e| format!("{what}: {e}"))
         };
         Ok(Self {
-            name: parse_mask(&rules.name).map_err(|e| format!("Name: {e}"))?,
-            extension: parse_mask(&rules.extension).map_err(|e| format!("Extension: {e}"))?,
-            find,
-            replace: rules.replace.clone(),
-            expand: rules.regex,
+            name: mask(&rules.name, "Name")?,
+            extension: mask(&rules.extension, "Extension")?,
+            search: Search::new(rules)?,
+            name_only: rules.name_only,
             case: rules.case,
         })
     }
 
     /// The new name for item number `index`, counted from 0.
-    pub fn propose(&self, item: &Item, index: usize, date: LocalDate) -> Result<String, String> {
-        let old = item
-            .name()
+    pub fn propose(&self, item: &Item, index: usize, clock: Clock) -> Result<String, String> {
+        item.name()
             .ok_or("The present name has characters that are not valid")?;
-        let (stem, extension) = split(old, item.is_folder);
-        let fill = |parts: &[Part]| -> Result<String, String> {
-            let day = || {
-                item.modified
-                    .and_then(date)
-                    .ok_or_else(|| "No modified date".to_owned())
-            };
-            let mut text = String::new();
-            for part in parts {
-                match part {
-                    Part::Text(t) => text.push_str(t),
-                    Part::Name(range) => text.push_str(&cut(stem, *range)),
-                    Part::Extension(range) => text.push_str(&cut(extension, *range)),
-                    Part::Parent(range) => {
-                        let parent = item
-                            .folder()
-                            .file_name()
-                            .ok_or("There is no parent folder name")?;
-                        text.push_str(&cut(&parent.to_string_lossy(), *range));
-                    }
-                    Part::Counter { start, step, width } => {
-                        let value = (index as u64)
-                            .checked_mul(*step)
-                            .and_then(|n| n.checked_add(*start))
-                            .ok_or("The counter is too large")?;
-                        text.push_str(&format!("{value:0width$}"));
-                    }
-                    Part::Year => text.push_str(&format!("{:04}", day()?.0)),
-                    Part::Month => text.push_str(&format!("{:02}", day()?.1)),
-                    Part::Day => text.push_str(&format!("{:02}", day()?.2)),
-                }
-            }
-            Ok(text)
+        let mut new = fill(&self.name, item, index, clock)?;
+        let extension = fill(&self.extension, item, index, clock)?;
+        let replace = |text: String| match &self.search {
+            Some(search) => search.replace(&text),
+            None => text,
         };
-        let mut new = fill(&self.name)?;
-        let new_extension = fill(&self.extension)?;
-        if !new_extension.is_empty() {
-            new.push('.');
-            new.push_str(&new_extension);
+        if self.name_only {
+            new = replace(new);
         }
-        if let Some(find) = &self.find {
-            new = if self.expand {
-                find.replace_all(&new, self.replace.as_str()).into_owned()
-            } else {
-                find.replace_all(&new, NoExpand(&self.replace)).into_owned()
-            };
+        if !extension.is_empty() {
+            new.push('.');
+            new.push_str(&extension);
+        }
+        if !self.name_only {
+            new = replace(new);
         }
         Ok(change_case(&new, item.is_folder, self.case))
     }
 }
 
+/// The text a mask makes for an item.
+fn fill(parts: &[Part], item: &Item, index: usize, clock: Clock) -> Result<String, String> {
+    let modified = || item.modified.ok_or("No modified date");
+    let mut text = String::new();
+    // From where on the text gets `case`.
+    let (mut start, mut case) = (0, Case::Keep);
+    for part in parts {
+        match part {
+            Part::Text(t) => text.push_str(t),
+            Part::Field(field, range) => {
+                let whole = item.field(*field);
+                let missing = whole.is_empty() && matches!(field, Field::Parent);
+                if missing {
+                    return Err("There is no parent folder name".to_owned());
+                }
+                text.push_str(&cut(&whole, *range));
+            }
+            Part::Counter(counter) => {
+                let value = (index as u64)
+                    .checked_mul(counter.step)
+                    .and_then(|n| n.checked_add(counter.start))
+                    .ok_or("The counter is too large")?;
+                text.push_str(&format!("{value:0width$}", width = counter.digits));
+            }
+            Part::Size => text.push_str(&item.size.to_string()),
+            Part::Date | Part::Time => {
+                let show = if *part == Part::Date {
+                    clock.date
+                } else {
+                    clock.time
+                };
+                let shown = show(modified()?).ok_or("No modified date")?;
+                // No name can have the usual separators.
+                text.push_str(&shown.replace(['/', '\\'], "-").replace(':', "."));
+            }
+            Part::Clock(what) => {
+                let [year, month, day, hour, minute, second] =
+                    (clock.parts)(modified()?).ok_or("No modified date")?;
+                text.push_str(&match what {
+                    Clocked::Year => format!("{year:04}"),
+                    Clocked::ShortYear => format!("{:02}", year % 100),
+                    Clocked::Month => format!("{month:02}"),
+                    Clocked::Day => format!("{day:02}"),
+                    Clocked::Hour => format!("{hour:02}"),
+                    Clocked::Minute => format!("{minute:02}"),
+                    Clocked::Second => format!("{second:02}"),
+                });
+            }
+            Part::Case(next) => {
+                apply_case(&mut text, start, case);
+                (start, case) = (text.len(), *next);
+            }
+        }
+    }
+    apply_case(&mut text, start, case);
+    Ok(text)
+}
+
+/// Changes the case of `text` from the byte `start` on.
+fn apply_case(text: &mut String, start: usize, case: Case) {
+    if case == Case::Keep {
+        return;
+    }
+    let tail = text.split_off(start);
+    text.push_str(&match case {
+        Case::Lower => tail.to_lowercase(),
+        Case::Upper => tail.to_uppercase(),
+        _ => {
+            // The rest of a word stays the rest of it.
+            let within = text.chars().next_back().is_some_and(in_word);
+            capitals(&tail, case, !within)
+        }
+    });
+}
+
+fn in_word(c: char) -> bool {
+    // An apostrophe is inside a word: "Don't".
+    c.is_alphanumeric() || c == '\'' || c == '\u{2019}'
+}
+
+/// `text` in small letters with capitals as `case` wants them. `start`:
+/// whether a word can begin right away.
+fn capitals(text: &str, case: Case, mut start: bool) -> String {
+    let mut new = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut first = true;
+    while let Some(c) = rest.chars().next() {
+        if !in_word(c) {
+            new.push(c);
+            rest = &rest[c.len_utf8()..];
+            start |= case != Case::First;
+            continue;
+        }
+        let end = rest.find(|c| !in_word(c)).unwrap_or(rest.len());
+        let word;
+        (word, rest) = rest.split_at(end);
+        let lower = word.to_lowercase();
+        let last = !rest.contains(in_word);
+        let small =
+            case == Case::Titles && !first && !last && SMALL_WORDS.contains(&lower.as_str());
+        for c in lower.chars() {
+            if start && !small && c.is_alphanumeric() {
+                new.extend(c.to_uppercase());
+                start = false;
+            } else {
+                new.push(c);
+            }
+        }
+        first = false;
+    }
+    new
+}
+
 fn change_case(name: &str, is_folder: bool, case: Case) -> String {
-    let words = match case {
+    match case {
         Case::Keep => return name.to_owned(),
         Case::Lower => return name.to_lowercase(),
         Case::Upper => return name.to_uppercase(),
-        Case::First => false,
-        Case::Words => true,
-    };
-    let (stem, extension) = split(name, is_folder);
-    let mut new = String::with_capacity(name.len());
-    let mut start = true;
-    for c in stem.chars() {
-        // An apostrophe is inside a word: "Don't".
-        let inside = c.is_alphanumeric() || c == '\'' || c == '\u{2019}';
-        if start && c.is_alphanumeric() {
-            new.extend(c.to_uppercase());
-            start = false;
-        } else {
-            new.extend(c.to_lowercase());
-            start |= words && !inside;
-        }
+        _ => {}
     }
+    let (stem, extension) = split(name, is_folder);
+    let mut new = capitals(stem, case, true);
     if name.len() > stem.len() {
         new.push('.');
         new.push_str(&extension.to_lowercase());
     }
     new
+}
+
+/// New names from the bytes of a text file, one on each line, for `count`
+/// items.
+pub fn read_names(bytes: &[u8], count: usize) -> Result<Vec<String>, String> {
+    let text = match bytes {
+        [0xFF, 0xFE, rest @ ..] => {
+            let units: Vec<u16> = rest
+                .as_chunks()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            String::from_utf16(&units).ok()
+        }
+        _ => {
+            let rest = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+            String::from_utf8(rest.to_vec()).ok()
+        }
+    };
+    let text = text.ok_or("The file is not text in UTF-8 or UTF-16.")?;
+    let mut names: Vec<String> = text.lines().map(str::to_owned).collect();
+    while names.last().is_some_and(String::is_empty) {
+        names.pop();
+    }
+    if names.len() != count {
+        return Err(format!(
+            "The file must have one name on each line, for {count} items. It has {} lines.",
+            names.len()
+        ));
+    }
+    Ok(names)
+}
+
+/// Texts typed before in the fields of the window, the latest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Typed {
+    pub masks: Vec<String>,
+    pub finds: Vec<String>,
+    pub replaces: Vec<String>,
+}
+
+impl Typed {
+    const REMEMBERED: usize = 20;
+
+    pub fn remember(list: &mut Vec<String>, text: &str) {
+        if text.is_empty() || text.contains(['\r', '\n']) {
+            return;
+        }
+        list.retain(|t| t != text);
+        list.insert(0, text.to_owned());
+        list.truncate(Self::REMEMBERED);
+    }
+
+    pub(crate) fn read(&mut self, key: &str, value: &str) {
+        // In quotes, as a space at an end matters.
+        let text = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+        let list = match key {
+            "mask" => &mut self.masks,
+            "find" => &mut self.finds,
+            "replace" => &mut self.replaces,
+            _ => return,
+        };
+        list.extend(text.filter(|t| !t.is_empty()).map(str::to_owned));
+    }
+
+    pub(crate) fn write(&self, text: &mut String) {
+        for (key, list) in [
+            ("mask", &self.masks),
+            ("find", &self.finds),
+            ("replace", &self.replaces),
+        ] {
+            for typed in list {
+                text.push_str(&format!("rename_typed.{key}=\"{typed}\"\n"));
+            }
+        }
+    }
 }
 
 /// What is in one folder that holds items to rename.
@@ -626,12 +1149,19 @@ mod tests {
         Item {
             path: path.into(),
             is_folder: false,
+            size: 1234,
             modified: Some(SystemTime::UNIX_EPOCH),
         }
     }
 
+    const CLOCK: Clock = Clock {
+        parts: &|_| Some([2026, 1, 9, 17, 5, 30]),
+        date: &|_| Some("9/1/2026".to_owned()),
+        time: &|_| Some("17:05".to_owned()),
+    };
+
     fn new_name(rules: &Rules, path: &str, index: usize) -> Result<String, String> {
-        Renamer::new(rules)?.propose(&item(path), index, &|_| Some((2026, 1, 9)))
+        Renamer::new(rules)?.propose(&item(path), index, CLOCK)
     }
 
     fn masks(name: &str, extension: &str) -> Rules {
@@ -658,9 +1188,29 @@ mod tests {
             ("[C0]", "[E]", "2.txt"),
             ("[Y]-[M]-[D]", "bak", "2026-01-09.bak"),
             ("[[[N]]]", "[E]", "[abcdef].txt"),
+            ("[[][N][]]", "[E]", "[abcdef].txt"),
+            ("[[]]", "[E]", "[].txt"),
+            // As Total Commander has them.
+            ("[N2,3]", "[E-1]", "bcd.t"),
+            ("[N-3-]|[N-3-2]|[N-4,2]", "", "def|de|cd"),
+            ("[N2--2]", "", "bcde"),
+            ("[N-9-]", "", "abcdef"),
+            ("[N-9]x[N5--4]", "", "x"),
+            ("[A]", "", "abcdef.txt"),
+            ("[A5-8]", "", "ef.t"),
+            ("[G]-[P]", "", "my-docs"),
+            ("[2-3]", "", "my"),
+            ("[S]", "", "1234"),
+            ("[YMD]_[hms]", "", "20260109_170530"),
+            ("[y].[D][M]", "", "26.0901"),
+            ("[d] [t]", "", "9-1-2026 17.05"),
+            ("x[U][N1-3][n][N4-]", "", "xABCdef"),
+            ("[N1-2][F][N3-4] the [N5-]", "", "abcd The Ef"),
+            ("[f][N1-2] the [N3-]", "", "Ab the Cdef"),
+            ("[I][N]", "", "abcdef"),
         ];
         for (name, extension, expected) in cases {
-            let made = new_name(&masks(name, extension), "/docs/abcdef.txt", 2);
+            let made = new_name(&masks(name, extension), "/my/docs/abcdef.txt", 2);
             assert_eq!(made.as_deref(), Ok(expected), "{name}");
         }
         assert_eq!(
@@ -676,10 +1226,7 @@ mod tests {
             ..item("/d/v1.2")
         };
         let renamer = Renamer::new(&masks("[N]x", "[E]")).unwrap();
-        assert_eq!(
-            renamer.propose(&folder, 0, &|_| None).as_deref(),
-            Ok("v1.2x")
-        );
+        assert_eq!(renamer.propose(&folder, 0, CLOCK).as_deref(), Ok("v1.2x"));
     }
 
     #[test]
@@ -691,7 +1238,16 @@ mod tests {
             "N]",
             "[N0]",
             "[N5-2]",
-            "[N-2]",
+            "[N-2-5]",
+            "[N-0]",
+            "[N2,]",
+            "[N2,-1]",
+            "[N2---3]",
+            "[YX]",
+            "[%]",
+            "[%%]",
+            "[%NO=NE%]",
+            "[%FERRUM_NOT_SET%]",
             "[Nx]",
             "[C:0]",
             "[C:]",
@@ -702,6 +1258,7 @@ mod tests {
             "[Y4]",
             "[N 2]",
             "[C\u{663}]",
+            "[S2]",
         ] {
             assert!(new_name(&masks(mask, "[E]"), "/d/a", 0).is_err(), "{mask}");
         }
@@ -710,7 +1267,20 @@ mod tests {
             ..item("/d/a")
         };
         let renamer = Renamer::new(&masks("[Y]", "")).unwrap();
-        assert!(renamer.propose(&undated, 0, &|_| None).is_err());
+        assert!(renamer.propose(&undated, 0, CLOCK).is_err());
+        let counter = |start, step, digits, mask: &str| {
+            let rules = Rules {
+                counter: Counter {
+                    start,
+                    step,
+                    digits,
+                },
+                ..masks(mask, "")
+            };
+            new_name(&rules, "/d/a", 2).unwrap()
+        };
+        assert_eq!(counter(5, 10, 3, "[C]"), "025");
+        assert_eq!(counter(5, 10, 3, "[C1]_[C+1]_[C:1]"), "021_007_25");
         let huge = masks("[C18446744073709551615]", "");
         assert!(new_name(&huge, "/d/a", 0).is_ok());
         assert!(new_name(&huge, "/d/a", 1).is_err());
@@ -744,6 +1314,30 @@ mod tests {
             "xx"
         );
         assert!(new_name(&rules("(", "", true, false), "/d/a", 0).is_err());
+        let with = |change: fn(&mut Rules), mut rules: Rules, name: &str| {
+            change(&mut rules);
+            made(&rules, name)
+        };
+        let plain = |find, replace| rules(find, replace, false, false);
+        assert_eq!(
+            with(|r| r.once = true, plain("a", "x"), "banana.ba"),
+            "bxnana.ba"
+        );
+        assert_eq!(
+            with(|r| r.name_only = true, plain("a", "x"), "banana.ba"),
+            "bxnxnx.ba"
+        );
+        assert_eq!(
+            made(&plain("\u{e4}|\u{f6}", "ae|oe"), "\u{f6}\u{e4}"),
+            "oeae"
+        );
+        assert_eq!(made(&plain("a|b|", "_"), "abc"), "__c");
+        assert_eq!(made(&plain("|", "_"), "abc"), "abc");
+        assert_eq!(made(&plain("a|b", "b|a"), "abba"), "baab", "at once");
+        let group = |find| rules(find, "$1", true, false);
+        let whole = |r: &mut Rules| r.substitute = true;
+        assert_eq!(with(whole, group(r"_(\d+)_"), "x_12_y.txt"), "12");
+        assert_eq!(with(whole, group(r"_(\d+)_"), "x.txt"), "x.txt");
         let case = |case, name: &str| {
             made(
                 &Rules {
@@ -764,6 +1358,10 @@ mod tests {
             case(Case::Words, "don't STOP_me-now.JPG"),
             "Don't Stop_Me-Now.jpg"
         );
+        assert_eq!(
+            case(Case::Titles, "the LORD of the rings - what it IS for.TXT"),
+            "The Lord of the Rings - What It Is For.txt"
+        );
     }
 
     #[test]
@@ -777,12 +1375,72 @@ mod tests {
                 replace: " ".into(),
                 regex: true,
                 match_case: true,
-                case: Case::Words,
+                once: true,
+                name_only: true,
+                substitute: true,
+                case: Case::Titles,
+                counter: Counter {
+                    start: 10,
+                    step: 5,
+                    digits: 3,
+                },
             },
         };
         assert_eq!(Preset::parse(&preset.to_line()), Some(preset));
+        // As version 1.0 wrote them.
+        let old = Preset::parse("Old\t[N]\t[E]\ta\tb\tcase4 regex").unwrap();
+        assert_eq!(
+            old.rules,
+            Rules {
+                find: "a".into(),
+                replace: "b".into(),
+                regex: true,
+                case: Case::Words,
+                ..Rules::default()
+            }
+        );
         for bad in ["", "x", "\t[N]\t[E]\t\t\tcase0", "a\t[N]\t[E]\t\t\tcase9"] {
             assert_eq!(Preset::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_are_read_from_text_files() {
+        let names = Ok(vec!["\u{e4} b.txt".to_owned(), " c".to_owned()]);
+        let text = "\u{e4} b.txt\r\n c\n\r\n";
+        assert_eq!(read_names(text.as_bytes(), 2), names);
+        let marked = format!("\u{feff}{text}");
+        assert_eq!(read_names(marked.as_bytes(), 2), names);
+        let wide: Vec<u8> = marked.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(read_names(&wide, 2), names);
+        assert!(
+            read_names(text.as_bytes(), 3)
+                .unwrap_err()
+                .contains("2 lines")
+        );
+        assert!(read_names(b"a\xE4\n", 1).is_err());
+    }
+
+    #[test]
+    fn a_selection_is_written_as_a_range() {
+        let range = |from, to, first, last, length| {
+            range_text(from, to, 6, first, last, length).unwrap_or_default()
+        };
+        assert_eq!(range(0, 5, false, false, false), "1-5");
+        assert_eq!(range(0, 5, false, false, true), "1,5");
+        assert_eq!(range(1, 5, false, true, false), "2--2");
+        assert_eq!(range(1, 6, false, true, false), "2-");
+        assert_eq!(range(3, 5, true, true, false), "-3-2");
+        assert_eq!(range(3, 5, true, false, false), "-3,2");
+        assert_eq!(range(3, 3, false, false, false), "");
+        // Each says what was selected.
+        for (from, to) in [(0, 1), (0, 6), (2, 4), (5, 6), (3, 6)] {
+            for choice in 0..8 {
+                let [first, last, length] = [1, 2, 4].map(|bit| choice & bit != 0);
+                let text = range(from, to, first, last, length);
+                let made = new_name(&masks(&format!("[N{text}]"), ""), "/d/abcdef", 0);
+                assert_eq!(made.as_deref(), Ok(&"abcdef"[from..to]), "{text}");
+            }
         }
     }
 

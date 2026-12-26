@@ -43,8 +43,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
-use crate::panel_view::Palette;
-
 const CLASS: PCWSTR = w!("FerrumViewer");
 const STATUS_CLASS: PCWSTR = w!("msctls_statusbar32");
 const SB_SETPARTS: u32 = 0x0404;
@@ -104,7 +102,6 @@ struct Window {
     hwnd: HWND,
     subject: Subject,
     viewer: RefCell<Viewer<Box<dyn Source>>>,
-    palette: Palette,
     font: Cell<HFONT>,
     char_width: Cell<i32>,
     line_height: Cell<i32>,
@@ -142,12 +139,12 @@ pub fn register_class() -> Result<()> {
 
 /// Opens a viewer for `subject` over the area of `near`. Fails with a readable
 /// message when the file cannot be opened.
-pub fn open(subject: Subject, palette: Palette, near: HWND) -> std::result::Result<(), String> {
+pub fn open(subject: Subject, near: HWND) -> std::result::Result<(), String> {
     let source = subject
         .open()
         .map_err(|error| format!("Cannot view {}:\n{error}", subject.path().display()))?;
     let viewer = Viewer::new(source);
-    create(subject, viewer, palette, near)
+    create(subject, viewer, near)
         .map_err(|error| format!("Cannot open a viewer window:\n{}", error.message()))
 }
 
@@ -161,12 +158,7 @@ pub fn close_all() {
     }
 }
 
-fn create(
-    subject: Subject,
-    viewer: Viewer<Box<dyn Source>>,
-    palette: Palette,
-    near: HWND,
-) -> Result<()> {
+fn create(subject: Subject, viewer: Viewer<Box<dyn Source>>, near: HWND) -> Result<()> {
     // SAFETY: a null module name returns the running executable's handle.
     let instance = unsafe { GetModuleHandleW(None)? };
     let title = HSTRING::from(format!("{} - Viewer", subject.path().display()));
@@ -234,7 +226,6 @@ fn create(
         hwnd,
         subject,
         viewer: RefCell::new(viewer),
-        palette,
         font: Cell::new(HFONT::default()),
         char_width: Cell::new(8),
         line_height: Cell::new(16),
@@ -255,9 +246,9 @@ fn create(
         window.update_font();
         window.layout();
     }
+    crate::skin::dress(hwnd);
     // SAFETY: shows and focuses the new window of this thread.
     unsafe {
-        crate::dark::frame(hwnd, palette.is_dark());
         let _ = ShowWindow(
             hwnd,
             if maximized {
@@ -651,7 +642,7 @@ impl Window {
         };
         let rows = viewer.rows(rows);
         drop(viewer);
-        let palette = self.palette;
+        let palette = crate::skin::palette();
         let x0 = self.scale(MARGIN) - self.hscroll.get() as i32 * self.char_width.get();
         // SAFETY: standard double-buffered painting; every GDI object
         // created here is released before returning.

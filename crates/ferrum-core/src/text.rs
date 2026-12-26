@@ -32,6 +32,29 @@ pub fn human_bytes(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// Megabytes for large totals, so that both of a pair have the same unit:
+/// `543.6 M` of `10,872.8 M`. Smaller totals are in `k`, or `b`.
+pub fn size_beside(bytes: u64, total: u64, separator: &str) -> String {
+    let (unit, name) = match total {
+        0..1024 => return format!("{} b", group_digits(bytes, separator)),
+        1024..0x10_0000 => (1024, "k"),
+        _ => (0x10_0000, "M"),
+    };
+    let tenths = (bytes as f64 * 10.0 / unit as f64).round() as u64;
+    let point = if separator == "." { ',' } else { '.' };
+    let whole = group_digits(tenths / 10, separator);
+    format!("{whole}{point}{} {name}", tenths % 10)
+}
+
+/// `45 s`, `2 m` or `1 h 5 m`.
+pub fn time_left(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} m", (seconds + 30) / 60),
+        _ => format!("{} h {} m", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
 fn counted(count: usize, one: &str, many: &str, separator: &str) -> String {
     let noun = if count == 1 { one } else { many };
     format!("{} {noun}", group_digits(count as u64, separator))
@@ -128,6 +151,20 @@ fn summary(totals: &Totals, folders: bool, separator: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_of_a_pair_share_their_unit() {
+        const M: u64 = 1 << 20;
+        let total = 10_872 * M + 8 * M / 10;
+        assert_eq!(size_beside(total, total, ","), "10,872.8 M");
+        assert_eq!(size_beside(543 * M, total, ","), "543.0 M");
+        assert_eq!(size_beside(0, total, "."), "0,0 M");
+        assert_eq!(size_beside(1536, 4096, ","), "1.5 k");
+        assert_eq!(size_beside(5, 1000, ","), "5 b");
+        assert_eq!(time_left(59), "59 s");
+        assert_eq!(time_left(125), "2 m");
+        assert_eq!(time_left(3900), "1 h 5 m");
+    }
 
     #[test]
     fn groups_digits() {

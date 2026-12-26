@@ -157,6 +157,12 @@ pub trait FileOps: Enumerator {
         keep: Keep,
     ) -> io::Result<Losses>;
 
+    /// Makes a file read-only or not; returns whether it was.
+    fn set_protected(&self, path: &Path, on: bool) -> io::Result<bool> {
+        let _ = (path, on);
+        Ok(false)
+    }
+
     /// Removes a file, also a read-only one.
     fn remove_file(&self, path: &Path) -> io::Result<()>;
 
@@ -188,6 +194,11 @@ pub enum Verify {
 pub struct Options {
     pub verify: Verify,
     pub keep: Keep,
+    /// Files that cannot be opened are left out without asking, and
+    /// reported at the end.
+    pub skip_unreadable: bool,
+    /// Replaces read-only files, too.
+    pub replace_protected: bool,
 }
 
 /// Why a step failed. Its source is untouched and its target unchanged.
@@ -363,9 +374,14 @@ impl Report {
 #[derive(Debug, Clone, Default)]
 pub struct Progress {
     pub steps: usize,
+    /// Files, links and whole renamed folders dealt with, as counted by
+    /// [`Totals::items`].
+    pub items: u64,
     /// Bytes dealt with, including those of skipped files.
     pub bytes: u64,
     pub current: PathBuf,
+    /// Where that goes; empty when it goes nowhere.
+    pub target: PathBuf,
     pub current_bytes: u64,
     pub current_size: u64,
 }
@@ -383,6 +399,10 @@ pub(crate) struct Shared {
     pub cancel: AtomicBool,
     state: Mutex<State>,
     answered: Condvar,
+    /// Quick to look at; `pause` is what counts.
+    paused: AtomicBool,
+    pause: Mutex<bool>,
+    resumed: Condvar,
 }
 
 impl Shared {
@@ -390,8 +410,22 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether to stop. Work asks this between any two pieces, so a paused
+    /// job waits in here. Never call it with the state locked.
     pub fn cancelled(&self) -> bool {
+        if self.paused.load(Ordering::Relaxed) {
+            let mut pause = self.pause.lock().unwrap_or_else(|e| e.into_inner());
+            while *pause && !self.cancel.load(Ordering::Relaxed) {
+                pause = self.resumed.wait(pause).unwrap_or_else(|e| e.into_inner());
+            }
+        }
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn pause(&self, on: bool) {
+        *self.pause.lock().unwrap_or_else(|e| e.into_inner()) = on;
+        self.paused.store(on, Ordering::Relaxed);
+        self.resumed.notify_all();
     }
 
     fn cancel(&self) {
@@ -400,6 +434,9 @@ impl Shared {
         self.cancel.store(true, Ordering::Relaxed);
         drop(state);
         self.answered.notify_all();
+        // Under its lock for the same reason.
+        drop(self.pause.lock().unwrap_or_else(|e| e.into_inner()));
+        self.resumed.notify_all();
     }
 }
 
@@ -488,6 +525,15 @@ impl Job {
         self.shared.cancel();
     }
 
+    /// Halts the job at its next piece of work, or lets it go on.
+    pub fn pause(&self, on: bool) {
+        self.shared.pause(on);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.shared.paused.load(Ordering::Relaxed)
+    }
+
     /// Set once the job has ended.
     pub fn report(&self) -> Option<Report> {
         self.shared.lock().report.clone()
@@ -566,20 +612,15 @@ impl<'a> Runner<'a> {
     fn run(mut self, steps: &[Step], record: Option<&Record>) -> Report {
         self.journal = record.and_then(|r| Journal::create(r, &self.tag, steps.len()).ok());
         let started = Instant::now();
-        let mut bytes = 0;
+        let (mut bytes, mut items) = (0, 0);
         for (index, step) in steps.iter().enumerate() {
-            let (current, size) = match step {
-                Step::CopyFile { source, stamp, .. } => (source, stamp.size),
-                Step::CopyLink { source, .. }
-                | Step::Rename { source, .. }
-                | Step::FinishFolder { source, .. }
-                | Step::RemoveFolder { source } => (source, 0),
-                Step::MakeFolder { target, .. } | Step::Recycle { target, .. } => (target, 0),
-            };
+            let (current, target, size) = step.paths();
             self.shared.lock().progress = Progress {
                 steps: index,
+                items,
                 bytes,
-                current: current.clone(),
+                current: current.to_path_buf(),
+                target: target.to_path_buf(),
                 current_bytes: 0,
                 current_size: size,
             };
@@ -589,8 +630,10 @@ impl<'a> Runner<'a> {
                 break;
             }
             bytes = bytes.saturating_add(size);
+            items += step.items();
             let mut state = self.shared.lock();
             state.progress.steps = index + 1;
+            state.progress.items = items;
             state.progress.bytes = bytes;
             state.progress.current_bytes = 0;
             state.progress.current_size = 0;
@@ -650,6 +693,8 @@ impl<'a> Runner<'a> {
             let error = match self.execute(index, step) {
                 Ok(()) => return true,
                 Err(Halt::Cancelled) => return false,
+                // Stopped meanwhile: no news, and no question.
+                Err(Halt::Failed(_)) if self.shared.cancel.load(Ordering::Relaxed) => return false,
                 Err(Halt::Failed(error)) => error,
             };
             let (source, target) = match step {
@@ -678,15 +723,25 @@ impl<'a> Runner<'a> {
                     self.report.failed.push(failure);
                     self.unmade(step);
                     self.shared.cancel.store(true, Ordering::Relaxed);
+                    self.report.cancelled = true;
                     return true;
                 }
             }
         }
     }
 
+    /// Whether a step failed because its file cannot be opened.
+    fn unreadable(&self, failure: &Failure) -> bool {
+        failure.source.as_ref().is_some_and(|source| {
+            matches!(self.ops.archived(source), Ok(None))
+                && std::fs::symlink_metadata(source).is_ok_and(|m| m.is_file())
+                && File::open(source).is_err()
+        })
+    }
+
     /// Waits for the user's answer to a failure.
     pub fn ask(&mut self, failure: &Failure) -> Answer {
-        if self.skip_all {
+        if self.skip_all || self.options.skip_unreadable && self.unreadable(failure) {
             return Answer::Skip;
         }
         {
@@ -700,7 +755,7 @@ impl<'a> Runner<'a> {
             if let Some(answer) = state.answer.take() {
                 break answer;
             }
-            if self.shared.cancelled() {
+            if self.shared.cancel.load(Ordering::Relaxed) {
                 state.question = None;
                 break Answer::Stop;
             }
@@ -783,9 +838,7 @@ impl<'a> Runner<'a> {
                     }
                 }
                 self.check_target(target, *replace)?;
-                self.ops
-                    .rename(source, target, replace.is_some())
-                    .map_err(taken)?;
+                self.place(source, target, replace.is_some())?;
                 self.report.done.renames += 1;
             }
             Step::FinishFolder { source, target } => {
@@ -896,7 +949,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn keep_on_error(&mut self, source: &Path, removed: Result<(), JobError>) {
+    pub(crate) fn keep_on_error(&mut self, source: &Path, removed: Result<(), JobError>) {
         if let Err(error) = removed {
             let kept = match error {
                 // Someone else removed it: nothing is kept.
@@ -962,6 +1015,17 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
+    /// Renames, also over a read-only file where the options allow it.
+    fn place(&self, source: &Path, target: &Path, replace: bool) -> Result<(), JobError> {
+        let opened =
+            replace && self.options.replace_protected && self.ops.set_protected(target, false)?;
+        let placed = self.ops.rename(source, target, replace).map_err(taken);
+        if placed.is_err() && opened {
+            let _ = self.ops.set_protected(target, true);
+        }
+        placed
+    }
+
     fn copy(
         &mut self,
         index: usize,
@@ -990,9 +1054,7 @@ impl<'a> Runner<'a> {
             .stage(source, &staged, before, remove_source, other.as_deref())
             .and_then(|losses| {
                 self.check_target(target, replace)?;
-                self.ops
-                    .rename(&staged, target, replace.is_some())
-                    .map_err(taken)?;
+                self.place(&staged, target, replace.is_some())?;
                 Ok(losses)
             });
         let losses = match result {
@@ -1332,6 +1394,7 @@ pub(crate) mod tests {
                 links: Links::Keep,
                 unpack: Unpack::No,
                 into: None,
+                only: None,
             })
             .unwrap();
             plan.decide_all(Choice::Overwrite);
@@ -1446,6 +1509,7 @@ pub(crate) mod tests {
                     hard_links: keep,
                     ..Keep::default()
                 },
+                ..Options::default()
             };
             let steps = t.steps(Move, &["twin1", "twin2", "twin3"], false);
             let job = Job::start(steps, Arc::new(ops), options, None, Arc::new(|| {})).unwrap();
@@ -1680,6 +1744,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_paused_job_waits_and_can_be_stopped() {
+        let t = Temp::new("pause", &[("src/a.txt", "a"), ("src/b.txt", "bc")]);
+        for stop in [false, true] {
+            let _ = std::fs::remove_dir_all(t.0.join("dst"));
+            std::fs::create_dir(t.0.join("dst")).unwrap();
+            let (reached, wait) = std::sync::mpsc::channel();
+            let (go, gate) = std::sync::mpsc::channel::<()>();
+            let ends = Mutex::new((reached, gate));
+            let first = AtomicBool::new(true);
+            let slow = ops(move |op, _| {
+                if op == "copy" && first.swap(false, Ordering::Relaxed) {
+                    let ends = ends.lock().unwrap();
+                    ends.0.send(()).unwrap();
+                    ends.1.recv().unwrap();
+                }
+                Ok(())
+            });
+            let steps = t.steps(Copy, &["a.txt", "b.txt"], false);
+            assert_eq!(steps.totals.items(), 2);
+            let quiet: Waker = Arc::new(|| {});
+            let job = Job::start(steps, Arc::new(slow), Options::default(), None, quiet).unwrap();
+            wait.recv().unwrap();
+            job.pause(true);
+            go.send(()).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            assert!(job.paused() && job.report().is_none());
+            assert_eq!(job.progress().items, 0);
+            if stop {
+                job.cancel();
+            } else {
+                job.pause(false);
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let report = loop {
+                if let Some(report) = job.report() {
+                    break report;
+                }
+                assert!(Instant::now() < deadline, "it never ends");
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(report.cancelled, stop);
+            assert_eq!(t.list("dst").len(), if stop { 0 } else { 2 });
+            assert_eq!(job.progress().items, if stop { 0 } else { 2 });
+        }
+    }
+
+    #[test]
     fn cancelling_removes_the_partial_copy_and_ends_a_question() {
         let t = Temp::new("cancel", &[("src/a.txt", "a"), ("src/b.txt", "b")]);
         let (started, wait) = std::sync::mpsc::channel();
@@ -1736,5 +1847,27 @@ pub(crate) mod tests {
         let report = finish(&job);
         assert!(report.cancelled && report.failed.len() == 1 && report.not_run == 1);
         assert_eq!(job.question(), None);
+
+        // An error that comes with the stopping is not worth telling.
+        let (started, wait) = std::sync::mpsc::channel();
+        let started = Mutex::new(started);
+        let release = Arc::new(AtomicBool::new(false));
+        let gate = release.clone();
+        let job = start(ops(move |op, _| {
+            if op != "copied" {
+                return Ok(());
+            }
+            let _ = started.lock().unwrap().send(());
+            while !gate.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(denied())
+        }));
+        wait.recv().unwrap();
+        job.cancel();
+        release.store(true, Ordering::Relaxed);
+        let report = finish(&job);
+        assert!(report.cancelled && report.failed.is_empty());
+        assert!(t.list("dst").is_empty(), "{:?}", t.list("dst"));
     }
 }

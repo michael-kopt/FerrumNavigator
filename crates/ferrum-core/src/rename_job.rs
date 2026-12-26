@@ -134,6 +134,7 @@ impl Work {
                 .map(|r| Item {
                     path: r.to.clone(),
                     is_folder: r.known.is_some_and(|k| k.is_folder),
+                    size: 0,
                     modified: None,
                 })
                 .collect(),
@@ -582,6 +583,7 @@ mod tests {
                 .map(|(old, _)| Item {
                     path: self.at(old),
                     is_folder: self.at(old).is_dir(),
+                    size: 0,
                     modified: None,
                 })
                 .collect();

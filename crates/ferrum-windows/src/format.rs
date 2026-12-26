@@ -61,16 +61,6 @@ pub fn to_clock(time: SystemTime) -> Option<[u16; 6]> {
     Some([t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond])
 }
 
-/// Year, month and day in the user's time zone.
-pub fn local_day(time: SystemTime) -> Option<(i32, u32, u32)> {
-    let local = local_time(time)?;
-    Some((
-        i32::from(local.wYear),
-        u32::from(local.wMonth),
-        u32::from(local.wDay),
-    ))
-}
-
 fn local_time(time: SystemTime) -> Option<SYSTEMTIME> {
     let filetime = system_to_filetime(time)?;
     let mut utc = SYSTEMTIME::default();
@@ -85,39 +75,50 @@ fn local_time(time: SystemTime) -> Option<SYSTEMTIME> {
 
 /// Short date and time in the user's locale and time zone, e.g. `22/12/2026 14:05`.
 pub fn date_time(time: SystemTime) -> String {
-    let Some(local) = local_time(time) else {
+    let (Some(date), Some(clock)) = (short_date(time), short_time(time)) else {
         return String::new();
     };
+    format!("{date} {clock}")
+}
 
-    let mut date = [0u16; 64];
-    let mut clock = [0u16; 32];
-    // SAFETY: `local` is a valid SYSTEMTIME; buffers carry their lengths; null
-    // locale and format mean user defaults.
-    let (date_len, clock_len) = unsafe {
-        (
-            GetDateFormatEx(
-                PCWSTR::null(),
-                DATE_SHORTDATE,
-                Some(&local),
-                PCWSTR::null(),
-                Some(&mut date),
-                PCWSTR::null(),
-            ),
-            GetTimeFormatEx(
-                PCWSTR::null(),
-                TIME_NOSECONDS,
-                Some(&local),
-                PCWSTR::null(),
-                Some(&mut clock),
-            ),
+/// Its first part.
+pub fn short_date(time: SystemTime) -> Option<String> {
+    let local = local_time(time)?;
+    let mut buffer = [0u16; 64];
+    // SAFETY: `local` is a valid SYSTEMTIME; the buffer carries its length;
+    // null locale and format mean user defaults.
+    let len = unsafe {
+        GetDateFormatEx(
+            PCWSTR::null(),
+            DATE_SHORTDATE,
+            Some(&local),
+            PCWSTR::null(),
+            Some(&mut buffer),
+            PCWSTR::null(),
         )
     };
-    let text = |buffer: &[u16], len: i32| {
-        usize::try_from(len)
-            .ok()
-            .filter(|&l| l > 0)
-            .map(|l| String::from_utf16_lossy(&buffer[..l - 1]))
-            .unwrap_or_default()
+    text_of(&buffer, len)
+}
+
+/// Its second part.
+pub fn short_time(time: SystemTime) -> Option<String> {
+    let local = local_time(time)?;
+    let mut buffer = [0u16; 32];
+    // SAFETY: as above.
+    let len = unsafe {
+        GetTimeFormatEx(
+            PCWSTR::null(),
+            TIME_NOSECONDS,
+            Some(&local),
+            PCWSTR::null(),
+            Some(&mut buffer),
+        )
     };
-    format!("{} {}", text(&date, date_len), text(&clock, clock_len))
+    text_of(&buffer, len)
+}
+
+/// `len` counts the zero at the end; 0 is a failure.
+fn text_of(buffer: &[u16], len: i32) -> Option<String> {
+    let len = usize::try_from(len).ok()?.checked_sub(1)?;
+    Some(String::from_utf16_lossy(&buffer[..len]))
 }

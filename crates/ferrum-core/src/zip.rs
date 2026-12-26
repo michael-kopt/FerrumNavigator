@@ -351,6 +351,7 @@ fn read_entry(head: &[u8; 46], text: &[u8], end: &End, local: LocalTime) -> (Str
             hidden: external & 2 != 0,
             system: external & 4 != 0,
             reparse_point: unix_link,
+            archive: external & 0x20 != 0,
         },
         order: None,
     };
@@ -391,6 +392,29 @@ impl Archive {
         local: LocalTime,
         go_on: &mut GoOn,
     ) -> io::Result<Archive> {
+        // "notes.txt.gz" holds "notes.txt"; a name with ".tar" says TAR.
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let inside = crate::archive::stem(&name);
+        let single = inside.len() + 3 == name.len() && name.to_lowercase().ends_with(".gz");
+        Self::open_as(path, local, go_on, single.then_some(Path::new(inside)))
+    }
+
+    /// Opens it whatever its name is; `single` is what to call a compressed
+    /// file without a TAR.
+    pub(crate) fn open_named(
+        path: &Path,
+        local: LocalTime,
+        single: Option<&Path>,
+    ) -> io::Result<Archive> {
+        Self::open_as(path, local, &mut |_| true, single)
+    }
+
+    fn open_as(
+        path: &Path,
+        local: LocalTime,
+        go_on: &mut GoOn,
+        single: Option<&Path>,
+    ) -> io::Result<Archive> {
         let mut file = File::open(path)?;
         let stamp = stamp_of(&file)?;
         let mut archive = Archive {
@@ -406,7 +430,7 @@ impl Archive {
             duplicates: 0,
             packed: None,
         };
-        if archive.open_packed(&mut file, local, go_on)? {
+        if archive.open_packed(&mut file, local, go_on, single)? {
             return Ok(archive);
         }
         read_index(&mut file, stamp.size, &mut |head, text, end| {
@@ -430,6 +454,7 @@ impl Archive {
         file: &mut File,
         local: LocalTime,
         go_on: &mut GoOn,
+        single: Option<&Path>,
     ) -> io::Result<bool> {
         let mut start = [0; 8];
         if self.stamp.size < 8 {
@@ -473,6 +498,24 @@ impl Archive {
             match tar::read_index(own, len, how, go_on, &mut each)? {
                 Some(files) => Files::Tar(files),
                 None if how == Compression::None => return Ok(false),
+                None if single.is_some() => {
+                    file.seek(SeekFrom::Start(0))?;
+                    let files = tar::read_single(file.try_clone()?, len, how, go_on)?;
+                    let seconds = u64::from(u32_at(&start, 4));
+                    each(Item {
+                        name: single
+                            .unwrap_or(Path::new(""))
+                            .to_string_lossy()
+                            .into_owned(),
+                        folder: false,
+                        size: files.first_size(),
+                        modified: (seconds > 0)
+                            .then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)),
+                        attributes: Attributes::default(),
+                        order: 0,
+                    })?;
+                    Files::Tar(files)
+                }
                 None => return Err(io::Error::other("This is not a TAR archive.")),
             }
         };

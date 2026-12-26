@@ -1,0 +1,381 @@
+//! Small helpers of the tool windows: a menu under a button, a window with a
+//! text to read, and the choice of a range of characters.
+
+use std::cell::{Cell, RefCell};
+
+use ferrum_core::rename::range_text;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    EM_GETSEL, EM_SETSEL, LVM_GETCOLUMNWIDTH, LVM_SETCOLUMNWIDTH, WC_BUTTONW, WC_EDITW, WC_STATICW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DLGTEMPLATE, DS_CENTER, DS_SETFONT, DestroyMenu,
+    DialogBoxIndirectParamW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL,
+    ES_READONLY, EndDialog, GWLP_USERDATA, GetClientRect, GetDlgItem, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, HMENU, MF_GRAYED, MF_SEPARATOR, MF_STRING, MapDialogRect,
+    SM_CXVSCROLL, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_STYLE, WM_COMMAND, WM_GETFONT,
+    WM_INITDIALOG, WM_SETFONT, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_HSCROLL, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+};
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::find::{checked, get_text};
+
+const BM_SETCHECK: u32 = 0x00F1;
+const BS_DEFPUSHBUTTON: u32 = 0x0001;
+const BS_AUTOCHECKBOX: u32 = 0x0003;
+const ID_OK: u16 = 1;
+const ID_CANCEL: u16 = 2;
+const ID_TEXT: u16 = 101;
+const ID_RESULT: u16 = 102;
+/// Three of them.
+const ID_CHOICE: u16 = 110;
+
+pub enum MenuItem<'a> {
+    Item(&'a str),
+    /// Cannot be chosen now.
+    Off(&'a str),
+    Line,
+}
+
+/// Shows a menu at a point of the screen and returns the index of what was
+/// chosen. Runs a modal loop: hold no borrows.
+pub fn menu_at(owner: HWND, (x, y): (i32, i32), items: &[MenuItem]) -> Option<usize> {
+    // SAFETY: shows a menu made here, then destroys it; its strings outlive
+    // the calls that copy them.
+    let chosen = unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (index, item) in items.iter().enumerate() {
+            let _ = match item {
+                MenuItem::Item(text) => {
+                    AppendMenuW(menu, MF_STRING, index + 1, &HSTRING::from(*text))
+                }
+                MenuItem::Off(text) => {
+                    AppendMenuW(menu, MF_GRAYED, index + 1, &HSTRING::from(*text))
+                }
+                MenuItem::Line => AppendMenuW(menu, MF_SEPARATOR, 0, None),
+            };
+        }
+        let flags = (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN).0;
+        let chosen = TrackPopupMenuEx(menu, flags, x, y, owner, None).0;
+        let _ = DestroyMenu(menu);
+        chosen
+    };
+    usize::try_from(chosen).ok()?.checked_sub(1)
+}
+
+/// The same under a button.
+pub fn menu_below(owner: HWND, button: HWND, items: &[MenuItem]) -> Option<usize> {
+    let mut at = RECT::default();
+    // SAFETY: an out-parameter for a live control.
+    let _ = unsafe { GetWindowRect(button, &mut at) };
+    menu_at(owner, (at.left, at.bottom), items)
+}
+
+enum Event {
+    Command(u16),
+    Tick,
+}
+
+struct Dialog<'a> {
+    title: &'a str,
+    build: &'a dyn Fn(HWND),
+    on: &'a dyn Fn(HWND, Event),
+}
+
+/// Runs a modal dialog of a size in dialog units. Returns whether it was
+/// left with OK; `on` hears of that first.
+fn run(owner: HWND, size: (i16, i16), dialog: &Dialog) -> bool {
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WINDOW_STYLE((DS_SETFONT | DS_CENTER) as u32);
+    // The template: no menu, the usual class, no title yet, and the font.
+    // The controls are made in WM_INITDIALOG.
+    let mut words: Vec<u16> = Vec::new();
+    for value in [style.0, 0] {
+        words.extend([value as u16, (value >> 16) as u16]);
+    }
+    words.extend([0, 0, 0, size.0 as u16, size.1 as u16, 0, 0, 0, 9]);
+    words.extend("Segoe UI\0".encode_utf16());
+    let template: Vec<u32> = words
+        .chunks(2)
+        .map(|pair| u32::from(pair[0]) | u32::from(*pair.get(1).unwrap_or(&0)) << 16)
+        .collect();
+    // SAFETY: the template is complete and aligned; it and `dialog` outlive
+    // the modal loop, after which nothing refers to them.
+    let result = unsafe {
+        DialogBoxIndirectParamW(
+            GetModuleHandleW(None).ok().map(Into::into),
+            template.as_ptr().cast::<DLGTEMPLATE>(),
+            Some(owner),
+            Some(dialog_proc),
+            LPARAM((&raw const *dialog) as isize),
+        )
+    };
+    result == ID_OK as isize
+}
+
+extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    if msg == WM_INITDIALOG {
+        // SAFETY: stores the pointer that `run` passed, valid until it
+        // returns.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam.0) };
+    }
+    // SAFETY: null before WM_INITDIALOG, then the pointer stored there.
+    let Some(dialog) =
+        (unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Dialog).as_ref() })
+    else {
+        return 0;
+    };
+    match msg {
+        WM_INITDIALOG => {
+            (dialog.build)(hwnd);
+            crate::skin::dress(hwnd);
+            // SAFETY: a title and a timer for this live window.
+            unsafe {
+                let _ = SetWindowTextW(hwnd, &HSTRING::from(dialog.title));
+                SetTimer(Some(hwnd), 1, 100, None);
+            }
+            // The focus was set by `build`.
+            0
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            (dialog.on)(hwnd, Event::Command(id));
+            if matches!(id, ID_OK | ID_CANCEL) {
+                // SAFETY: ends this modal dialog.
+                let _ = unsafe { EndDialog(hwnd, id as isize) };
+            }
+            1
+        }
+        WM_TIMER => {
+            (dialog.on)(hwnd, Event::Tick);
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// Makes a control; the place is left, top, width and height in dialog
+/// units.
+fn child(
+    dialog: HWND,
+    class: PCWSTR,
+    text: &str,
+    style: u32,
+    id: u16,
+    [x, y, width, height]: [i32; 4],
+) {
+    let mut at = RECT {
+        left: x,
+        top: y,
+        right: x + width,
+        bottom: y + height,
+    };
+    // SAFETY: makes a child of the live dialog with its font.
+    unsafe {
+        let _ = MapDialogRect(dialog, &mut at);
+        let edge = if class == WC_EDITW {
+            WS_EX_CLIENTEDGE
+        } else {
+            Default::default()
+        };
+        let made = CreateWindowExW(
+            edge,
+            class,
+            &HSTRING::from(text),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+            at.left,
+            at.top,
+            at.right - at.left,
+            at.bottom - at.top,
+            Some(dialog),
+            Some(HMENU(usize::from(id) as *mut _)),
+            None,
+            None,
+        );
+        if let Ok(made) = made {
+            let font = SendMessageW(dialog, WM_GETFONT, None, None);
+            SendMessageW(made, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
+        }
+    }
+}
+
+fn item(dialog: HWND, id: u16) -> HWND {
+    // SAFETY: looks up a child of a live dialog.
+    unsafe { GetDlgItem(Some(dialog), i32::from(id)) }.unwrap_or_default()
+}
+
+/// A longer text to read, which can be selected and copied.
+pub fn show_text(owner: HWND, title: &str, text: &str) {
+    let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let build = |dialog: HWND| {
+        let read = ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL;
+        let style = read as u32 | (WS_VSCROLL | WS_HSCROLL | WS_TABSTOP).0;
+        child(dialog, WC_EDITW, &text, style, ID_TEXT, [7, 7, 406, 226]);
+        let style = WS_TABSTOP.0 | BS_DEFPUSHBUTTON;
+        child(
+            dialog,
+            WC_BUTTONW,
+            "Close",
+            style,
+            ID_OK,
+            [363, 239, 50, 14],
+        );
+        // SAFETY: focuses a live child.
+        let _ = unsafe { SetFocus(Some(item(dialog, ID_OK))) };
+    };
+    let dialog = Dialog {
+        title,
+        build: &build,
+        on: &|_, _| {},
+    };
+    run(owner, (420, 260), &dialog);
+}
+
+thread_local! {
+    /// The choices made the last time.
+    static CHOICES: Cell<[bool; 3]> = const { Cell::new([false; 3]) };
+}
+
+/// Lets the user select characters in `text`. Returns the range as it is
+/// written in a placeholder.
+pub fn ask_range(owner: HWND, text: &str) -> Option<String> {
+    let answer: RefCell<Option<String>> = RefCell::new(None);
+    let choices = [
+        "Measure &first character from the end",
+        "Measure &last character from the end",
+        "Use [first,l&ength] instead of [first-last]",
+    ];
+    let build = |dialog: HWND| {
+        let label = "&Select the characters to insert:";
+        child(dialog, WC_STATICW, label, 0, 0, [7, 7, 226, 9]);
+        let style = (ES_READONLY | ES_AUTOHSCROLL | ES_NOHIDESEL) as u32 | WS_TABSTOP.0;
+        child(dialog, WC_EDITW, text, style, ID_TEXT, [7, 18, 226, 14]);
+        for (i, (label, on)) in choices.iter().zip(CHOICES.get()).enumerate() {
+            let id = ID_CHOICE + i as u16;
+            let style = WS_TABSTOP.0 | BS_AUTOCHECKBOX;
+            let place = [7, 38 + 13 * i as i32, 226, 11];
+            child(dialog, WC_BUTTONW, label, style, id, place);
+            // SAFETY: ticks a live check box.
+            unsafe {
+                let on = Some(WPARAM(usize::from(on)));
+                SendMessageW(item(dialog, id), BM_SETCHECK, on, None);
+            }
+        }
+        let place = [7, 84, 110, 12];
+        child(dialog, WC_STATICW, "", WS_BORDER.0, ID_RESULT, place);
+        let style = WS_TABSTOP.0;
+        let default = style | BS_DEFPUSHBUTTON;
+        child(dialog, WC_BUTTONW, "OK", default, ID_OK, [129, 83, 50, 14]);
+        child(
+            dialog,
+            WC_BUTTONW,
+            "Cancel",
+            style,
+            ID_CANCEL,
+            [183, 83, 50, 14],
+        );
+        let edit = item(dialog, ID_TEXT);
+        // SAFETY: focuses a live child and selects all of its text.
+        unsafe {
+            let _ = SetFocus(Some(edit));
+            SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    };
+    let on = |dialog: HWND, event: Event| {
+        if matches!(event, Event::Command(ID_CANCEL)) {
+            return;
+        }
+        let choices = [0, 1, 2].map(|i| checked(item(dialog, ID_CHOICE + i)));
+        let range = selected(item(dialog, ID_TEXT), text).and_then(|(from, to)| {
+            let [first, last, length] = choices;
+            range_text(from, to, text.chars().count(), first, last, length)
+        });
+        if matches!(event, Event::Command(ID_OK)) {
+            CHOICES.set(choices);
+            answer.replace(range);
+            return;
+        }
+        let shown = range.as_deref().unwrap_or_default();
+        let result = item(dialog, ID_RESULT);
+        if get_text(result) != shown || range.is_none() {
+            // SAFETY: changes live children.
+            unsafe {
+                let _ = SetWindowTextW(result, &HSTRING::from(shown));
+                let _ = EnableWindow(item(dialog, ID_OK), range.is_some());
+            }
+        }
+    };
+    let dialog = Dialog {
+        title: "Range",
+        build: &build,
+        on: &on,
+    };
+    let ok = run(owner, (240, 104), &dialog);
+    answer.take().filter(|_| ok)
+}
+
+/// The selected characters, counted from 0; the control counts in UTF-16.
+fn selected(edit: HWND, text: &str) -> Option<(usize, usize)> {
+    let (mut from, mut to) = (0u32, 0u32);
+    // SAFETY: asks a live control, with out-parameters that outlive the call.
+    unsafe {
+        SendMessageW(
+            edit,
+            EM_GETSEL,
+            Some(WPARAM((&raw mut from) as usize)),
+            Some(LPARAM((&raw mut to) as isize)),
+        );
+    }
+    let chars = |units: u32| {
+        let mut left = units as usize;
+        text.chars()
+            .take_while(|c| {
+                let fits = left >= c.len_utf16();
+                left = left.saturating_sub(c.len_utf16());
+                fits
+            })
+            .count()
+    };
+    let (from, to) = (chars(from), chars(to));
+    (from < to).then_some((from, to))
+}
+
+/// The edit field in a combo box that has one.
+pub fn edit_of(combo: HWND) -> HWND {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+    // SAFETY: looks for a child of a live control.
+    unsafe { FindWindowExW(Some(combo), None, w!("Edit"), PCWSTR::null()) }.unwrap_or_default()
+}
+
+/// Shares the free width of a list with `count` columns among those in
+/// `wide`, and leaves room for its scroll bar.
+pub fn fill_width(list: HWND, count: usize, wide: &[usize]) {
+    let send = |message, column: usize, value: i32| {
+        // SAFETY: plain messages to a live list.
+        let answer = unsafe {
+            SendMessageW(
+                list,
+                message,
+                Some(WPARAM(column)),
+                Some(LPARAM(value as isize)),
+            )
+        };
+        answer.0 as i32
+    };
+    let mut client = RECT::default();
+    // SAFETY: an out-parameter for a live window.
+    let _ = unsafe { GetClientRect(list, &mut client) };
+    // SAFETY: only reads a metric.
+    let bar = unsafe { GetSystemMetrics(SM_CXVSCROLL) };
+    let used: i32 = (0..count).map(|i| send(LVM_GETCOLUMNWIDTH, i, 0)).sum();
+    let free = (client.right - bar - used) / wide.len().max(1) as i32;
+    if free > 0 {
+        for &column in wide {
+            let width = send(LVM_GETCOLUMNWIDTH, column, 0) + free;
+            send(LVM_SETCOLUMNWIDTH, column, width);
+        }
+    }
+}

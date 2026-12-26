@@ -282,6 +282,7 @@ pub(crate) mod tests {
             links: Links::Keep,
             unpack: Unpack::Contents,
             into: None,
+            only: None,
         };
         let planner = extracting();
         let mut plan = Planner {

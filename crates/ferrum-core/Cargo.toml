@@ -12,7 +12,7 @@ lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", 
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
-sevenz-rust2 = { version = "0.29.0", default-features = false, features = ["bzip2"] }
+sevenz-rust2 = { version = "0.29.0", default-features = false, features = ["bzip2", "compress"] }
 
 [lints]
 workspace = true

@@ -347,7 +347,44 @@ pub(crate) fn read_index(
     Ok(Some(files))
 }
 
+/// The size of a single file that is compressed without a TAR around it,
+/// which is only known at its end.
+pub(crate) fn read_single(
+    file: File,
+    len: u64,
+    how: Compression,
+    go_on: &mut GoOn,
+) -> io::Result<Files> {
+    let done = Arc::new(AtomicU64::new(0));
+    let mut from = how.read(file, done.clone());
+    let mut piece = vec![0; CHUNK];
+    let mut size = 0;
+    loop {
+        let count = from.read(&mut piece)?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        let percent = done.load(Ordering::Relaxed).saturating_mul(100) / len.max(1);
+        if !go_on(percent.min(100) as u8) {
+            return Err(stopped());
+        }
+    }
+    Ok(Files {
+        list: vec![Slot {
+            start: 0,
+            size,
+            plain: true,
+        }],
+        how,
+    })
+}
+
 impl Files {
+    pub fn first_size(&self) -> u64 {
+        self.list.first().map_or(0, |slot| slot.size)
+    }
+
     /// Where a file's contents are in the archive itself.
     pub fn place(&self, order: u32) -> Option<(u64, u64)> {
         let slot = self.list.get(order as usize)?;

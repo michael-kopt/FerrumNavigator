@@ -80,6 +80,7 @@ pub(crate) fn read_index(file: File, each: &mut Each) -> io::Result<Files> {
                 hidden: bits & 2 != 0,
                 system: bits & 4 != 0,
                 reparse_point: bits & 0x400 != 0 || unix & 0xF000 == 0xA000,
+                archive: bits & 0x20 != 0,
             },
             order: order as u32,
         })?;

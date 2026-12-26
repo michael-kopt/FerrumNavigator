@@ -1,6 +1,7 @@
 //! The menu bar and the function-key strip. Both are built from the keymap,
 //! so they always show the shortcut that is in effect.
 
+use ferrum_core::TabLock;
 use ferrum_core::keymap::{Action, Keymap};
 use ferrum_core::settings::ThemeChoice;
 use windows::Win32::Foundation::{HINSTANCE, HWND};
@@ -29,6 +30,9 @@ const CHECK_UPDATES: u16 = 4007;
 const SHOW_UPDATE: u16 = 4008;
 const THEME_LIGHT: u16 = 4009;
 const PROGRAMS_FIRST: u16 = 4010;
+const FULL_NAMES: u16 = 4011;
+const FOLDER_BRACKETS: u16 = 4013;
+const FIT_COLUMNS: u16 = 4012;
 
 /// What a menu item or strip button asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +41,9 @@ pub enum MenuCommand {
     Theme(ThemeChoice),
     ToggleFunctionKeys,
     ToggleProgramsFirst,
+    ToggleFullNames,
+    ToggleFolderBrackets,
+    ToggleFitColumns,
     EditSettings,
     ReloadSettings,
     /// Whether to look for a newer version at each start.
@@ -52,6 +59,9 @@ pub struct MenuState<'a> {
     pub theme: ThemeChoice,
     pub function_keys: bool,
     pub programs_first: bool,
+    pub full_names: bool,
+    pub fit_columns: bool,
+    pub folder_brackets: bool,
     pub update_check: bool,
     /// A newer version, for an item of its own in the bar.
     pub newer: Option<&'a str>,
@@ -64,6 +74,9 @@ pub fn command_for(id: u16) -> Option<MenuCommand> {
         THEME_DARK => Some(MenuCommand::Theme(ThemeChoice::Dark)),
         TOGGLE_FUNCTION_KEYS => Some(MenuCommand::ToggleFunctionKeys),
         PROGRAMS_FIRST => Some(MenuCommand::ToggleProgramsFirst),
+        FULL_NAMES => Some(MenuCommand::ToggleFullNames),
+        FOLDER_BRACKETS => Some(MenuCommand::ToggleFolderBrackets),
+        FIT_COLUMNS => Some(MenuCommand::ToggleFitColumns),
         EDIT_SETTINGS => Some(MenuCommand::EditSettings),
         RELOAD_SETTINGS => Some(MenuCommand::ReloadSettings),
         TOGGLE_UPDATES => Some(MenuCommand::ToggleUpdates),
@@ -94,6 +107,60 @@ enum Item {
     Choice(u16, &'static str, bool),
 }
 
+/// An entry of a popup menu that the caller shows.
+#[derive(Debug)]
+pub struct PopupItem {
+    /// Its shortcut follows a tab character. Empty: a line.
+    pub text: String,
+    pub id: usize,
+    pub checked: bool,
+}
+
+/// The menu of a tab, in the order of Total Commander's.
+pub fn tab_menu(keymap: &Keymap, lock: &TabLock) -> Vec<PopupItem> {
+    use Action as A;
+    let groups: [&[Action]; 4] = [
+        &[A::DuplicateTab, A::RenameTab, A::LockTab, A::LockTabLoosely],
+        &[A::CopyTab],
+        &[A::SaveTabs, A::SaveTabsBoth, A::LoadTabs, A::ReplaceTabs],
+        &[
+            A::CloseTab,
+            A::CloseAllTabs,
+            A::CloseDuplicateTabs,
+            A::TabList,
+        ],
+    ];
+    let mut items = Vec::new();
+    for group in groups {
+        if !items.is_empty() {
+            items.push(PopupItem {
+                text: String::new(),
+                id: 0,
+                checked: false,
+            });
+        }
+        items.extend(group.iter().map(|&action| {
+            let label = match action {
+                A::CloseTab => "Close this tab",
+                _ => action.label(),
+            };
+            PopupItem {
+                text: match shortcut(keymap, action) {
+                    Some(keys) => format!("{label}\t{keys}"),
+                    None => label.to_owned(),
+                },
+                id: usize::from(action_id(action)),
+                checked: match action {
+                    A::LockTab => *lock == TabLock::Folder,
+                    A::LockTabLoosely => matches!(lock, TabLock::Home(_)),
+                    _ => false,
+                },
+            }
+        }));
+    }
+    items
+}
+
 /// The compact menu bar. Menu text shows the effective shortcut after a
 /// tab, so remapped keys are visible where commands are found.
 pub fn build_menu(keymap: &Keymap, state: MenuState) -> Result<HMENU> {
@@ -101,6 +168,9 @@ pub fn build_menu(keymap: &Keymap, state: MenuState) -> Result<HMENU> {
         theme,
         function_keys,
         programs_first,
+        full_names,
+        fit_columns,
+        folder_brackets,
         update_check,
         newer,
     } = state;
@@ -121,6 +191,7 @@ pub fn build_menu(keymap: &Keymap, state: MenuState) -> Result<HMENU> {
                 Do(A::Edit),
                 Do(A::Copy),
                 Do(A::Move),
+                Do(A::BackgroundTransfers),
                 Do(A::Rename),
                 Do(A::MultiRename),
                 Do(A::Pack),
@@ -136,6 +207,8 @@ pub fn build_menu(keymap: &Keymap, state: MenuState) -> Result<HMENU> {
             "&Mark",
             vec![
                 Do(A::ToggleMark),
+                Do(A::MarkAndSize),
+                Do(A::MarkAll),
                 Do(A::MarkByMask),
                 Do(A::UnmarkByMask),
                 Do(A::InvertMarks),
@@ -164,9 +237,25 @@ pub fn build_menu(keymap: &Keymap, state: MenuState) -> Result<HMENU> {
             "&Tabs",
             vec![
                 Do(A::NewTab),
-                Do(A::CloseTab),
                 Do(A::NextTab),
                 Do(A::PreviousTab),
+                Separator,
+                Do(A::DuplicateTab),
+                Do(A::RenameTab),
+                Do(A::LockTab),
+                Do(A::LockTabLoosely),
+                Separator,
+                Do(A::CopyTab),
+                Separator,
+                Do(A::SaveTabs),
+                Do(A::SaveTabsBoth),
+                Do(A::LoadTabs),
+                Do(A::ReplaceTabs),
+                Separator,
+                Do(A::CloseTab),
+                Do(A::CloseAllTabs),
+                Do(A::CloseDuplicateTabs),
+                Do(A::TabList),
             ],
         ),
         (
@@ -177,6 +266,14 @@ pub fn build_menu(keymap: &Keymap, state: MenuState) -> Result<HMENU> {
                 Do(A::SortByModified),
                 Do(A::SortBySize),
                 Choice(PROGRAMS_FIRST, "E&xecutable files on top", programs_first),
+                Separator,
+                Choice(FULL_NAMES, "Extension &next to the name", full_names),
+                Choice(FIT_COLUMNS, "&Autosize columns", fit_columns),
+                Choice(
+                    FOLDER_BRACKETS,
+                    "Square &brackets around folders",
+                    folder_brackets,
+                ),
                 Separator,
                 Do(A::BranchView),
                 Do(A::BranchOptions),
@@ -247,6 +344,11 @@ pub fn build_menu(keymap: &Keymap, state: MenuState) -> Result<HMENU> {
         }
         Ok(bar)
     }
+}
+
+/// The id that opens the list of background transfers.
+pub fn background_id() -> u16 {
+    action_id(Action::BackgroundTransfers)
 }
 
 /// The buttons along the bottom edge, in the classic order.
