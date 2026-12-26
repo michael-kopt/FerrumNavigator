@@ -1318,6 +1318,8 @@ mod tests {
         std::fs::rename(at("t"), at("b.txt")).unwrap();
         std::fs::rename(at("sub/c.txt"), at("sub/d.txt")).unwrap();
         while rx.try_recv().is_ok() {}
+        // Only one signal is sent until the results are taken.
+        nav.drain_results();
         nav.items_renamed(&[
             (at("a.txt"), at("b.txt")),
             (at("b.txt"), at("a.txt")),
