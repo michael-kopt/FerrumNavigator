@@ -38,6 +38,7 @@ use ferrum_core::plan::{
 use ferrum_core::settings::CopySettings;
 use ferrum_core::sync_plan;
 use ferrum_core::text::{group_digits, human_bytes, size_beside, time_left};
+use ferrum_core::tuning;
 use ferrum_core::{Enumerator, Waker, fileops};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -122,12 +123,6 @@ const SS_NOPREFIX: u32 = 0x0080;
 const SS_EDITCONTROL: u32 = 0x2000;
 
 const TICK: usize = 1;
-const TICK_MS: u32 = 100;
-/// Work shorter than this never shows progress.
-const QUIET: Duration = Duration::from_millis(400);
-/// After a question takes the focus, keys meant for the panels are ignored
-/// for this long.
-const GUARD: Duration = Duration::from_millis(600);
 /// Steps of the progress bar.
 const BAR: f64 = 1000.0;
 
@@ -194,28 +189,6 @@ const SAVED_BOXES: [(&str, u16); 7] = [
     ("skip_links", ID_LINKS),
     ("sparse", ID_STORAGE),
     ("hard_links", ID_HARD_LINKS),
-];
-
-/// Offered for "Only files of this type".
-const TYPES: [(&str, &str); 6] = [
-    (
-        "Documents",
-        "*.txt;*.md;*.pdf;*.doc;*.docx;*.odt;*.rtf;*.xls;*.xlsx;*.ods;*.csv;*.ppt;*.pptx",
-    ),
-    (
-        "Pictures",
-        "*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.tif;*.tiff;*.webp;*.heic;*.svg",
-    ),
-    (
-        "Music and video",
-        "*.mp3;*.flac;*.wav;*.m4a;*.ogg;*.mp4;*.mkv;*.avi;*.mov;*.webm",
-    ),
-    (
-        "Archives",
-        "*.zip;*.rar;*.7z;*.tar;*.gz;*.tgz;*.bz2;*.xz;*.zst",
-    ),
-    ("Programs", "*.exe;*.dll;*.msi;*.bat;*.cmd;*.ps1;*.com"),
-    ("All but temporary files", "|*.tmp;*.bak;*.old;~*"),
 ];
 
 const COLUMNS: [(&str, i32); 4] = [
@@ -364,7 +337,12 @@ enum Phase {
     Report,
 }
 
-/// What the window shows. Follows the phase, but waits for `QUIET`.
+/// So many problems are listed in one message.
+fn refusals_shown() -> usize {
+    tuning::numbers().transfer_problems as usize
+}
+
+/// What the window shows. Follows the phase, but waits for `transfer_quiet_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     None,
@@ -547,11 +525,11 @@ pub fn synchronize(main: HWND, owner: HWND, separator: &str, plan: sync_plan::Pl
             return Mail::Ready(Ok((ready.steps, None)));
         }
         let mut lines = String::new();
-        for (path, why) in ready.left_out.iter().take(REFUSALS) {
+        for (path, why) in ready.left_out.iter().take(refusals_shown()) {
             lines.push_str(&format!("\n{}: {why}", path.display()));
         }
-        if ready.left_out.len() > REFUSALS {
-            let more = ready.left_out.len() - REFUSALS;
+        if ready.left_out.len() > refusals_shown() {
+            let more = ready.left_out.len() - refusals_shown();
             lines.push_str(&format!("\nand {more} more"));
         }
         let changed = "changed after the comparison";
@@ -1051,16 +1029,13 @@ fn describe(kind: NodeKind, stamp: plan::Stamp) -> String {
     }
 }
 
-/// How many left out items a question lists.
-const REFUSALS: usize = 8;
-
 fn refusals(refused: &[Refusal]) -> String {
     let mut text = String::new();
-    for refusal in refused.iter().take(REFUSALS) {
+    for refusal in refused.iter().take(refusals_shown()) {
         text.push_str(&format!("\n{}: {}", refusal.path.display(), refusal.reason));
     }
-    if refused.len() > REFUSALS {
-        text.push_str(&format!("\nand {} more", refused.len() - REFUSALS));
+    if refused.len() > refusals_shown() {
+        text.push_str(&format!("\nand {} more", refused.len() - refusals_shown()));
     }
     text
 }
@@ -1069,11 +1044,9 @@ impl Transfer {
     fn handle(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_COMMAND if wparam.0 >> 16 == 0 => {
-                if self
-                    .guard
-                    .get()
-                    .is_none_or(|since| since.elapsed() >= GUARD)
-                {
+                if self.guard.get().is_none_or(|since| {
+                    since.elapsed() >= tuning::ms(tuning::numbers().transfer_guard_ms)
+                }) {
                     self.command((wparam.0 & 0xFFFF) as u16);
                 }
             }
@@ -1579,7 +1552,12 @@ impl Transfer {
         } else {
             self.owner
         };
-        crate::dialogs::ask(owner, ferrum_core::APP_NAME, question, true)
+        crate::dialogs::ask(
+            owner,
+            ferrum_core::APP_NAME,
+            question,
+            crate::dialogs::Weight::Careful,
+        )
     }
 
     /// One more transfer for each further folder marked in the other
@@ -1701,7 +1679,14 @@ impl Transfer {
         self.since.set(Instant::now());
         enable(self.control(ID_OK), false);
         // SAFETY: a timer of this live window; it ends with the window.
-        unsafe { SetTimer(Some(self.hwnd), TICK, TICK_MS, None) };
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                TICK,
+                tuning::numbers().transfer_update_ms as u32,
+                None,
+            )
+        };
         let (target, mailbox) = (self.hwnd.0 as usize, self.mailbox.clone());
         let spawned = std::thread::Builder::new()
             .name("transfer-plan".to_owned())
@@ -2060,7 +2045,7 @@ impl Transfer {
             self.measure();
         }
         if self.page.get() != Page::Progress {
-            if self.since.get().elapsed() < QUIET {
+            if self.since.get().elapsed() < tuning::ms(tuning::numbers().transfer_quiet_ms) {
                 return;
             }
             self.show(Page::Progress);
@@ -2384,7 +2369,7 @@ impl Transfer {
             }
         }
         let own = offered.len();
-        offered.extend(TYPES.map(|(name, mask)| (name.to_owned(), mask.to_owned())));
+        offered.extend(tuning::get().filters.iter().cloned());
         let mut at = RECT::default();
         // SAFETY: shows a menu made here at a live button, then destroys it;
         // its strings outlive the calls.

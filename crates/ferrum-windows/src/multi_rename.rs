@@ -24,7 +24,7 @@ use ferrum_core::rename::{
 };
 use ferrum_core::rename_job::{Outcome, RenameJob, Renamed, Work};
 use ferrum_core::text::group_digits;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, HBRUSH, HFONT, HGDIOBJ, InvalidateRect,
 };
@@ -93,7 +93,6 @@ const SS_CENTERIMAGE: u32 = 0x0200;
 const PROGRESS_TIMER: usize = 1;
 /// With many items the preview waits for a pause in the typing.
 const PREVIEW_TIMER: usize = 2;
-const MANY: usize = 2000;
 
 const ID_RENAME: u16 = 1;
 const ID_CLOSE: u16 = 2;
@@ -891,7 +890,7 @@ impl Window {
     fn changed(&self) {
         self.note.borrow_mut().clear();
         self.given.replace(None);
-        if self.items.borrow().len() > MANY {
+        if self.items.borrow().len() > ferrum_core::tuning::numbers().preview_rows as usize {
             // SAFETY: a timer of this live window.
             unsafe { SetTimer(Some(self.hwnd), PREVIEW_TIMER, 150, None) };
         } else {
@@ -1712,7 +1711,7 @@ impl Window {
             CDDS_ITEMPREPAINT => {
                 let checks = self.checks.borrow();
                 if let Some(Check::Problem(_)) = checks.get(draw.nmcd.dwItemSpec) {
-                    draw.clrText = skin::shaded(COLORREF(0x0000_00C0), COLORREF(0x0080_80FF));
+                    draw.clrText = crate::panel_view::Palette::from_rgb(skin::colors().problem);
                 }
                 CDRF_DODEFAULT
             }

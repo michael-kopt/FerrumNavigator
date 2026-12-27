@@ -93,9 +93,9 @@ fn is_dark() -> bool {
     palette().is_dark()
 }
 
-/// A color for text on the ground of lists, in a lighter version for Dark.
-pub fn shaded(light: COLORREF, dark: COLORREF) -> COLORREF {
-    if is_dark() { dark } else { light }
+/// The colors of the settings file for the theme that is on.
+pub fn colors() -> &'static ferrum_core::tuning::Colors {
+    &ferrum_core::tuning::get().colors[usize::from(is_dark())]
 }
 
 fn brushes() -> Option<(Palette, HBRUSH, HBRUSH)> {
@@ -415,7 +415,7 @@ unsafe extern "system" fn child_proc(
                 let mut area = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut area);
                 let hdc = GetWindowDC(Some(hwnd));
-                let edge = CreateSolidBrush(edge(&palette));
+                let edge = CreateSolidBrush(palette.line);
                 let line = RECT {
                     right: area.right - area.left,
                     bottom: area.bottom - area.top,
@@ -471,20 +471,11 @@ fn paint(hwnd: HWND, draw: impl FnOnce(HDC, RECT)) {
     }
 }
 
-/// Between the ground and the texts.
-fn edge(palette: &Palette) -> COLORREF {
-    if palette.is_dark() {
-        COLORREF(0x0058_5250)
-    } else {
-        COLORREF(0x00B0_B0B0)
-    }
-}
-
 /// The frame around a group with its title, or a line.
 fn draw_frame(hwnd: HWND, hdc: HDC, area: RECT, palette: &Palette, ground: HBRUSH) {
     // SAFETY: draws into the DC of the paint message; the brush is deleted.
     unsafe {
-        let edge = CreateSolidBrush(edge(palette));
+        let edge = CreateSolidBrush(palette.line);
         if kind(hwnd) == Kind::Line {
             FillRect(hdc, &area, edge);
         } else {

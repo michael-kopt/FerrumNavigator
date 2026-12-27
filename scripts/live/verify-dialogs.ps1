@@ -54,7 +54,7 @@ Check 'the question is in the middle of the screen' (Centered $d) (Off $d)
 Picture 'delete'
 [Windows.Forms.Clipboard]::Clear(); Chord @(0x11) 0x43 $d; Check 'Ctrl+C copies it' ([Windows.Forms.Clipboard]::GetText() -match 'Recycle Bin') ([Windows.Forms.Clipboard]::GetText())
 Chord @() 0x1B $d; Check 'Esc is No' (-not (Visible $d) -and [IO.Directory]::Exists("$L\part3")) 'open or gone'
-Chord @(0x10) 0x77; $d = Dialog; Chord @() 0x0D $d; Check 'Enter does not delete for good' (-not (Visible $d) -and [IO.Directory]::Exists("$L\part3")) 'open or gone'
+Chord @(0x10) 0x77; $d = Dialog; Picture 'forever'; Chord @() 0x0D $d; Check 'Enter does not delete for good' (-not (Visible $d) -and [IO.Directory]::Exists("$L\part3")) 'open or gone'
 Chord @(0x10) 0x77; $d = Dialog; $said = [W]::Text([W]::GetDlgItem($d, 0xFFFF)); Chord @() 0x59 $d; Check 'Y does' (WaitFor { -not [IO.Directory]::Exists("$L\part3") }) "question open=$(Visible $d) said='$said' now='$([W]::Text([W]::GetDlgItem((Dialog), 0xFFFF)))' focus=$([W]::Text([W]::Focus($main)))"
 
 # Overwrite all

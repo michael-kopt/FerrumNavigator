@@ -14,8 +14,21 @@ VERSION 1.2 (not released yet)
   - F7 opens a window with the names typed before and a menu of placeholders;
     <1-10>part [C] makes ten folders.
   - "Overwrite all" when files are there already.
-  - Messages and questions have the colors of the program, and the windows for
-    copying, deleting and new folders are in the middle of the screen.
+  - Messages and questions have the colors of the program: orange where a
+    question needs a thought, red where nothing can be undone. They and the
+    windows for copying, deleting and new folders are in the middle of the
+    screen.
+  - Icons can be switched off, or be the original ones of the files, and the
+    colors of file names can be changed (Options > Settings).
+  - Tabs can be moved: drag them, or press Ctrl+Shift+PageUp and
+    Ctrl+Shift+PageDown.
+  - Coming back from an archive or folder no longer shows the top of the list
+    for a moment.
+  - What was fixed in the program is in fn.ini now, each value with a line that
+    explains it: the colors of the themes, times, limits and lists of
+    extensions. The file has sections, and what the program remembers by itself
+    (open tabs, the window, names typed before) is in fn-state.ini beside it.
+  - A lower drive button, and an icon in light blue.
   - The separator between the panels can be locked (Options > Settings >
     Display).
   - The size column shows ? while the size of a folder is added up.

@@ -115,7 +115,7 @@ Quit
 finally { if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() } }
 $ErrorActionPreference = 'Continue'
 if (Test-Path $log) { Copy-Item $log "$TestRoot\out\measure-timing.log" }
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Remove-Item $fx -Recurse -Force
 if ((Test-Path "$TestWork\jobs") -and -not (Get-ChildItem "$TestWork\jobs")) { Remove-Item "$TestWork\jobs" }
 Write-Host "$failures failure(s)"

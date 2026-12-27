@@ -64,8 +64,8 @@ Chord @(0x11, 0x10) 0x54; Wait
 Check 'Ctrl+Shift+T copies the tab and stays' ((Tabs 0) -eq 2 -and (Sel 0) -eq 0) "tabs=$(Tabs 0) sel=$(Sel 0)"
 $r = Rect (Ctl 6 0); Mouse ($r.L + 15) (($r.T + $r.B) / 2); Click1 8
 $items = @(PopupItems)
-Check 'a right click on a tab opens its menu' ((MenuUp) -and $items.Count -eq 16) "$($items -join ' / ')"
-Check 'with the entries of Total Commander' ($items[0] -eq "Duplicate this tab`tCtrl+Shift+T" -and $items[2] -eq 'Lock this tab' -and $items[5] -eq 'Copy tab to other panel' -and $items[12] -eq "Close this tab`tCtrl+W" -and $items[15] -eq "Show list of all tabs`tCtrl+Shift+A") "$($items -join ' / ')"
+Check 'a right click on a tab opens its menu' ((MenuUp) -and $items.Count -eq 18) "$($items -join ' / ')"
+Check 'with the entries of Total Commander' ($items[0] -eq "Duplicate this tab`tCtrl+Shift+T" -and $items[2] -eq 'Lock this tab' -and $items[7] -eq 'Copy tab to other panel' -and $items[14] -eq "Close this tab`tCtrl+W" -and $items[17] -eq "Show list of all tabs`tCtrl+Shift+A") "$($items -join ' / ')"
 Picture 'tabs-menu'
 Press @(0x28, 0x28, 0x28, 0x0D)
 Key @(0x24); Char 'docs'; Key @(0x0D); Wait
@@ -109,6 +109,15 @@ Check 'Ctrl+Shift+A lists the tabs with their folders' ((MenuUp) -and @(PopupIte
 Press @(0x26, 0x0D); Wait
 Check 'and goes to the chosen one' ((Sel 0) -eq 0 -and [W]::Text($pathL) -eq $fx) "sel=$(Sel 0) path='$([W]::Text($pathL))'"
 
+# Moving tabs, with the keyboard and with the mouse
+Chord @(0x11, 0x10) 0x22; Check 'Ctrl+Shift+PageDown moves the tab' ((Sel 0) -eq 1 -and [W]::Text($pathL) -eq $fx) "sel=$(Sel 0)"
+Chord @(0x11, 0x10) 0x21; Chord @(0x11, 0x10) 0x21; Check 'Ctrl+Shift+PageUp moves it back, and not past the first' ((Sel 0) -eq 0 -and (Tabs 0) -eq 3) "sel=$(Sel 0)"
+$r = Rect (Ctl 6 0); $y = ($r.T + $r.B) / 2; Mouse ($r.L + 15) $y; [D]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80
+foreach ($x in 40, 90, 140, 200, 260, 320, 380) { Mouse ($r.L + $x) $y }; $over = Sel 0; [D]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
+Check 'the mouse drags a tab to the end' ($over -eq 2 -and (Sel 0) -eq 2 -and [W]::Text($pathL) -eq $fx -and [W]::Focus($main) -eq $listL) "over=$over sel=$(Sel 0) path='$([W]::Text($pathL))'"
+Picture 'tabs-moved'
+Chord @(0x11, 0x10) 0x21; Chord @(0x11, 0x10) 0x21
+
 # The gap
 $l = Rect $listL; $q = Rect $listR; Mouse (($l.R + $q.L) / 2) (($l.T + $l.B) / 2); Click1 8
 $items = @(PopupItems)
@@ -135,13 +144,13 @@ Choose 4012; $back = 1..4 | ForEach-Object { Width $_ }
 Check 'switched off, the old widths return' ("$back" -eq "$old") "before=$old after=$back"
 Choose 4012; Choose 4011; Choose 4002; Picture 'tabs-dark'; Choose 4009
 Quit
-$saved = Get-Content $env:FERRUM_SETTINGS -Raw
+$saved = (Get-Content $env:FERRUM_SETTINGS -Raw) + (Get-Content ($env:FERRUM_SETTINGS -replace '\.ini$', '-state.ini') -Raw)
 Check 'options, names and locks are saved' ($saved -match 'full_names=1' -and $saved -match 'fit_columns=1' -and $saved -match 'left\.tab_name=Papers & more' -and $saved -match 'left\.tab_lock=folder') $saved
 Launch @(); $listR = Ctl 1 1
 Check 'and used at the next start' ((Tabs 0) -eq 3 -and (Cells 0) -match 'alpha\.txt' -and (Width 2) -lt $old[1]) "tabs=$(Tabs 0) $(Cells 0)"
 Quit
 }
 catch { Check 'the script ran to its end' $false "$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; [D]::mouse_event(20, 0, 0, 0, [UIntPtr]::Zero); if ($p -and -not $p.HasExited) { $p.Kill() } }
-finally { Start-Sleep -Milliseconds 300; Get-ChildItem $fx -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.IsReadOnly = $false }; Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item "$env:FERRUM_SETTINGS*" -Force -ErrorAction SilentlyContinue }
+finally { Start-Sleep -Milliseconds 300; Get-ChildItem $fx -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.IsReadOnly = $false }; Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -Force -ErrorAction SilentlyContinue }
 Write-Host "$failures failure(s)"
 exit [int]($failures -gt 0)

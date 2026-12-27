@@ -80,7 +80,7 @@ pub fn tab_menu(keymap: &Keymap, lock: &TabLock) -> Vec<PopupItem> {
     use Action as A;
     let groups: [&[Action]; 4] = [
         &[A::DuplicateTab, A::RenameTab, A::LockTab, A::LockTabLoosely],
-        &[A::CopyTab],
+        &[A::MoveTabLeft, A::MoveTabRight, A::CopyTab],
         &[A::SaveTabs, A::SaveTabsBoth, A::LoadTabs, A::ReplaceTabs],
         &[
             A::CloseTab,
@@ -206,6 +206,8 @@ pub fn build_menu(keymap: &Keymap, newer: Option<&str>) -> Result<HMENU> {
                 Do(A::LockTab),
                 Do(A::LockTabLoosely),
                 Separator,
+                Do(A::MoveTabLeft),
+                Do(A::MoveTabRight),
                 Do(A::CopyTab),
                 Separator,
                 Do(A::SaveTabs),

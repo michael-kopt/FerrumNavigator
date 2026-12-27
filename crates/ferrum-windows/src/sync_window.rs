@@ -71,6 +71,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
 
 use crate::accessible;
+use crate::dialogs::Weight;
 use crate::dialogs::{self, MenuItem};
 use crate::find::{checked, get_text, set_text};
 use crate::skin;
@@ -140,26 +141,19 @@ const COLUMNS: [(&str, i32, i32); 8] = [
 /// The one with the sign.
 const SIGN: i32 = 3;
 
-/// For the Light theme and for Dark.
-type Shades = [COLORREF; 2];
-const GREEN: Shades = [COLORREF(0x0000_7000), COLORREF(0x005C_D65C)];
-const BLUE: Shades = [COLORREF(0x00D0_3000), COLORREF(0x00FF_B266)];
-const RED: Shades = [COLORREF(0x0000_00C0), COLORREF(0x0080_80FF)];
-const PURPLE: Shades = [COLORREF(0x0090_0090), COLORREF(0x00F0_90F0)];
-const GRAY: Shades = [COLORREF(0x0060_6060), COLORREF(0x00A0_A0A0)];
-
 /// The sign for an action, and the color of its row. Without a color it is
 /// that of the list.
 fn sign(action: Action) -> (&'static str, Option<COLORREF>) {
-    let (sign, shades) = match action {
+    let colors = skin::colors();
+    let (sign, color) = match action {
         Action::Nothing => ("=", None),
-        Action::Copy(1) => ("\u{2192}", Some(GREEN)),
-        Action::Copy(_) => ("\u{2190}", Some(BLUE)),
-        Action::Conflict => ("\u{2260}", Some(RED)),
-        Action::Delete(_) => ("\u{2715}", Some(PURPLE)),
-        Action::Skip => ("\u{2013}", Some(GRAY)),
+        Action::Copy(1) => ("\u{2192}", Some(colors.to_right)),
+        Action::Copy(_) => ("\u{2190}", Some(colors.to_left)),
+        Action::Conflict => ("\u{2260}", Some(colors.problem)),
+        Action::Delete(_) => ("\u{2715}", Some(colors.deleted)),
+        Action::Skip => ("\u{2013}", Some(colors.skipped)),
     };
-    (sign, shades.map(|[light, dark]| skin::shaded(light, dark)))
+    (sign, color.map(crate::panel_view::Palette::from_rgb))
 }
 
 thread_local! {
@@ -1441,8 +1435,12 @@ impl SyncWindow {
             return;
         }
         let question = plan.question(&self.separator);
-        let risky = plan.is_risky();
-        let yes = crate::dialogs::ask(self.hwnd, "Synchronize folders", &question, risky);
+        let weight = if plan.is_risky() {
+            Weight::Careful
+        } else {
+            Weight::Plain
+        };
+        let yes = crate::dialogs::ask(self.hwnd, "Synchronize folders", &question, weight);
         // Meanwhile the window may have been closed with the main window.
         if !yes || OPEN.get().is_none() || self.busy.get() {
             return;

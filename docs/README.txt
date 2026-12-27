@@ -43,25 +43,41 @@ way, make fn.ini there with these two lines before the first start:
     version=1
     end
 
-Up to version 1.1 the file was called settings.ini. The program renames it at
-the first start.
+Up to version 1.1 there was one file, settings.ini. The program takes it over
+at the first start and keeps what is in it.
 
 Beside fn.ini the program keeps
 
-    fn.ini.bak          The settings before the last change
+    fn-state.ini        What it remembers by itself: open tabs, the place of
+                        the window, the widths of columns, names typed before
+    fn.ini.bak and      The files before the last change
+    fn-state.ini.bak
     sync\               What folders had in common when they were last
                         synchronized: names, sizes and dates
     jobs\               A record of each copy, move, pack, rename or
                         synchronization while it runs
 
-Options > Settings has the settings in a window: colors, font and columns, the
-editor for F4, the folder of WinRAR and more. fn.ini is plain text. Options >
-Edit fn.ini opens it, and Options > Reload fn.ini applies the changes. Two
-kinds of lines can only be set there, as often as needed:
+Options > Settings has the common settings in a window: themes, font, icons,
+the colors of file names, the editor for F4, the folder of WinRAR and more.
+fn.ini is plain text and has everything else as well. Options > Edit fn.ini
+opens it, and Options > Reload fn.ini applies the changes. A few things need
+the program to be started again. The file has [Sections] to find things; they
+are only for reading, a line works in any of them.
 
-    color=#c04040 exe bat cmd   The color of names with these extensions, in
-                                place of the one of their type
     key.copy=F5                 Shortcuts, see SHORTCUTS.txt
+    color=#0000e0 #00ffff exe com
+                                The color of names with these extensions, in
+                                the Light theme and in Dark; * is for all
+                                others. The last line with an extension counts.
+    icons=generic               Or none, original, or programs: the original
+                                ones for programs and shortcuts only
+    light.... and dark....      The colors of the two themes
+    hold_ms=500 and more        Times, sizes and limits. Above each one a line
+                                says what it is and what it can be.
+    list.... and icon....       Lists of extensions: programs, files that are
+                                packed already, which icon a file has
+
+Delete a line to have its standard value back.
 
 
 NEW VERSIONS
@@ -81,17 +97,18 @@ fn.ini.
 
 BACKUP
 
-Close the program and copy fn.ini and the folder sync. To restore them,
-put them back while the program is closed. Without the folder sync the next
+Close the program and copy fn.ini, fn-state.ini and the folder sync. To
+restore them, put them back while the program is closed. For the same settings
+on another PC, fn.ini alone is enough. Without the folder sync the next
 synchronization in both directions is like the first one: nothing counts as
 deleted.
 
 
 WHEN SOMETHING GOES WRONG
 
-Settings. A damaged fn.ini is renamed to fn.ini.damaged, and the
-backup is used. To start afresh, close the program and delete fn.ini and
-fn.ini.bak.
+Settings. A damaged fn.ini is renamed to fn.ini.damaged, and the backup is
+used; the same goes for fn-state.ini. To start afresh, close the program and
+delete these files and their backups.
 
 A crash or power failure during a copy. The next start says what was being
 done and how far it got. Nothing is continued or repeated by itself. Files are

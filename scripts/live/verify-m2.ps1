@@ -62,7 +62,8 @@ function Check($name, $ok, $detail) {
 
 # Settings of its own, empty: no saved tabs or window placement.
 $env:FERRUM_SETTINGS = Join-Path $TestWork "ferrum-verify-$PID.ini"
-Remove-Item "$env:FERRUM_SETTINGS*" -ErrorAction SilentlyContinue
+$stateFile = $env:FERRUM_SETTINGS -replace '\.ini$', '-state.ini'
+Remove-Item "$env:FERRUM_SETTINGS*", "$stateFile*" -ErrorAction SilentlyContinue
 # Expanded by the app in the path-edit test.
 $env:FERRUM_TEST_RIGHT = "$TestFixtures\right"
 $p = Start-Process $Exe -ArgumentList "`"$Fixture`"", "`"$TestFixtures\right`"" -PassThru
@@ -256,7 +257,7 @@ Chord @(0x11) 0x54; Chord @(0x11) 0x4C; PathEdit $Fixture 0x0D
 Chord @(0x11) 0x75                                                 # Ctrl+F6: size
 $p.CloseMainWindow() | Out-Null
 if (-not $p.WaitForExit(5000)) { Check 'exits' $false 'still running'; $p.Kill() }
-$saved = Get-Content $env:FERRUM_SETTINGS -Raw -ErrorAction SilentlyContinue
+$saved = Get-Content $stateFile -Raw -ErrorAction SilentlyContinue
 Check 'settings saved on exit' ($saved -match "left\.tab=name asc .*\\a\r?\n" -and $saved -match "left\.tab=size asc " -and $saved -match 'left\.active_tab=1' -and $saved -match "(?m)^end\r?$") "file:`n$saved"
 
 function Launch([string[]]$arguments) {
@@ -300,7 +301,7 @@ function Command([int]$id) { [W]::SendMessage($main, 0x0111, [IntPtr]$id, [IntPt
 function BkColor { [int64][W]::SendMessage($listL, 0x1000, 0, 0) }        # LVM_GETBKCOLOR
 $charcoal = 0x181714; $grey = 0xECECEC
 Set-Content $env:FERRUM_SETTINGS -Value "version=1`nkey.edit_path=Alt+D, Ctrl+L`ncolor=#00a000 rs`nend`n"
-Remove-Item "$($env:FERRUM_SETTINGS).bak" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS).bak", "$stateFile*" -ErrorAction SilentlyContinue
 Launch @("`"$Fixture`"")
 $menu = [W]::GetMenu($main)
 Check 'a menu bar with six menus' ([W]::GetMenuItemCount($menu) -eq 6) "count=$([W]::GetMenuItemCount($menu))"
@@ -359,6 +360,6 @@ if (-not $p.HasExited) { $p.Kill() }
 
 # Let the last instance finish writing its settings before cleaning up.
 Start-Sleep -Milliseconds 1000
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Write-Host "$failures failure(s)"
 exit $failures

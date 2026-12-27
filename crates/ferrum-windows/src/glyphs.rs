@@ -8,7 +8,7 @@
 //!
 //! Thread contract: UI thread only.
 
-use ferrum_core::{FileGroup, IconKind};
+use ferrum_core::{IconKind, tuning};
 
 use crate::panel_view::Palette;
 use windows::Win32::Foundation::{COLORREF, HANDLE};
@@ -76,36 +76,11 @@ pub fn icon_color(kind: IconKind, shade: Shade) -> u32 {
         kind,
         IconKind::Folder | IconKind::Archive | IconKind::DiskImage
     );
-    match (holds_files, shade) {
-        (true, Shade::Light) => 0xD29500,
-        (true, Shade::Dark) => 0xE0B040,
-        (false, Shade::Light) => 0x000000,
-        (false, Shade::Dark) => 0xFFFFFF,
-    }
-}
-
-/// The color (0xRRGGBB) of the names of a group's files. Colors are only cues:
-/// the Ext column names the type, and high contrast uses none of them.
-pub fn name_color(group: FileGroup, shade: Shade) -> u32 {
-    let (light, dark) = match group {
-        FileGroup::Program => (0x0000E0, 0x00FFFF),
-        FileGroup::Archive => (0x386100, 0x93C763),
-        FileGroup::Temporary => (0xA33A3A, 0xFF6464),
-        FileGroup::Text => (0x006400, 0x33BB33),
-        FileGroup::Config => (0x5A5A00, 0xB4B400),
-        FileGroup::Document => (0x8B3A2F, 0xD98880),
-        FileGroup::Table => (0x005FA0, 0x3FA7F0),
-        FileGroup::Reader => (0x860086, 0xD27AD2),
-        FileGroup::Database => (0x7D4A78, 0xC39BC0),
-        FileGroup::Code => (0x00656A, 0x5FB3B3),
-        FileGroup::Audio => (0x8E4000, 0xFF8A1F),
-        FileGroup::Video => (0x6A1FC0, 0xB57CFF),
-        FileGroup::Image => (0x3A5F85, 0x8FB3D9),
-        FileGroup::Other => (0x000000, 0xC8C8C8),
-    };
-    match shade {
-        Shade::Light => light,
-        Shade::Dark => dark,
+    let colors = &tuning::get().colors[shade as usize];
+    if holds_files {
+        colors.icon_folder
+    } else {
+        colors.icon_file
     }
 }
 
@@ -336,6 +311,7 @@ fn premultiplied(rgb: u32, alpha: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrum_core::settings::ExtensionColor;
 
     #[test]
     fn every_kind_has_a_distinct_glyph() {
@@ -368,9 +344,17 @@ mod tests {
         for palette in [Palette::light(), Palette::dark()] {
             let shade = palette.shade.unwrap();
             let ground = rgb(palette.window);
-            for group in FileGroup::ALL {
-                let ratio = contrast(name_color(group, shade), ground);
-                assert!(ratio >= 5.5, "{group:?} on {shade:?}: {ratio:.2}");
+            for color in ExtensionColor::standard() {
+                let of = match shade {
+                    Shade::Light => color.light,
+                    Shade::Dark => color.dark,
+                };
+                let ratio = contrast(of, ground);
+                assert!(
+                    ratio >= 5.5,
+                    "{:?} on {shade:?}: {ratio:.2}",
+                    color.extensions
+                );
             }
             // Solid shapes, read by their form.
             for kind in IconKind::ALL {
@@ -386,10 +370,14 @@ mod tests {
                 (palette.cursor_text, palette.cursor),
                 (palette.bar_active_text, palette.bar_active),
                 (palette.bar_text, palette.bar),
+                (palette.danger, palette.bar),
             ] {
                 let ratio = contrast(rgb(text), rgb(back));
                 assert!(ratio >= 4.5, "{text:?} on {back:?}, {shade:?}: {ratio:.2}");
             }
+            // In bold. Darker it would be brown, not orange.
+            let ratio = contrast(rgb(palette.warning), rgb(palette.bar));
+            assert!(ratio >= 3.3, "warning on {shade:?}: {ratio:.2}");
         }
     }
 

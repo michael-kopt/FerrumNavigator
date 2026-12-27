@@ -38,6 +38,7 @@ pub mod sync_memory;
 pub mod sync_plan;
 mod tar;
 pub mod text;
+pub mod tuning;
 mod unzip;
 pub mod update;
 pub mod viewer;
@@ -45,7 +46,7 @@ pub mod zip;
 
 pub use branch::{BranchOptions, Found, Listing, Scan};
 pub use entry::{Attributes, Entry, EntryKind};
-pub use icon_kind::{FileGroup, IconKind};
+pub use icon_kind::IconKind;
 pub use loader::{DirChange, Enumerator, Side, StdEnumerator, Waker, WatchGuard, Watcher};
 pub use mask::Filter;
 pub use navigator::{Command, Effects, History, Navigator, Place, TabLock, TabTag};

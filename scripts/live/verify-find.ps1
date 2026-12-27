@@ -52,7 +52,7 @@ $big = New-Object byte[] (200KB); [Text.Encoding]::ASCII.GetBytes('needle').Copy
 [IO.File]::WriteAllBytes("$fx\big.bin", $big)
 
 $env:FERRUM_SETTINGS = Join-Path $TestWork "ferrum-find-$PID.ini"
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Invoke-Expression $helpers
 $ErrorActionPreference = 'Stop'
 try {
@@ -210,7 +210,7 @@ Check 'the app is still responsive' ($p.Responding -and -not $p.HasExited) 'not 
 } finally { if ($p -and -not $p.HasExited) { $p.Kill() } }
 $ErrorActionPreference = 'Continue'
 Start-Sleep -Milliseconds 800
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue
 if ((Test-Path "$TestWork\jobs") -and -not (Get-ChildItem "$TestWork\jobs")) { Remove-Item "$TestWork\jobs" }
 Write-Host "$failures failure(s)"

@@ -10,8 +10,6 @@ use std::fmt;
 /// Owner and project on GitHub.
 pub const REPOSITORY: &str = "michael-kopt/FerrumNavigator";
 pub const HOST: &str = "github.com";
-/// A check at the start is due again after this many seconds.
-const PAUSE: u64 = 24 * 60 * 60;
 
 /// Three numbers; anything else is not a published version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,7 +60,7 @@ pub fn page() -> String {
 /// Whether it is time to ask again. Both times are in seconds since 1970.
 pub fn is_due(now: u64, checked: u64) -> bool {
     // A clock that was set back must not stop the checks.
-    now < checked || now - checked >= PAUSE
+    now < checked || now - checked >= crate::tuning::numbers().update_hours * 60 * 60
 }
 
 /// Reads GitHub's answer: its status, and the address it names. `None`

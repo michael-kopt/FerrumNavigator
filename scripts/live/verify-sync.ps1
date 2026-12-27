@@ -129,7 +129,7 @@ Check 'no file was changed' ($before -eq (Prints)) 'changed'
 } catch { Check 'the script ran to its end' $false "$_ at line $($_.InvocationInfo.ScriptLineNumber)" }
 finally { if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() } }
 $ErrorActionPreference = 'Continue'
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Clean
 if (Test-Path "$TestWork\sync") { Remove-Item "$TestWork\sync" -Recurse }
 if ((Test-Path "$TestWork\jobs") -and -not (Get-ChildItem "$TestWork\jobs")) { Remove-Item "$TestWork\jobs" }

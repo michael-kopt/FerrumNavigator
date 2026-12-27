@@ -164,7 +164,7 @@ $viewer = Viewer
 Quit
 Check 'closing the main window closes its viewers' ($p.HasExited -and -not [W]::IsWindowVisible($viewer)) "exited=$($p.HasExited)"
 if (-not $p.HasExited) { $p.Kill() }
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Remove-Item $Fixture -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "$failures failure(s)"
 exit $failures

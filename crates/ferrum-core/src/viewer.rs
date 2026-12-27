@@ -25,7 +25,6 @@ pub const MAX_ROW: usize = 1024;
 pub const HEX_ROW: u64 = 16;
 /// Bytes sampled to guess the encoding.
 const SAMPLE: usize = 64 * 1024;
-const TAB: usize = 8;
 
 /// Random-access bytes.
 pub trait Source {
@@ -426,7 +425,8 @@ impl<S: Source> Document<S> {
             }
             let offset = start + pos as u64;
             if c == '\t' {
-                let width = (TAB - column % TAB).min(columns - column);
+                let tab = crate::tuning::numbers().tab_width as usize;
+                let width = (tab - column % tab).min(columns - column);
                 for _ in 0..width {
                     text.push(' ');
                     cells.push(offset);

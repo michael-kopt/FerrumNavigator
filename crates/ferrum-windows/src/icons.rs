@@ -3,12 +3,12 @@
 //! By default every row gets a generic glyph for its kind (`glyphs.rs`),
 //! like Total Commander's standard icons: no shell call, no third-party icon
 //! or overlay handler loaded into the process, instant for any number of
-//! rows, and sharp at every DPI. `FERRUM_ICONS` picks another mode:
+//! rows, and sharp at every DPI. The setting `icons` picks another mode:
 //!
 //! - `generic` (default): glyphs only.
 //! - `programs`: real shell icons for files that carry their own icon
 //!   (programs, shortcuts, icon files), glyphs for everything else.
-//! - `all`: real shell icons, with overlays, for every entry.
+//! - `original`: real shell icons, with overlays, for every entry.
 //! - `none`: no icons.
 //!
 //! Real icons are looked up by one background thread with its own STA COM
@@ -38,7 +38,9 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBU
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::UI::Controls::{HIMAGELIST, ImageList_Destroy, ImageList_ReplaceIcon};
+use windows::Win32::UI::Controls::{
+    HIMAGELIST, ILC_COLOR32, ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon,
+};
 use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_OVERLAYINDEX, SHGFI_SMALLICON,
     SHGFI_SYSICONINDEX, SHGetFileInfoW,
@@ -48,59 +50,11 @@ use windows::core::PCWSTR;
 
 use crate::glyphs;
 use crate::panel_view::Palette;
+use ferrum_core::settings::Icons;
+use ferrum_core::tuning;
 
 /// Posted to the main window when icon results are waiting.
 pub const WM_APP_ICONS: u32 = WM_APP + 3;
-
-/// Requests waiting beyond this are dropped, oldest first.
-const QUEUE_LIMIT: usize = 1024;
-/// A side's cache is cleared when it grows past this.
-const CACHE_LIMIT: usize = 200_000;
-
-/// Extensions whose files carry their own icon.
-const OWN_ICON: [&str; 12] = [
-    "exe",
-    "lnk",
-    "ico",
-    "url",
-    "cur",
-    "ani",
-    "scr",
-    "cpl",
-    "msc",
-    "appref-ms",
-    "website",
-    "pif",
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IconMode {
-    None,
-    Generic,
-    Programs,
-    All,
-}
-
-impl IconMode {
-    /// Reads `FERRUM_ICONS`; until the options dialog exists this is the
-    /// setting.
-    pub fn from_env() -> Self {
-        Self::parse(std::env::var("FERRUM_ICONS").ok().as_deref())
-    }
-
-    fn parse(value: Option<&str>) -> Self {
-        match value {
-            Some("none") => IconMode::None,
-            Some("programs") => IconMode::Programs,
-            Some("all") => IconMode::All,
-            _ => IconMode::Generic,
-        }
-    }
-
-    fn uses_shell(self) -> bool {
-        matches!(self, IconMode::Programs | IconMode::All)
-    }
-}
 
 /// An entry is looked up again when its modification time changes.
 type Key = (String, Option<SystemTime>);
@@ -190,7 +144,7 @@ impl IconWorker {
     fn request(&self, request: Request) {
         let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.push_back(request);
-        if queue.len() > QUEUE_LIMIT
+        if queue.len() > tuning::numbers().icon_queue as usize
             && let Some(dropped) = queue.pop_front()
         {
             // Tell the cache, so the row is asked for again when repainted.
@@ -313,7 +267,9 @@ struct SideCache {
 
 /// The panels' image list and what each row shows. UI thread only.
 pub struct IconCache {
-    mode: IconMode,
+    mode: Icons,
+    /// The main window.
+    target: HWND,
     list: Option<HIMAGELIST>,
     worker: Option<IconWorker>,
     /// Real icons already in the list, by system index and overlay.
@@ -324,14 +280,15 @@ pub struct IconCache {
 }
 
 impl IconCache {
-    pub fn new(mode: IconMode, target: HWND) -> Self {
-        if mode != IconMode::None && glyphs::register_font().is_none() {
+    pub fn new(target: HWND) -> Self {
+        if glyphs::register_font().is_none() {
             ferrum_core::metrics::log(format_args!("icon font did not register"));
         }
         Self {
-            mode,
+            mode: Icons::default(),
+            target,
             list: None,
-            worker: mode.uses_shell().then(|| IconWorker::start(target)),
+            worker: None,
             copied: HashMap::new(),
             by_ext: HashMap::new(),
             sides: Default::default(),
@@ -344,14 +301,24 @@ impl IconCache {
     /// give the panels, and the old one to destroy once they have it.
     pub fn rebuild(
         &mut self,
+        mode: Icons,
         size: i32,
         palette: &Palette,
     ) -> (Option<HIMAGELIST>, Option<HIMAGELIST>) {
-        if self.mode == IconMode::None {
-            return (None, None);
+        self.mode = mode;
+        let windows = matches!(mode, Icons::Programs | Icons::Original);
+        if windows != self.worker.is_some() {
+            self.worker = windows.then(|| IconWorker::start(self.target));
         }
         let old = self.list.take();
-        self.list = glyphs::build_image_list(size, palette);
+        self.list = if mode == Icons::None {
+            // An empty one: without any the list still leaves room for icons.
+            // SAFETY: creates an image list; destroyed by the caller.
+            let empty = unsafe { ImageList_Create(1, size, ILC_COLOR32, 0, 1) };
+            (!empty.is_invalid()).then_some(empty)
+        } else {
+            glyphs::build_image_list(size, palette)
+        };
         self.copied.clear();
         self.by_ext.clear();
         for side in [Side::Left, Side::Right] {
@@ -371,16 +338,19 @@ impl IconCache {
         }
     }
 
-    /// The image list index to paint for a row now.
-    /// known yet. `None` when icons are off.
+    /// The image list index to paint for a row now. `None` when icons are off.
     pub fn icon(&mut self, side: Side, location: Option<&Path>, row: Row<'_>) -> Option<i32> {
+        if self.mode == Icons::None {
+            return None;
+        }
         self.list?;
         let generic = glyphs::image_index(IconKind::for_row(row), is_link(row));
         let (Some(worker), Row::Entry { entry, .. }) = (&self.worker, row) else {
             return Some(generic);
         };
         let ext = entry.sort_ext();
-        if self.mode == IconMode::Programs && (entry.is_dir() || !OWN_ICON.contains(&ext)) {
+        let own_icon = tuning::get().lists.own_icon.iter().any(|own| own == ext);
+        if self.mode == Icons::Programs && (entry.is_dir() || !own_icon) {
             return Some(generic);
         }
         let cache = &mut self.sides[side.index()];
@@ -388,8 +358,7 @@ impl IconCache {
         if let Some(&index) = cache.known.get(&key) {
             return Some(index);
         }
-        let shared_ext =
-            (!entry.is_dir() && !ext.is_empty() && !OWN_ICON.contains(&ext)).then_some(ext);
+        let shared_ext = (!entry.is_dir() && !ext.is_empty() && !own_icon).then_some(ext);
         if let Some(location) = location
             && cache.pending.insert(key.clone())
         {
@@ -441,7 +410,7 @@ impl IconCache {
             if let Some(ext) = event.shared_ext.filter(|_| shell.overlay == 0) {
                 self.by_ext.insert(ext, index);
             }
-            if cache.known.len() >= CACHE_LIMIT {
+            if cache.known.len() >= tuning::numbers().icon_cache as usize {
                 cache.known.clear();
             }
             cache.known.insert(event.key, index);
@@ -465,20 +434,4 @@ impl Drop for IconCache {
 pub fn destroy_list(list: HIMAGELIST) {
     // SAFETY: the caller has given the panels a new list first.
     let _ = unsafe { ImageList_Destroy(Some(list)) };
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mode_defaults_to_generic_glyphs() {
-        assert_eq!(IconMode::parse(None), IconMode::Generic);
-        assert_eq!(IconMode::parse(Some("bogus")), IconMode::Generic);
-        assert_eq!(IconMode::parse(Some("programs")), IconMode::Programs);
-        assert_eq!(IconMode::parse(Some("all")), IconMode::All);
-        assert_eq!(IconMode::parse(Some("none")), IconMode::None);
-        assert!(IconMode::All.uses_shell() && IconMode::Programs.uses_shell());
-        assert!(!IconMode::Generic.uses_shell() && !IconMode::None.uses_shell());
-    }
 }

@@ -30,6 +30,8 @@ Ctrl+T                  New tab                                 new_tab
 Ctrl+W                  Close the tab                           close_tab
 Ctrl+Tab                Next tab                                next_tab
 Ctrl+Shift+Tab          Previous tab                            previous_tab
+Ctrl+Shift+PageUp       Move the tab to the left                move_tab_left
+Ctrl+Shift+PageDown     Move the tab to the right               move_tab_right
 Ctrl+Shift+T            Copy of the tab, not shown yet          duplicate_tab
 Ctrl+Shift+W            Close all tabs but this and locked ones close_all_tabs
 Ctrl+Shift+A            List of all tabs                        tab_list

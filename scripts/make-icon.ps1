@@ -19,7 +19,7 @@ function Draw([int]$size) {
 
     # The case.
     $edge = if ($small) { 2 } else { 6 }
-    $g.FillEllipse([Drawing.SolidBrush]::new((Color '#123A4A')), $edge, $edge, 256 - 2 * $edge, 256 - 2 * $edge)
+    $g.FillEllipse([Drawing.SolidBrush]::new((Color '#14304F')), $edge, $edge, 256 - 2 * $edge, 256 - 2 * $edge)
     # The dial: two panels, with a gap between them.
     $ring = if ($small) { 22 } else { 24 }
     $gap = if ($small) { 0 } else { 10 }   # small, the two tones are enough
@@ -27,13 +27,13 @@ function Draw([int]$size) {
     foreach ($side in 0, 1) {
         $clip = if ($side) { [Drawing.RectangleF]::new(128 + $gap / 2, 0, 128, 256) } else { [Drawing.RectangleF]::new(0, 0, 128 - $gap / 2, 256) }
         $g.SetClip($clip)
-        $from, $to = if ($side) { '#22C3E6', '#0E9CC4' } else { '#8CEBFF', '#4FD3F2' }
+        $from, $to = if ($side) { '#74BBF9', '#4498EC' } else { '#B5DCFF', '#86C2FB' }
         $g.FillEllipse([Drawing.Drawing2D.LinearGradientBrush]::new($box, (Color $from), (Color $to), 90), $box)
         $g.ResetClip()
     }
     # Marks at the four winds, where there is room for them.
     if ($size -ge 32) {
-        $pen = [Drawing.Pen]::new((Color '#123A4A'), 10); $pen.StartCap = $pen.EndCap = 'Round'
+        $pen = [Drawing.Pen]::new((Color '#14304F'), 10); $pen.StartCap = $pen.EndCap = 'Round'
         $g.DrawLine($pen, 40, 128, 54, 128); $g.DrawLine($pen, 202, 128, 216, 128)
     }
     # The needle, to the north-east.
@@ -41,11 +41,11 @@ function Draw([int]$size) {
     $long, $wide = if ($small) { 100, 42 } else { 92, 32 }
     $north = [Drawing.PointF[]]@([Drawing.PointF]::new(0, -$long), [Drawing.PointF]::new($wide, 0), [Drawing.PointF]::new(-$wide, 0))
     $south = [Drawing.PointF[]]@([Drawing.PointF]::new(0, $long), [Drawing.PointF]::new($wide, 0), [Drawing.PointF]::new(-$wide, 0))
-    $outline = [Drawing.Pen]::new((Color '#123A4A'), $(if ($small) { 14 } else { 12 })); $outline.LineJoin = 'Round'
+    $outline = [Drawing.Pen]::new((Color '#14304F'), $(if ($small) { 14 } else { 12 })); $outline.LineJoin = 'Round'
     $g.DrawPolygon($outline, $north); $g.DrawPolygon($outline, $south)
     $g.FillPolygon([Drawing.SolidBrush]::new((Color '#FFFFFF')), $north)
-    $g.FillPolygon([Drawing.SolidBrush]::new((Color '#123A4A')), $south)
-    if ($size -ge 32) { $g.FillEllipse([Drawing.SolidBrush]::new((Color '#4FD3F2')), -11, -11, 22, 22) }
+    $g.FillPolygon([Drawing.SolidBrush]::new((Color '#14304F')), $south)
+    if ($size -ge 32) { $g.FillEllipse([Drawing.SolidBrush]::new((Color '#86C2FB')), -11, -11, 22, 22) }
     $g.Dispose()
 
     $bitmap = [Drawing.Bitmap]::new($size, $size)

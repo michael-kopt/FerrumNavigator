@@ -20,13 +20,8 @@ use crate::loader::Enumerator;
 use crate::packed::{Files, GoOn, Session, Sink};
 use crate::plan::{Stamp, Step};
 use crate::rar;
+use crate::tuning;
 use crate::zip::{Archive, Content, LocalTime, Member, crc32, open_unchanged};
-
-/// Archives whose index is kept.
-const KEPT: usize = 4;
-/// The largest file of an archive that is viewed without unpacking it to
-/// a folder: it is held in memory.
-const MAX_VIEWED: u64 = 256 * 1024 * 1024;
 
 /// Whether a file of this name opens like a folder.
 pub fn is_archive_name(name: &OsStr) -> bool {
@@ -249,7 +244,7 @@ impl Archives {
         drop(open);
         let archive = Arc::new(Archive::open_slowly(path, self.local, go_on)?);
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        if open.len() >= KEPT {
+        if open.len() >= tuning::numbers().archives_open as usize {
             open.remove(0);
         }
         open.push(archive.clone());
@@ -276,7 +271,7 @@ impl Archives {
         let by_order = Arc::new(files.checksums(archive.path(), each)?);
         let mut sums = lock();
         sums.retain(|s| s.archive != archive.path());
-        if sums.len() >= KEPT {
+        if sums.len() >= tuning::numbers().archives_open as usize {
             sums.remove(0);
         }
         sums.push(Sums {
@@ -308,7 +303,7 @@ impl Archives {
         {
             return Ok(Content::part(&archive, start, size));
         }
-        if member.size > MAX_VIEWED {
+        if member.size > tuning::numbers().archive_view_mb * 1024 * 1024 {
             return Err(io::Error::other(
                 "This file is too large to be viewed in this archive. Copy it to a folder first.",
             ));

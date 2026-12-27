@@ -148,7 +148,7 @@ finally {
     icacls $fx /reset /T /C /Q | Out-Null
 }
 $ErrorActionPreference = 'Continue'
-Remove-Item "$ini*" -ErrorAction SilentlyContinue
+Remove-Item "$($ini -replace '\.ini$')*" -ErrorAction SilentlyContinue
 if ((Journals) -eq 0) { Remove-Item $jobs -Force -Recurse -ErrorAction SilentlyContinue }
 Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "$failures failure(s)"

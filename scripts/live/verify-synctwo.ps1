@@ -68,7 +68,7 @@ finally {
 }
 $ErrorActionPreference = 'Continue'
 Check 'every recycled test item was restored from the bin' (@(Recycled).Count -eq 0) 'left in the bin'
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue
 Clean-Memory
 if ((Test-Path "$TestWork\jobs") -and -not (Get-ChildItem "$TestWork\jobs")) { Remove-Item "$TestWork\jobs" }

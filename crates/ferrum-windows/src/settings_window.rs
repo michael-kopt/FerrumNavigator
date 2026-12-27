@@ -1,31 +1,39 @@
 //! The window with the settings: a list of pages, and the page.
 //!
 //! It works on a copy of the settings and hands them back with OK or Apply.
-//! Shortcuts and colors by file type are only in the file.
+//! Shortcuts and everything that few will change are only in the file.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
 use ferrum_core::rar;
-use ferrum_core::settings::{Settings, ThemeChoice, parse_font};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use ferrum_core::settings::{ExtensionColor, Icons, Settings, ThemeChoice, parse_font};
+use ferrum_core::tuning::{self, words};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DEFAULT_CHARSET, EnumFontFamiliesExW, FIXED_PITCH, GetDC, LOGFONTW, ReleaseDC, TEXTMETRICW,
+    CreateSolidBrush, DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, DeleteObject, DrawTextW, EnumFontFamiliesExW, FIXED_PITCH, FillRect, FrameRect,
+    GetDC, InflateRect, InvalidateRect, LOGFONTW, ReleaseDC, SetBkMode, SetTextColor, TEXTMETRICW,
+    TRANSPARENT,
 };
+use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
 use windows::Win32::UI::Controls::{
-    EM_SETLIMITTEXT, WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_LISTBOXW, WC_STATICW,
+    DRAWITEMSTRUCT, EM_SETLIMITTEXT, ODS_FLAGS, ODS_FOCUS, ODS_SELECTED, WC_BUTTONW, WC_COMBOBOXW,
+    WC_EDITW, WC_LISTBOXW, WC_STATICW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST,
-    ES_AUTOHSCROLL, ES_NUMBER, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBS_NOINTEGRALHEIGHT,
-    LBS_NOTIFY, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WS_BORDER, WS_GROUP,
-    WS_TABSTOP, WS_VSCROLL,
+    BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_AUTOHSCROLL, CBS_DROPDOWN,
+    CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_NUMBER, GetParent, LB_ADDSTRING, LB_GETCURSEL,
+    LB_RESETCONTENT, LB_SETCURSEL, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
+    LBS_OWNERDRAWFIXED, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WS_BORDER,
+    WS_GROUP, WS_TABSTOP, WS_VSCROLL,
 };
 use windows::core::HSTRING;
 
 use crate::dialogs::{Dialog, Event, child, item, run};
 use crate::find::{checked, get_text};
+use crate::panel_view::Palette;
 
 const BM_SETCHECK: u32 = 0x00F1;
 const BS_DEFPUSHBUTTON: u32 = 0x0001;
@@ -53,6 +61,9 @@ const ID_BRACKETS: u16 = 213;
 const ID_FUNCTION_KEYS: u16 = 214;
 const ID_LOCK_SPLIT: u16 = 215;
 
+/// Three of them, in the order of `ICONS`.
+const ID_ICONS: u16 = 221;
+
 const PROGRAMS: u16 = 300;
 const ID_EDITOR: u16 = 302;
 const ID_EDITOR_BROWSE: u16 = 303;
@@ -69,12 +80,23 @@ const ID_PROFILE: u16 = 406;
 const ID_PORTABLE: u16 = 407;
 const ID_FILE: u16 = 408;
 
-const PAGES: [(&str, u16); 3] = [
+const COLORS: u16 = 500;
+const ID_RULES: u16 = 501;
+const ID_EXTENSIONS: u16 = 503;
+const ID_LIGHT: u16 = 504;
+const ID_DARK: u16 = 505;
+const ID_ADD: u16 = 506;
+const ID_REMOVE: u16 = 507;
+const ID_STANDARD: u16 = 508;
+
+const PAGES: [(&str, u16); 4] = [
     ("General", GENERAL),
     ("Display", DISPLAY),
+    ("File colors", COLORS),
     ("Programs", PROGRAMS),
 ];
 const THEMES: [ThemeChoice; 3] = [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark];
+const ICONS: [Icons; 3] = [Icons::None, Icons::Generic, Icons::Original];
 const STANDARD: &str = "(standard)";
 
 /// Where the settings are kept.
@@ -101,11 +123,13 @@ pub fn open(
 ) {
     // What the fields showed last, so that only changes count.
     let now = RefCell::new((settings.clone(), place.clone()));
+    let rules = RefCell::new(settings.extension_colors.clone());
     let build = |dialog: HWND| {
         let (settings, place) = &*now.borrow();
         build_frame(dialog);
         build_general(dialog, settings, place);
         build_display(dialog, settings);
+        build_colors(dialog, &rules.borrow());
         build_programs(dialog, settings);
         build_buttons(dialog);
         show_page(dialog, PAGE.get());
@@ -137,7 +161,11 @@ pub fn open(
         }
         Event::Command(ID_OK | ID_APPLY) => {
             let (before, place) = now.borrow().clone();
-            let settings = read(dialog, &before);
+            let mut settings = read(dialog, &before);
+            settings.extension_colors = rules.borrow().clone();
+            settings
+                .extension_colors
+                .retain(|r| !r.extensions.is_empty());
             let wanted = place
                 .portable
                 .map(|_| checked(item(dialog, ID_PORTABLE)))
@@ -149,7 +177,8 @@ pub fn open(
             show_place(dialog, &place);
             now.replace((settings, place));
         }
-        Event::Command(_) => {}
+        Event::Command(id) => change_colors(dialog, id, &rules),
+        Event::Draw(draw) => draw_color(draw, &rules.borrow()),
     };
     let dialog = Dialog {
         title: "Settings",
@@ -157,7 +186,7 @@ pub fn open(
         on: &on,
         ready: &|_| true,
     };
-    run(owner, (384, 222), &dialog);
+    run(owner, (384, 238), &dialog);
 }
 
 fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
@@ -223,7 +252,7 @@ const WIDTH: i32 = 285;
 
 fn build_frame(dialog: HWND) {
     let style = WS_TABSTOP.0 | WS_BORDER.0 | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32;
-    child(dialog, WC_LISTBOXW, "", style, ID_PAGES, [7, 7, 76, 188]);
+    child(dialog, WC_LISTBOXW, "", style, ID_PAGES, [7, 7, 76, 204]);
     for (name, _) in PAGES {
         add(item(dialog, ID_PAGES), LB_ADDSTRING, name);
     }
@@ -232,9 +261,9 @@ fn build_frame(dialog: HWND) {
 /// After the pages, for the order of the Tab key.
 fn build_buttons(dialog: HWND) {
     let style = WS_TABSTOP.0 | BS_DEFPUSHBUTTON;
-    child(dialog, WC_BUTTONW, "OK", style, ID_OK, [215, 201, 50, 14]);
-    button(dialog, ID_CANCEL, "Cancel", [271, 201, 50, 14]);
-    button(dialog, ID_APPLY, "&Apply", [327, 201, 50, 14]);
+    child(dialog, WC_BUTTONW, "OK", style, ID_OK, [215, 217, 50, 14]);
+    button(dialog, ID_CANCEL, "Cancel", [271, 217, 50, 14]);
+    button(dialog, ID_APPLY, "&Apply", [327, 217, 50, 14]);
 }
 
 fn build_display(dialog: HWND, settings: &Settings) {
@@ -249,7 +278,7 @@ fn build_display(dialog: HWND, settings: &Settings) {
     label(
         dialog,
         ID_FONT - 1,
-        "F&ont of the file lists:",
+        "Fon&t of the file lists:",
         [LEFT, 46, 80, 9],
     );
     let list = WS_TABSTOP.0 | WS_VSCROLL.0 | WS_GROUP.0;
@@ -294,6 +323,14 @@ fn build_display(dialog: HWND, settings: &Settings) {
         add(item(dialog, ID_FONT_SIZE), CB_ADDSTRING, &size.to_string());
     }
     set_text(dialog, ID_FONT_SIZE, &size.unwrap_or(10.0).to_string());
+    group(dialog, ID_ICONS - 1, "Icons", [LEFT, 64, WIDTH, 30]);
+    let names = ["N&one", "By &type of file", "Ori&ginal"];
+    for (index, (name, icons)) in names.into_iter().zip(ICONS).enumerate() {
+        let place = [LEFT + 10 + 90 * index as i32, 76, 86, 11];
+        let id = ID_ICONS + index as u16;
+        let style = radio(index == 0);
+        choice(dialog, id, name, style, settings.icons == icons, place);
+    }
     for (index, (id, text, on)) in [
         (
             ID_PROGRAMS_FIRST,
@@ -325,7 +362,240 @@ fn build_display(dialog: HWND, settings: &Settings) {
     .into_iter()
     .enumerate()
     {
-        check_box(dialog, id, text, on, 70 + 15 * index as i32);
+        check_box(dialog, id, text, on, 101 + 15 * index as i32);
+    }
+}
+
+fn build_colors(dialog: HWND, rules: &[ExtensionColor]) {
+    let text = "Files with these e&xtensions, in the Light theme and in Dark:";
+    label(dialog, ID_RULES - 1, text, [LEFT, 7, WIDTH, 9]);
+    let look = LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS;
+    let style = (WS_TABSTOP | WS_BORDER | WS_VSCROLL).0 | look as u32;
+    child(
+        dialog,
+        WC_LISTBOXW,
+        "",
+        style,
+        ID_RULES,
+        [LEFT, 18, WIDTH, 110],
+    );
+    let text = "Extensions, with s&paces between them; * stands for all others:";
+    label(dialog, ID_EXTENSIONS - 1, text, [LEFT, 134, WIDTH, 9]);
+    let edit = ES_AUTOHSCROLL as u32 | WS_TABSTOP.0;
+    let place = [LEFT, 145, WIDTH, 14];
+    child(dialog, WC_EDITW, "", edit, ID_EXTENSIONS, place);
+    send(item(dialog, ID_EXTENSIONS), EM_SETLIMITTEXT, 4000, 0);
+    let drawn = WS_TABSTOP.0 | BS_OWNERDRAW as u32;
+    for (id, text, x) in [(ID_LIGHT, "Light", 0), (ID_DARK, "Dark", 57)] {
+        let place = [LEFT + x, 165, 54, 14];
+        child(dialog, WC_BUTTONW, text, drawn, id, place);
+        crate::accessible::name(item(dialog, id), &format!("Color in the {text} theme"));
+    }
+    button(dialog, ID_ADD, "A&dd", [LEFT + 119, 165, 50, 14]);
+    button(dialog, ID_REMOVE, "&Remove", [LEFT + 172, 165, 50, 14]);
+    button(dialog, ID_STANDARD, "&Standard", [LEFT + 225, 165, 60, 14]);
+    let text = "Of an extension that is there twice the last one counts.";
+    label(dialog, ID_STANDARD + 1, text, [LEFT, 185, WIDTH, 9]);
+    fill_rules(dialog, rules, 0);
+}
+
+fn chosen_rule(dialog: HWND) -> Option<usize> {
+    usize::try_from(send(item(dialog, ID_RULES), LB_GETCURSEL, 0, 0)).ok()
+}
+
+fn fill_rules(dialog: HWND, rules: &[ExtensionColor], chosen: usize) {
+    let list = item(dialog, ID_RULES);
+    send(list, LB_RESETCONTENT, 0, 0);
+    for rule in rules {
+        add(list, LB_ADDSTRING, &rule.extensions.join(" "));
+    }
+    send(list, LB_SETCURSEL, chosen, 0);
+    show_rule(dialog, rules);
+}
+
+/// Shows the chosen line in the fields below the list.
+fn show_rule(dialog: HWND, rules: &[ExtensionColor]) {
+    let rule = chosen_rule(dialog).and_then(|index| rules.get(index));
+    set_text(
+        dialog,
+        ID_EXTENSIONS,
+        &rule.map_or_else(String::new, |rule| rule.extensions.join(" ")),
+    );
+    for id in [ID_EXTENSIONS, ID_LIGHT, ID_DARK, ID_REMOVE] {
+        // SAFETY: enables and repaints a live child.
+        unsafe {
+            let _ = EnableWindow(item(dialog, id), rule.is_some());
+            let _ = InvalidateRect(Some(item(dialog, id)), None, false);
+        }
+    }
+}
+
+/// What the controls of the page with the colors do.
+fn change_colors(dialog: HWND, id: u16, rules: &RefCell<Vec<ExtensionColor>>) {
+    let chosen = chosen_rule(dialog);
+    match (id, chosen) {
+        (ID_RULES, _) => show_rule(dialog, &rules.borrow()),
+        (ID_EXTENSIONS, Some(index)) => {
+            let typed = words(&get_text(item(dialog, ID_EXTENSIONS)));
+            // The list tells of its changes while they are being made.
+            let Ok(mut rules) = rules.try_borrow_mut() else {
+                return;
+            };
+            if let Some(rule) = rules.get_mut(index)
+                && rule.extensions != typed
+            {
+                rule.extensions = typed;
+                // SAFETY: repaints a live child.
+                let _ = unsafe { InvalidateRect(Some(item(dialog, ID_RULES)), None, false) };
+            }
+        }
+        (ID_LIGHT | ID_DARK, Some(index)) => {
+            let Some(rule) = rules.borrow().get(index).cloned() else {
+                return;
+            };
+            let dark = id == ID_DARK;
+            let Some(color) = ask_color(dialog, if dark { rule.dark } else { rule.light }) else {
+                return;
+            };
+            {
+                let rule = &mut rules.borrow_mut()[index];
+                *(if dark {
+                    &mut rule.dark
+                } else {
+                    &mut rule.light
+                }) = color;
+            }
+            for id in [ID_RULES, id] {
+                // SAFETY: repaints a live child.
+                let _ = unsafe { InvalidateRect(Some(item(dialog, id)), None, false) };
+            }
+        }
+        (ID_ADD, _) => {
+            let [light, dark] = &tuning::get().colors;
+            let new = ExtensionColor {
+                light: light.text,
+                dark: dark.text,
+                extensions: Vec::new(),
+            };
+            rules.borrow_mut().push(new);
+            let rules = rules.borrow();
+            fill_rules(dialog, &rules, rules.len() - 1);
+            // SAFETY: focuses a live child.
+            let _ = unsafe { SetFocus(Some(item(dialog, ID_EXTENSIONS))) };
+        }
+        (ID_REMOVE, Some(index)) => {
+            rules.borrow_mut().remove(index);
+            let rules = rules.borrow();
+            fill_rules(dialog, &rules, index.min(rules.len().saturating_sub(1)));
+            // The button is off when nothing is left.
+            // SAFETY: focuses a live child.
+            let _ = unsafe { SetFocus(Some(item(dialog, ID_RULES))) };
+        }
+        (ID_STANDARD, _) => {
+            *rules.borrow_mut() = ExtensionColor::standard();
+            fill_rules(dialog, &rules.borrow(), 0);
+        }
+        _ => {}
+    }
+}
+
+/// The color window of Windows.
+fn ask_color(owner: HWND, color: u32) -> Option<u32> {
+    thread_local! {
+        /// The user's own colors in that window.
+        static OWN: Cell<[COLORREF; 16]> = const { Cell::new([COLORREF(0x00FF_FFFF); 16]) };
+    }
+    let mut own = OWN.get();
+    let mut ask = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: Palette::from_rgb(color),
+        lpCustColors: own.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN,
+        ..Default::default()
+    };
+    // SAFETY: a complete structure; it and the colors outlive the call.
+    let chosen = unsafe { ChooseColorW(&mut ask) }.as_bool();
+    OWN.set(own);
+    let COLORREF(bgr) = ask.rgbResult;
+    chosen.then_some((bgr & 0xFF) << 16 | bgr & 0xFF00 | (bgr >> 16) & 0xFF)
+}
+
+/// Draws a line of the list, half in each theme, or one of the two buttons.
+fn draw_color(draw: &DRAWITEMSTRUCT, rules: &[ExtensionColor]) {
+    let id = draw.CtlID as u16;
+    let on = |state: ODS_FLAGS| draw.itemState.0 & state.0 != 0;
+    // SAFETY: asks for the parent of a live control.
+    let dialog = unsafe { GetParent(draw.hwndItem) }.unwrap_or_default();
+    let index = match id {
+        ID_RULES => usize::try_from(draw.itemID as i32).ok(),
+        _ => chosen_rule(dialog),
+    };
+    let rule = index.and_then(|index| rules.get(index));
+    let themes = &tuning::get().colors;
+    let area = draw.rcItem;
+    let middle = (area.left + area.right) / 2;
+    let left = RECT {
+        right: middle,
+        ..area
+    };
+    let right = RECT {
+        left: middle,
+        ..area
+    };
+    let parts: &[(RECT, usize)] = match id {
+        ID_RULES => &[(left, 0), (right, 1)],
+        ID_LIGHT => &[(area, 0)],
+        ID_DARK => &[(area, 1)],
+        _ => return,
+    };
+    for &(place, theme) in parts {
+        let colors = &themes[theme];
+        let color = rule.map(|rule| [rule.light, rule.dark][theme]);
+        let text = match rule {
+            _ if id != ID_RULES => format!("{}...", ["Light", "Dark"][theme]),
+            Some(rule) => rule.extensions.join(" "),
+            None => String::new(),
+        };
+        let mut text: Vec<u16> = text.encode_utf16().collect();
+        let mut inside = RECT {
+            left: place.left + 6,
+            right: place.right - 6,
+            ..place
+        };
+        let how = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        let how = if id == ID_RULES { how } else { how | DT_CENTER };
+        // SAFETY: draws into the DC of this message; the brush is deleted.
+        unsafe {
+            let ground = CreateSolidBrush(Palette::from_rgb(colors.ground));
+            FillRect(draw.hDC, &place, ground);
+            let _ = DeleteObject(ground.into());
+            SetBkMode(draw.hDC, TRANSPARENT);
+            let color = color.unwrap_or(colors.hidden);
+            SetTextColor(draw.hDC, Palette::from_rgb(color));
+            if !text.is_empty() {
+                DrawTextW(draw.hDC, &mut text, &mut inside, how);
+            }
+        }
+    }
+    // SAFETY: as above.
+    unsafe {
+        let marked = on(ODS_SELECTED) && id == ID_RULES;
+        let palette = crate::skin::palette();
+        if marked || id != ID_RULES {
+            let line = if marked || on(ODS_FOCUS) {
+                palette.cursor
+            } else {
+                palette.line
+            };
+            let line = CreateSolidBrush(line);
+            let mut frame = area;
+            for _ in 0..if marked || on(ODS_FOCUS) { 2 } else { 1 } {
+                FrameRect(draw.hDC, &frame, line);
+                let _ = InflateRect(&mut frame, -1, -1);
+            }
+            let _ = DeleteObject(line.into());
+        }
     }
 }
 
@@ -430,7 +700,7 @@ fn build_general(dialog: HWND, settings: &Settings, place: &Place) {
         [LEFT + 10, 90, WIDTH - 20, 9],
     );
     show_place(dialog, place);
-    let text = "Shortcuts and colors for file types are set in that file: \
+    let text = "Shortcuts, the colors of the themes and much more are set in that file: \
                 Options > Edit fn.ini, then Reload fn.ini.";
     label(dialog, ID_FILE + 1, text, [LEFT, 114, WIDTH, 18]);
 }
@@ -494,6 +764,7 @@ fn show_page(dialog: HWND, page: usize) {
 /// `before` with what the fields say.
 fn read(dialog: HWND, before: &Settings) -> Settings {
     let is = |id| checked(item(dialog, id));
+    let icons = (0u16..).zip(ICONS).find(|(index, _)| is(ID_ICONS + index));
     let text = |id| get_text(item(dialog, id)).trim().to_owned();
     // An empty field changes nothing.
     let number = |id, old: u64| text(id).parse().unwrap_or(old);
@@ -506,6 +777,7 @@ fn read(dialog: HWND, before: &Settings) -> Settings {
             &text(ID_FONT),
             &text(ID_FONT_SIZE),
         ),
+        icons: icons.map_or(before.icons, |(_, icons)| icons),
         programs_first: is(ID_PROGRAMS_FIRST),
         full_names: is(ID_FULL_NAMES),
         fit_columns: is(ID_FIT_COLUMNS),

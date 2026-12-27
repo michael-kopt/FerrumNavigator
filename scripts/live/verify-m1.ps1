@@ -25,7 +25,7 @@ function Check($name, $ok, $detail) {
 
 # Settings of its own, empty: no saved tabs or window placement.
 $env:FERRUM_SETTINGS = Join-Path $TestWork "ferrum-verify-$PID.ini"
-Remove-Item "$env:FERRUM_SETTINGS*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 $p = Start-Process $Exe -ArgumentList "`"$Fixture`"", "`"$TestFixtures\right`"" -PassThru
 Start-Sleep -Milliseconds 1500
 $p.Refresh()

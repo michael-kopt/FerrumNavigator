@@ -10,7 +10,7 @@ Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $fx -Force | Out-Null
 foreach ($n in 'alpha.txt', 'doomed.txt', 'keep.txt', 'one.txt', 'two.txt', 'victim.txt') { Set-Content "$fx\$n" $n -NoNewline }
 $env:FERRUM_SETTINGS = Join-Path $TestWork "ferrum-ops-$PID.ini"
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 
 function Dialog { $sw = [Diagnostics.Stopwatch]::StartNew()
     do { $d = [W]::FindWindow('#32770', 'Ferrum Navigator'); if ($d -ne [IntPtr]::Zero -and (Visible $d)) { return $d }; Start-Sleep -Milliseconds 100 } while ($sw.ElapsedMilliseconds -lt 3000)
@@ -103,7 +103,7 @@ Check 'the app is still responsive' ($p.Responding -and -not $p.HasExited) 'not 
 }
 $ErrorActionPreference = 'Continue'
 Check 'every recycled test item was restored from the bin' ((@('victim.txt', 'one.txt', 'two.txt', 'made') | ForEach-Object { (Recycled $_).Count } | Measure-Object -Sum).Sum -eq 0) 'left in the bin'
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "$failures failure(s)"
 exit $failures

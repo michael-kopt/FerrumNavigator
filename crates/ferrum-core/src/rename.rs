@@ -34,6 +34,7 @@ use regex::{Captures, NoExpand, Regex, RegexBuilder};
 
 use crate::fileops::name_problem;
 use crate::job::FileOps;
+use crate::tuning;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Case {
@@ -59,12 +60,6 @@ impl Case {
         Case::Titles,
     ];
 }
-
-/// Small in English titles, unless they are the first or last word.
-const SMALL_WORDS: [&str; 24] = [
-    "a", "an", "and", "as", "at", "but", "by", "for", "from", "if", "in", "into", "nor", "of",
-    "off", "on", "onto", "or", "over", "so", "the", "to", "up", "with",
-];
 
 /// What `[C]` counts with where it does not say so itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,10 +434,9 @@ pub fn folder_names(
         && let Some((from, to)) = inside.split_once('-')
         && let (Some(first), Some(last)) = (number(from), number(to))
     {
-        if last < first || last - first >= MOST_FOLDERS {
-            return Err(format!(
-                "<{inside}> has to go up, by less than {MOST_FOLDERS}."
-            ));
+        let most = tuning::numbers().new_folders_most;
+        if last < first || last - first >= most {
+            return Err(format!("<{inside}> has to go up, by less than {most}."));
         }
         mask = format!("{before}{after}");
         count = (last - first + 1) as usize;
@@ -464,8 +458,6 @@ pub fn folder_names(
         .map(|index| fill(&parts, under, index, clock))
         .collect()
 }
-
-const MOST_FOLDERS: u64 = 1000;
 
 fn folder_parts(mask: &str, counter: Counter) -> Vec<Part> {
     let mut parts = Vec::new();
@@ -907,8 +899,10 @@ fn capitals(text: &str, case: Case, mut start: bool) -> String {
         (word, rest) = rest.split_at(end);
         let lower = word.to_lowercase();
         let last = !rest.contains(in_word);
-        let small =
-            case == Case::Titles && !first && !last && SMALL_WORDS.contains(&lower.as_str());
+        let small = case == Case::Titles
+            && !first
+            && !last
+            && tuning::get().lists.small_words.contains(&lower);
         for c in lower.chars() {
             if start && !small && c.is_alphanumeric() {
                 new.extend(c.to_uppercase());
@@ -985,15 +979,13 @@ pub struct Typed {
 }
 
 impl Typed {
-    const REMEMBERED: usize = 20;
-
     pub fn remember(list: &mut Vec<String>, text: &str) {
         if text.is_empty() || text.contains(['\r', '\n']) {
             return;
         }
         list.retain(|t| t != text);
         list.insert(0, text.to_owned());
-        list.truncate(Self::REMEMBERED);
+        list.truncate(tuning::numbers().typed_length as usize);
     }
 
     pub(crate) fn read(&mut self, key: &str, value: &str) {

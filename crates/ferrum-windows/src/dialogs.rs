@@ -6,13 +6,17 @@ use std::cell::{Cell, RefCell};
 use ferrum_core::rename::range_text;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, DrawTextW, GetDC, GetMonitorInfoW,
-    HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SelectObject,
+    BeginPaint, CreateFontIndirectW, CreateSolidBrush, DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX,
+    DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FillRect, GetCurrentObject, GetDC,
+    GetMonitorInfoW, GetObjectW, HDC, HGDIOBJ, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, OBJ_FONT, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    EM_GETSEL, EM_SETSEL, LVM_GETCOLUMNWIDTH, LVM_SETCOLUMNWIDTH, WC_BUTTONW, WC_EDITW, WC_STATICW,
+    DRAWITEMSTRUCT, EM_GETSEL, EM_SETSEL, LVM_GETCOLUMNWIDTH, LVM_SETCOLUMNWIDTH, WC_BUTTONW,
+    WC_EDITW, WC_STATICW,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -24,13 +28,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DialogBoxIndirectParamW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
     ES_NOHIDESEL, ES_READONLY, EndDialog, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect,
     GetDlgItem, GetParent, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HMENU,
-    IDI_INFORMATION, IDI_QUESTION, IDI_WARNING, IMAGE_ICON, LR_SHARED, LoadImageW, MB_ICONWARNING,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MapDialogRect, MoveWindow, SM_CXVSCROLL, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_COMMAND, WM_GETFONT, WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY, WM_SETFONT, WM_SETICON,
-    WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_HSCROLL, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    MB_ICONWARNING, MF_GRAYED, MF_SEPARATOR, MF_STRING, MapDialogRect, MoveWindow, SM_CXVSCROLL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_COMMAND, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WM_INITDIALOG, WM_KEYDOWN,
+    WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SETICON, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_HSCROLL, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -43,16 +46,12 @@ const ID_OK: u16 = 1;
 const ID_CANCEL: u16 = 2;
 const ID_YES: u16 = 6;
 const ID_NO: u16 = 7;
-/// The text and the icon of a message, as in the message boxes of Windows.
+/// The text of a message, as in the message boxes of Windows.
 const ID_MESSAGE: u16 = 0xFFFF;
-const ID_ICON: u16 = 20;
 const ID_TEXT: u16 = 101;
 const ID_RESULT: u16 = 102;
 
-const SS_ICON: u32 = 0x0003;
 const SS_NOPREFIX: u32 = 0x0080;
-const SS_EDITCONTROL: u32 = 0x2000;
-const STM_SETICON: u32 = 0x0170;
 /// Three of them.
 const ID_CHOICE: u16 = 110;
 
@@ -97,9 +96,11 @@ pub fn menu_below(owner: HWND, button: HWND, items: &[MenuItem]) -> Option<usize
     menu_at(owner, (at.left, at.bottom), items)
 }
 
-pub enum Event {
+pub enum Event<'a> {
     Command(u16),
     Tick,
+    /// A control that is drawn by the program.
+    Draw(&'a DRAWITEMSTRUCT),
 }
 
 pub struct Dialog<'a> {
@@ -185,6 +186,12 @@ extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_TIMER => {
             (dialog.on)(hwnd, Event::Tick);
+            1
+        }
+        WM_DRAWITEM => {
+            // SAFETY: a control's WM_DRAWITEM carries a DRAWITEMSTRUCT.
+            let draw = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            (dialog.on)(hwnd, Event::Draw(draw));
             1
         }
         _ => 0,
@@ -273,28 +280,63 @@ pub fn work_area(hwnd: HWND) -> RECT {
     info.rcWork
 }
 
+/// How a message is colored: what it asks or says, not the items it is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Plain,
+    Warning,
+    Danger,
+}
+
+/// How much a question weighs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weight {
+    /// Nothing can go wrong.
+    Plain,
+    /// A warning; Yes is the usual answer.
+    Think,
+    /// A warning; No is the default.
+    Careful,
+    /// Cannot be undone; No is the default.
+    Final,
+}
+
 /// Tells the user something. Runs a modal loop: hold no borrows.
 pub fn tell(owner: HWND, title: &str, text: &str) {
     // The number of the button is that of a message box with only this one.
-    message(owner, title, text, IDI_INFORMATION, &[("OK", ID_CANCEL)], 0);
+    message(owner, title, text, Tone::Plain, &[("OK", ID_CANCEL)], 0);
 }
 
 /// The same about something that went wrong.
 pub fn warn(owner: HWND, title: &str, text: &str) {
-    message(owner, title, text, IDI_WARNING, &[("OK", ID_CANCEL)], 0);
+    beep();
+    message(owner, title, text, Tone::Warning, &[("OK", ID_CANCEL)], 0);
 }
 
-/// Asks a question; `risky` makes No the default. Esc is No.
-pub fn ask(owner: HWND, title: &str, text: &str, risky: bool) -> bool {
-    let icon = if risky { IDI_WARNING } else { IDI_QUESTION };
+/// Asks a question. Esc is No.
+pub fn ask(owner: HWND, title: &str, text: &str, weight: Weight) -> bool {
+    let (tone, default) = match weight {
+        Weight::Plain => (Tone::Plain, 0),
+        Weight::Think => (Tone::Warning, 0),
+        Weight::Careful => (Tone::Warning, 1),
+        Weight::Final => (Tone::Danger, 1),
+    };
+    if default == 1 {
+        beep();
+    }
     let buttons = [("&Yes", ID_YES), ("&No", ID_NO)];
-    message(owner, title, text, icon, &buttons, usize::from(risky)) == ID_YES as isize
+    message(owner, title, text, tone, &buttons, default) == ID_YES as isize
 }
 
 /// Waits for the user to have done something.
 pub fn proceed(owner: HWND, title: &str, text: &str) -> bool {
     let buttons = [("OK", ID_OK), ("Cancel", ID_CANCEL)];
-    message(owner, title, text, IDI_INFORMATION, &buttons, 0) == ID_OK as isize
+    message(owner, title, text, Tone::Plain, &buttons, 0) == ID_OK as isize
+}
+
+fn beep() {
+    // SAFETY: plays the sound for warnings.
+    let _ = unsafe { MessageBeep(MB_ICONWARNING) };
 }
 
 /// A message box in the colors of the program, as large as its text needs.
@@ -303,45 +345,133 @@ fn message(
     owner: HWND,
     title: &str,
     text: &str,
-    icon: PCWSTR,
+    tone: Tone,
     buttons: &[(&str, u16)],
     default: usize,
 ) -> isize {
-    let build = |dialog: HWND| build_message(dialog, owner, text, icon, buttons, default);
-    if icon == IDI_WARNING {
-        // SAFETY: plays the sound for warnings.
-        let _ = unsafe { MessageBeep(MB_ICONWARNING) };
-    }
     let dialog = Dialog {
         title,
-        build: &build,
+        build: &|dialog| build_message(dialog, owner, text, tone, buttons, default),
         on: &|_, _| {},
         ready: &|_| true,
     };
     run_to_end(owner, (200, 60), &dialog)
 }
 
+/// The lines of a message, and whether they have the color of its tone: the
+/// first one, questions, and what else is said beside the items.
+fn message_lines(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    let more = crate::transfer::INCOMPLETE.trim();
+    text.lines().enumerate().map(move |(index, line)| {
+        let said = index == 0 || line.ends_with('?') || line == more;
+        (line, said)
+    })
+}
+
+/// Draws or only measures a message in `area`. Returns the size it takes.
+fn draw_message(dc: HDC, text: &str, tone: Tone, area: RECT, measure: bool) -> (i32, i32) {
+    let palette = crate::skin::palette();
+    let strong = match tone {
+        Tone::Plain => palette.bar_text,
+        Tone::Warning => palette.warning,
+        Tone::Danger => palette.danger,
+    };
+    let (mut widest, mut y) = (0, area.top);
+    // Bold as well: colored text is weaker than black or white.
+    // SAFETY: makes a font like the one in the live DC of the caller.
+    let (usual, bold) = unsafe {
+        let usual = GetCurrentObject(dc, OBJ_FONT);
+        let mut font = LOGFONTW::default();
+        let to = Some((&raw mut font).cast());
+        GetObjectW(usual, size_of::<LOGFONTW>() as i32, to);
+        font.lfWeight = 700;
+        (usual, CreateFontIndirectW(&font))
+    };
+    for (line, said) in message_lines(text) {
+        // An empty line is as high as any other.
+        let line = if line.is_empty() { " " } else { line };
+        let mut wide: Vec<u16> = line.encode_utf16().collect();
+        let mut place = RECT { top: y, ..area };
+        let how = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+        // SAFETY: measures and draws with a live DC of the caller.
+        unsafe {
+            let strong_font = said && tone != Tone::Plain;
+            SelectObject(dc, if strong_font { bold.into() } else { usual });
+            DrawTextW(dc, &mut wide, &mut place, how | DT_CALCRECT);
+            if !measure {
+                SetTextColor(dc, if said { strong } else { palette.bar_text });
+                DrawTextW(dc, &mut wide, &mut place, how);
+            }
+        }
+        widest = widest.max(place.right - area.left);
+        y = place.bottom;
+    }
+    // SAFETY: puts back what the caller had selected.
+    unsafe {
+        SelectObject(dc, usual);
+        let _ = DeleteObject(bold.into());
+    }
+    (widest, y - area.top)
+}
+
+/// Paints the text of a message, which has more than one color.
+unsafe extern "system" fn text_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    tone: usize,
+) -> LRESULT {
+    let tone = [Tone::Plain, Tone::Warning, Tone::Danger][tone];
+    // SAFETY: paints this live control between BeginPaint and EndPaint; what
+    // was selected is put back and the brush is deleted.
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let mut area = RECT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                let _ = GetClientRect(hwnd, &mut area);
+                let ground = CreateSolidBrush(crate::skin::palette().bar);
+                FillRect(dc, &area, ground);
+                let _ = DeleteObject(ground.into());
+                let font = SendMessageW(hwnd, WM_GETFONT, None, None);
+                let old = SelectObject(dc, HGDIOBJ(font.0 as *mut _));
+                SetBkMode(dc, TRANSPARENT);
+                draw_message(dc, &get_text(hwnd), tone, area, false);
+                SelectObject(dc, old);
+                let _ = EndPaint(hwnd, &paint);
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(text_proc), id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
 fn build_message(
     dialog: HWND,
     owner: HWND,
     text: &str,
-    icon: PCWSTR,
+    tone: Tone,
     buttons: &[(&str, u16)],
     default: usize,
 ) {
     // SAFETY: reads the DPI of the live dialog.
     let dpi = unsafe { GetDpiForWindow(dialog) }.max(96) as i32;
     let s = |value: i32| value * dpi / 96;
-    let (margin, gap, image) = (s(18), s(8), s(32));
+    let (margin, gap) = (s(18), s(8));
     let (button, row) = (s(92), s(27));
-    let beside = margin + image + s(14);
     let area = work_area(owner);
-    let widest = s(460).min(area.right - area.left - beside - 2 * margin);
+    let widest = s(480).min(area.right - area.left - 2 * margin);
 
     let place = [0, 0, 10, 10];
-    child(dialog, WC_STATICW, "", SS_ICON, ID_ICON, place);
-    let style = SS_NOPREFIX | SS_EDITCONTROL;
-    child(dialog, WC_STATICW, text, style, ID_MESSAGE, place);
+    child(dialog, WC_STATICW, text, SS_NOPREFIX, ID_MESSAGE, place);
     for (index, (label, id)) in buttons.iter().enumerate() {
         let look = if index == default {
             BS_DEFPUSHBUTTON
@@ -351,30 +481,27 @@ fn build_message(
         child(dialog, WC_BUTTONW, label, WS_TABSTOP.0 | look, *id, place);
     }
 
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    let mut needed = RECT {
+    let room = RECT {
         right: widest,
         ..Default::default()
     };
     // SAFETY: measures with the DC of the live dialog, which is given back
     // with its old font.
-    unsafe {
+    let (needed, high) = unsafe {
         let font = SendMessageW(dialog, WM_GETFONT, None, None);
         let dc = GetDC(Some(dialog));
         let old = SelectObject(dc, HGDIOBJ(font.0 as *mut _));
-        let how = DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
-        DrawTextW(dc, &mut wide, &mut needed, how);
+        let size = draw_message(dc, text, tone, room, true);
         SelectObject(dc, old);
         ReleaseDC(Some(dialog), dc);
-    }
+        size
+    };
     let row_width = buttons.len() as i32 * (button + gap) - gap;
-    let least = s(300).max(row_width + 2 * margin);
-    let width = (beside + needed.right + s(4) + margin).max(least);
-    let most = area.bottom - area.top - row - 5 * margin;
-    let tall = needed.bottom.min(most);
-    // One line is in the middle of the icon.
-    let down = ((image - tall) / 2).max(0);
-    let bottom = margin + tall.max(image) + margin;
+    let width = (needed + 2 * margin)
+        .max(s(300))
+        .max(row_width + 2 * margin);
+    let tall = high.min(area.bottom - area.top - row - 5 * margin);
+    let bottom = margin + tall + margin;
     let height = bottom + row + s(14);
 
     let mut frame = RECT {
@@ -382,25 +509,12 @@ fn build_message(
         bottom: height,
         ..Default::default()
     };
-    // SAFETY: places live children and the dialog around them, gives the
-    // icon control a shared icon and the buttons a subclass that they lose
-    // when they are destroyed.
+    // SAFETY: places live children and the dialog around them, and gives them
+    // subclasses that they lose when they are destroyed.
     unsafe {
-        let icon = LoadImageW(None, icon, IMAGE_ICON, image, image, LR_SHARED);
-        if let Ok(icon) = icon {
-            let icon = Some(WPARAM(icon.0 as usize));
-            SendMessageW(item(dialog, ID_ICON), STM_SETICON, icon, None);
-        }
-        let _ = MoveWindow(item(dialog, ID_ICON), margin, margin, image, image, false);
         let text = item(dialog, ID_MESSAGE);
-        let _ = MoveWindow(
-            text,
-            beside,
-            margin + down,
-            width - beside - margin,
-            tall,
-            false,
-        );
+        let _ = SetWindowSubclass(text, Some(text_proc), 1, tone as usize);
+        let _ = MoveWindow(text, margin, margin, width - 2 * margin, tall, false);
         let mut x = width - margin - row_width;
         for (_, id) in buttons {
             let _ = MoveWindow(item(dialog, *id), x, bottom, button, row, false);

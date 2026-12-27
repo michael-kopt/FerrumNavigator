@@ -140,7 +140,7 @@ Remove-Item $Fixture -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory "$Fixture\sub" -Force | Out-Null
 foreach ($n in 'alpha.txt', 'beta.txt', 'gamma.txt') { Set-Content "$Fixture\$n" $n }
 $env:FERRUM_SETTINGS = Join-Path $TestWork "ferrum-shell-$PID.ini"
-Remove-Item "$env:FERRUM_SETTINGS*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Invoke-Expression $helpers
 Launch @("`"$Fixture`"")
 function Goto($prefix) {
@@ -236,7 +236,7 @@ Start-Sleep -Milliseconds 800
 Check 'Explorer moved them (same drive) and the panel refreshed' (-not (Test-Path "$Fixture\beta.txt") -and [int][W]::SendMessage($listL, 0x1004, 0, 0) -eq 3) "rows=$([int][W]::SendMessage($listL, 0x1004, 0, 0))"
 Check 'the app is still responsive' ($p.Responding -and -not $p.HasExited) 'not responding'
 Quit
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Remove-Item $Fixture -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "$failures failure(s)"

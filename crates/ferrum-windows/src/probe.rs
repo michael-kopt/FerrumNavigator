@@ -3,13 +3,10 @@
 //! waits only briefly. What takes longer is left to the panel's loader, which
 //! works in the background and says what is wrong.
 
+use ferrum_core::tuning;
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
-
-/// Below the 100 ms at which a pause is noticed.
-const PATIENCE: Duration = Duration::from_millis(50);
 
 /// The answer of `ask`, or `None` when it takes too long. `ask` then runs to
 /// its end on its thread, unheard.
@@ -19,7 +16,9 @@ pub fn in_time<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> O
         .name("probe".to_owned())
         .spawn(move || drop(tell.send(ask())));
     asked.ok()?;
-    answer.recv_timeout(PATIENCE).ok()
+    answer
+        .recv_timeout(tuning::ms(tuning::numbers().drive_answer_ms))
+        .ok()
 }
 
 /// Whether `path` is known not to be a folder. No answer in time is not a no.
@@ -31,6 +30,7 @@ pub fn is_no_folder(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use std::time::Instant;
 
     #[test]

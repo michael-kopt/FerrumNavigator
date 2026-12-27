@@ -566,6 +566,13 @@ impl Panel {
         (self.request, change)
     }
 
+    /// Whether a listing has begun and what it shall show first is not there
+    /// yet: the entry to come back to, or anything at all.
+    pub fn is_opening(&self) -> bool {
+        self.state == LoadState::Loading
+            && (self.pending_focus.is_some() || self.entries.is_empty())
+    }
+
     /// Adds a batch of entries. Returns `None` when the batch belongs to an
     /// obsolete request.
     pub fn apply_batch(&mut self, request: RequestId, batch: Vec<Entry>) -> Option<ViewChange> {

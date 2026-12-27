@@ -46,7 +46,6 @@ pub const WM_APP_BACKGROUND: u32 = WM_APP + 46;
 
 const CLASS: PCWSTR = w!("FerrumBackground");
 const TIMER: usize = 1;
-const TIMER_MS: u32 = 300;
 
 /// Esc.
 const ID_CLOSE: u16 = 2;
@@ -323,7 +322,12 @@ fn create(main: HWND) -> Result<HWND> {
                 return Err(error);
             }
         }
-        SetTimer(Some(hwnd), TIMER, TIMER_MS, None);
+        SetTimer(
+            Some(hwnd),
+            TIMER,
+            ferrum_core::tuning::numbers().background_update_ms as u32,
+            None,
+        );
         hwnd
     };
     OPEN.set(Some(hwnd));

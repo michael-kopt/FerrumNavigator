@@ -35,7 +35,7 @@ foreach ($step in 1, 2, 3, 4) {
 } catch { Check 'the script ran to its end' $false "$_ at line $($_.InvocationInfo.ScriptLineNumber)" } finally {
     if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
     [void][Z]::SystemParametersInfoW(0x9F, 0, [IntPtr]::Zero, 1); Start-Sleep -Milliseconds 1500
-    Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+    Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
     Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue
 }
 exit $failures

@@ -35,6 +35,7 @@ function Ini([string]$file = $ini) { if (Test-Path $file) { [IO.File]::ReadAllTe
 $ErrorActionPreference = 'Stop'
 try {
 Launch @("`"$fx\files`"", "`"$fx\files`"")
+$st = "$profileDir\fn-state.ini"
 Check 'the old settings.ini becomes fn.ini' ((Test-Path $ini) -and -not (Test-Path "$profileDir\settings.ini")) ((Get-ChildItem $profileDir -Name) -join ', ')
 $light = BarLight
 $bar = [W]::GetMenu($main); $ticked = 0
@@ -52,7 +53,18 @@ Check 'Apply changes the panels at once' ($name -eq 'folder' -and $file -eq 'alp
 Check 'and saves' ((Ini) -match 'theme=dark' -and (Ini) -match 'full_names=1' -and (Ini) -match 'folder_brackets=0' -and (Ini) -match 'function_keys=0') (Ini)
 Check 'what only the file has stays' ((Ini) -match 'key\.new_tab=Ctrl\+N' -and (Ini) -match 'color=#00a000 rs') (Ini)
 Picture (Settings) 'display-dark'
-Page 2
+# File colors: the extensions as text, a new line, and the standard ones back.
+Page 2; $n = [int][W]::SendMessage((Field 501), 0x18B, 0, 0)
+Check 'the colors of file types are listed' ($n -eq 15 -and [W]::Text((Field 503)) -match '^exe com scr ') "lines=$n first='$([W]::Text((Field 503)))'"
+Fill 503 'exe .COM;*.scr'; Push 506; Fill 503 'zzz yyy'; Picture (Settings) 'colors-dark'; Push 3
+Check 'changed and added ones are saved' ((Ini) -match '(?m)^color=#0000e0 #00ffff exe com scr\r?$' -and (Ini) -match '(?m)^color=#000000 #ffffff zzz yyy\r?$') (((Ini) -split "`n" -match '^color=') -join '|')
+Push 508; $n = [int][W]::SendMessage((Field 501), 0x18B, 0, 0); Push 3
+Check 'Standard brings the usual ones back' ($n -eq 14 -and (Ini) -match '(?m)^color=#0000e0 #00ffff exe com scr appref-ms' -and (Ini) -notmatch 'zzz') "lines=$n"
+Page 1
+foreach ($m in @(221, 'none'), @(223, 'original'), @(222, 'generic')) { Push $m[0]; Push 3; Start-Sleep -Milliseconds 500; $icons = [W]::SendMessage($listL, 0x1002, [IntPtr]1, 0)
+    Check "icons: $($m[1])" ((Ini) -match "(?m)^icons=$($m[1])\r?$" -and $icons -ne $before) "list=$icons before=$before"; $before = $icons; if ($m[1] -ne 'generic') { Picture $main "icons-$($m[1])" } }
+Page 3
+Page 3
 Check 'a page replaces the one before' ((Visible (Field 302)) -and -not (Visible (Field 211)) -and -not (Visible (Field 401))) 'visible'
 Start-Sleep -Milliseconds 300; $none = [W]::Text((Field 307)); Fill 305 "$fx\files"; Start-Sleep -Milliseconds 400; $wrong = [W]::Text((Field 307))
 Check 'it says when WinRAR is not there' ($none -match 'Needed only' -and $wrong -match 'no Rar\.exe') "none='$none' wrong='$wrong'"
@@ -79,7 +91,9 @@ Launch @("`"$fx\files`"", "`"$fx\files`"")
 Check 'and are used from there at the next start' ((BarLight) -lt 200 -and [F]::Raw($listL, 1, 0) -eq 'folder') 'the ones in the profile'
 Show; Page 0; $was = Is 407; Push 406; Push 1
 Check 'back in the profile nothing stays beside the program' ($was -and (Ini) -match 'theme=dark' -and ((Get-ChildItem "$fx\app" -Name) -join ',') -eq 'fn.exe') "portable=$was app=$((Get-ChildItem "$fx\app" -Name) -join ',')"
-Quit
+$was = Ini; $stamp = (Get-Item $ini).LastWriteTimeUtc
+Key @(0x28); Chord @(0x11) 0x4E; Quit
+Check 'open tabs are in the state file, the settings stay untouched' ((Ini) -eq $was -and (Get-Item $ini).LastWriteTimeUtc -eq $stamp -and $was -notmatch 'left\.tab' -and $was -match '\[Shortcuts\]' -and ([regex]::Matches((Get-Content $st -Raw), 'left\.tab=')).Count -eq 2) ((Get-Content $st -Raw) -replace '\s+', ' ')
 Check 'also after the end' (-not (Test-Path $own)) 'fn.ini is there again'
 } catch { Check 'the script ran to its end' $false "$_ at line $($_.InvocationInfo.ScriptLineNumber)" }
 finally { if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() }; $env:FERRUM_SETTINGS = $oldFile; $env:APPDATA = $oldRoaming }

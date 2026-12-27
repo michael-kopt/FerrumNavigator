@@ -95,10 +95,12 @@ pub enum Action {
     ReverseSort,
     /// The file under the cursor in place of the other panel.
     QuickView,
+    MoveTabLeft,
+    MoveTabRight,
 }
 
 impl Action {
-    pub const ALL: [Action; 76] = [
+    pub const ALL: [Action; 78] = [
         Action::Open,
         Action::GoParent,
         Action::SwitchPanel,
@@ -176,6 +178,8 @@ impl Action {
         Action::Unsorted,
         Action::ReverseSort,
         Action::QuickView,
+        Action::MoveTabLeft,
+        Action::MoveTabRight,
     ];
 
     /// The name used in the settings file (`key.<id>=…`).
@@ -241,6 +245,8 @@ impl Action {
             Action::RenameTab => ("rename_tab", "Rename this tab"),
             Action::LockTab => ("lock_tab", "Lock this tab"),
             Action::LockTabLoosely => ("lock_tab_loosely", "Locked, but folder changes allowed"),
+            Action::MoveTabLeft => ("move_tab_left", "Move tab to the left"),
+            Action::MoveTabRight => ("move_tab_right", "Move tab to the right"),
             Action::CopyTab => ("copy_tab", "Copy tab to other panel"),
             Action::SaveTabs => ("save_tabs", "Save tabs to file"),
             Action::SaveTabsBoth => ("save_tabs_both", "Save tabs on both sides to file"),
@@ -486,6 +492,8 @@ impl Default for Keymap {
             (Chord::ctrl_shift(0x54), A::DuplicateTab),
             (Chord::ctrl_shift(0x57), A::CloseAllTabs),
             (Chord::ctrl_shift(0x41), A::TabList),
+            (Chord::ctrl_shift(0x21), A::MoveTabLeft),
+            (Chord::ctrl_shift(0x22), A::MoveTabRight),
             (Chord::ctrl(0x09), A::NextTab),
             (Chord::ctrl_shift(0x09), A::PreviousTab),
             (Chord::new(0x72), A::View),

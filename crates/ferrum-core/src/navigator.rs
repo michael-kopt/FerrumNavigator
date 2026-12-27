@@ -13,6 +13,7 @@ use crate::location;
 use crate::mask::{Filter, Mask};
 use crate::panel::{LoadState, OpenAction, Panel, TabState, ViewChange};
 use crate::sort::SortKey;
+use crate::tuning;
 
 /// A user intent, independent of the key or mouse action that produced it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,9 +77,6 @@ impl Effects {
         &mut self.panels[side.index()]
     }
 }
-
-/// Places kept per panel in each direction.
-const HISTORY_LIMIT: usize = 64;
 
 /// A visited location and the entry the cursor was on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,6 +395,23 @@ impl Navigator {
         tabs_changed(other)
     }
 
+    /// Moves a tab to another place in the strip. The shown one stays shown.
+    pub fn move_tab(&mut self, side: Side, from: usize, to: usize) -> Effects {
+        let tabs = &mut self.tabs[side.index()];
+        if from == to || from.max(to) >= tabs.list.len() {
+            return Effects::default();
+        }
+        let tab = tabs.list.remove(from);
+        tabs.list.insert(to, tab);
+        tabs.active = match tabs.active {
+            shown if shown == from => to,
+            shown if from < shown && shown <= to => shown - 1,
+            shown if to <= shown && shown < from => shown + 1,
+            shown => shown,
+        };
+        tabs_changed(side)
+    }
+
     /// Closes every tab but the shown one and the locked ones.
     pub fn close_all_tabs(&mut self, side: Side) -> Effects {
         self.retain_tabs(side, |_, tag| tag.lock != TabLock::Open)
@@ -563,7 +578,7 @@ impl Navigator {
         {
             let history = &mut self.history[side.index()];
             history.back.push(current);
-            if history.back.len() > HISTORY_LIMIT {
+            if history.back.len() > tuning::numbers().history_length as usize {
                 history.back.remove(0);
             }
             history.forward.clear();
@@ -1785,6 +1800,40 @@ mod tests {
             labels(&nav, Side::Left),
             (vec!["docs".into(), "*docs".into()], 0)
         );
+    }
+
+    #[test]
+    fn moving_tabs_keeps_the_shown_one() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/".into(), None);
+        settle(&mut nav, &rx);
+        nav.execute(Command::NewTab);
+        nav.duplicate_tab(Side::Left, 1);
+        for (index, name) in ["a", "b", "c"].into_iter().enumerate() {
+            nav.set_tab_tag(Side::Left, index, tag(Some(name), TabLock::Open));
+        }
+        for (from, to) in [
+            (0, 2),
+            (2, 0),
+            (1, 0),
+            (0, 1),
+            (1, 2),
+            (2, 1),
+            (0, 0),
+            (0, 3),
+            (5, 0),
+        ] {
+            let (before, shown) = nav.tabs(Side::Left);
+            let mut expected = before.clone();
+            if from.max(to) < expected.len() {
+                let tab = expected.remove(from);
+                expected.insert(to, tab);
+            }
+            nav.move_tab(Side::Left, from, to);
+            let (after, now) = nav.tabs(Side::Left);
+            assert_eq!(after, expected, "{from} to {to}");
+            assert_eq!(after[now], before[shown], "{from} to {to}");
+        }
     }
 
     #[test]

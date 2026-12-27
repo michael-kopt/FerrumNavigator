@@ -120,7 +120,7 @@ $ErrorActionPreference = 'Continue'
 foreach ($item in Recycled) { $item.InvokeVerb('undelete') }
 if (@(Recycled).Count) { [void](WaitFor { @(Recycled).Count -eq 0 } 5000) }
 $left = @(Recycled).Count; if ($left) { Write-Host "INFO $left items of the fixture stay in the Recycle Bin" }
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue
 Clean-Memory
 if ((Test-Path "$TestWork\jobs") -and -not (Get-ChildItem "$TestWork\jobs")) { Remove-Item "$TestWork\jobs" }

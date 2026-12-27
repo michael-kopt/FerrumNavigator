@@ -89,7 +89,7 @@ Cmd 2; Quit
 } catch { Check 'the script ran to its end' $false "$_ at line $($_.InvocationInfo.ScriptLineNumber)" }
 finally { if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() } }
 $ErrorActionPreference = 'Continue'
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue
 Clean-Memory
 if ((Test-Path "$TestWork\jobs") -and -not (Get-ChildItem "$TestWork\jobs")) { Remove-Item "$TestWork\jobs" }

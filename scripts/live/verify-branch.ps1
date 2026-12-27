@@ -95,7 +95,7 @@ Check 'back in the folder at the same file' ((Focused) -eq $before) "cursor=$(Fo
 Quit
 
 # A long scan: exit check of the plan
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 # Through a share: a scan on a fast disk would be over before the checks act.
 $slow = To-Share "$fx\big"
 Launch @("`"$slow`"", "`"$R`"")
@@ -123,11 +123,12 @@ Check 'both are copied with their folders' ((Closed) -and (WaitFor { (Read-Text 
 Act $BranchView; Wait
 Check 'leaving returns to the original place and cursor' ([F]::Item($listL, (Focused), 0) -eq $before -and (Focused) -eq $rowBefore -and (PathText) -match 'big$') "cursor='$([F]::Item($listL, (Focused), 0))' path='$(PathText)'"
 Act $BranchView; Quit
-Check 'a branch view is not saved as the place' (-not ((Get-Content $env:FERRUM_SETTINGS) -match 'sort=folder') -and (Get-Content $env:FERRUM_SETTINGS -Raw) -match 'branch=') 'settings'
+$stateFile = $env:FERRUM_SETTINGS -replace '\.ini$', '-state.ini'
+Check 'a branch view is not saved as the place' (-not ((Get-Content $stateFile) -match 'sort=folder') -and (Get-Content $stateFile -Raw) -match 'branch=') 'settings'
 } catch { Check 'the script ran to its end' $false "$_ at line $($_.InvocationInfo.ScriptLineNumber)" }
 finally { if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() } }
 $ErrorActionPreference = 'Continue'
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Clean
 if ((Test-Path "$TestWork\jobs") -and -not (Get-ChildItem "$TestWork\jobs")) { Remove-Item "$TestWork\jobs" }
 Write-Host "$failures failure(s)"

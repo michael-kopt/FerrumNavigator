@@ -1,11 +1,15 @@
-//! The settings file: open tabs, column widths and window placement.
+//! The settings files: `fn.ini` with what the user chooses, and
+//! `fn-state.ini` with what the program remembers by itself (open tabs, column
+//! widths, window placement, typed texts).
 //!
-//! A plain `key=value` text file, readable and editable by hand. Unknown
-//! keys and malformed values are ignored, so a newer or hand-edited file
-//! still loads. Saving writes a temporary file and renames it into place,
-//! keeping the previous file as a backup; a file that is unreadable or
-//! lacks the closing `end` line (a torn write) is moved aside and the
-//! backup is used instead.
+//! Plain `key=value` text files, readable and editable by hand. `[Sections]`
+//! only help the reader: a key means the same in each of them. Unknown keys
+//! and malformed values are ignored, so a newer or hand-edited file still
+//! loads. Up to version 1.1 there was one file; it is read as well, and
+//! written as two. Saving writes a temporary file and renames it into place,
+//! keeping the previous file as a backup; a file that is unreadable or lacks
+//! the closing `end` line (a torn write) is moved aside and the backup is used
+//! instead.
 
 use std::fs;
 use std::io::{self, Write};
@@ -17,6 +21,7 @@ use crate::navigator::{TabLock, TabTag};
 use crate::plan::Overwrite;
 use crate::rename::{Preset, Typed};
 use crate::sort::{Sort, SortKey};
+use crate::tuning::{self, Tuning, parse_color, words};
 
 const VERSION: u32 = 1;
 /// The settings file, and its name up to 1.1.
@@ -25,6 +30,8 @@ const OLD_NAME: &str = "settings.ini";
 /// Beside it: what synchronized folders had in common (see `sync_memory`).
 const SYNC: &str = "sync";
 const END: &str = "end";
+/// Says that the lines with colors are all there are.
+const ALL_COLORS: &str = "colors=all";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -49,6 +56,9 @@ pub struct Settings {
     pub lock_split: bool,
     /// `key.<action>=<chords>` overrides, in file order (see `keymap`).
     pub keys: Vec<(String, String)>,
+    /// What the panels show before the names.
+    pub icons: Icons,
+    /// Of the names. The last one that has an extension counts.
     pub extension_colors: Vec<ExtensionColor>,
     /// Command line for F4; empty means Notepad. See [`editor_command`].
     pub editor: String,
@@ -74,6 +84,8 @@ pub struct Settings {
     /// The same for new folders.
     pub new_folders: Vec<String>,
     pub copy: CopySettings,
+    /// What only the file has.
+    pub tuning: Tuning,
 }
 
 /// What the copy and move window starts with.
@@ -116,7 +128,6 @@ impl CopySettings {
         "sparse",
         "hard_links",
     ];
-    const REMEMBERED: usize = 20;
 
     /// Puts `text` first in a list of typed texts.
     pub fn remember(list: &mut Vec<String>, text: &str) {
@@ -126,7 +137,7 @@ impl CopySettings {
         }
         list.retain(|t| t.to_lowercase() != text.to_lowercase());
         list.insert(0, text.to_owned());
-        list.truncate(Self::REMEMBERED);
+        list.truncate(tuning::numbers().typed_length as usize);
     }
 
     fn read(&mut self, value: &str) {
@@ -143,7 +154,11 @@ impl CopySettings {
         let rule = Overwrite::ALL.iter().find(|(o, ..)| *o == self.overwrite);
         let mut words = vec![rule.map_or("ask", |(_, key, _)| key)];
         words.extend(&self.checked);
+        text.push_str("# What the window for copying starts with\n");
         text.push_str(&format!("copy_options={}\n", words.join(" ")));
+    }
+
+    fn write_state(&self, text: &mut String) {
         text.push_str(&format!("copy_show_advanced={}\n", u8::from(self.advanced)));
         text.push_str(&format!("packer={}\n", &self.packer.ending()[1..]));
         text.push_str(&format!("pack_level={}\n", self.pack_level));
@@ -166,13 +181,88 @@ pub enum ThemeChoice {
     Dark,
 }
 
-/// `color=#rrggbb ext ext …`: names with these extensions use the color.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Icons {
+    None,
+    /// One for each kind of file.
+    #[default]
+    Generic,
+    /// Those of Windows for programs and shortcuts, generic ones otherwise.
+    Programs,
+    /// Those of Windows.
+    Original,
+}
+
+impl Icons {
+    const NAMES: [(Icons, &'static str); 4] = [
+        (Icons::None, "none"),
+        (Icons::Generic, "generic"),
+        (Icons::Programs, "programs"),
+        (Icons::Original, "original"),
+    ];
+}
+
+/// `color=#rrggbb #rrggbb ext ext …`: names with these extensions use the
+/// first color in the Light theme and the second in Dark. One color is for
+/// both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionColor {
     /// 0xRRGGBB.
-    pub rgb: u32,
-    /// Lower case, without the dot.
+    pub light: u32,
+    pub dark: u32,
+    /// Lower case, without the dot. [`ExtensionColor::OTHERS`] stands for all
+    /// that no line has.
     pub extensions: Vec<String>,
+}
+
+impl ExtensionColor {
+    pub const OTHERS: &'static str = "*";
+
+    /// A few colors that can be learned, where icons tell the exact type.
+    pub fn standard() -> Vec<Self> {
+        use crate::icon_kind::IconKind as K;
+        let groups: [(u32, u32, &[K], &str); 13] = [
+            (0x0000E0, 0x00FFFF, &[K::Executable, K::Script], "lnk pif"),
+            (
+                0x386100,
+                0x93C763,
+                &[K::Archive, K::DiskImage, K::Package],
+                "",
+            ),
+            (0xA33A3A, 0xFF6464, &[K::Temporary], ""),
+            (0x006400, 0x33BB33, &[K::Text], ""),
+            (0x5A5A00, 0xB4B400, &[K::Config], ""),
+            (0x8B3A2F, 0xD98880, &[K::Document], ""),
+            (0x005FA0, 0x3FA7F0, &[K::Spreadsheet], ""),
+            (0x860086, 0xD27AD2, &[K::Pdf, K::Ebook, K::Presentation], ""),
+            (0x7D4A78, 0xC39BC0, &[K::Database], ""),
+            (0x00656A, 0x5FB3B3, &[K::Code], ""),
+            (0x8E4000, 0xFF8A1F, &[K::Audio], ""),
+            (0x6A1FC0, 0xB57CFF, &[K::Video], ""),
+            (0x3A5F85, 0x8FB3D9, &[K::Image, K::Font], ""),
+        ];
+        let mut all: Vec<Self> = groups
+            .into_iter()
+            .map(|(light, dark, kinds, more)| {
+                let of = kinds
+                    .iter()
+                    .flat_map(|kind| K::EXTENSIONS.iter().filter(move |(k, ..)| k == kind));
+                let mut extensions: Vec<String> = of.flat_map(|(.., list)| words(list)).collect();
+                extensions.extend(words(more));
+                Self {
+                    light,
+                    dark,
+                    extensions,
+                }
+            })
+            .collect();
+        all.push(Self {
+            light: 0x000000,
+            dark: 0xC8C8C8,
+            extensions: vec![Self::OTHERS.to_owned()],
+        });
+        all
+    }
 }
 
 impl Default for Settings {
@@ -204,8 +294,10 @@ impl Default for Settings {
             sync_masks: Vec::new(),
             new_folders: Vec::new(),
             copy: CopySettings::default(),
+            tuning: Tuning::default(),
             keys: Vec::new(),
-            extension_colors: Vec::new(),
+            icons: Icons::default(),
+            extension_colors: ExtensionColor::standard(),
         }
     }
 }
@@ -346,38 +438,48 @@ impl TabFile {
 }
 
 impl Settings {
-    /// Reads settings text. `None` when the text is not a complete settings
-    /// file (no version line or no `end` line).
-    pub fn parse(text: &str) -> Option<Self> {
-        let mut lines = text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'));
-        let version = lines
-            .next()?
-            .strip_prefix("version=")?
-            .parse::<u32>()
-            .ok()?;
-        if version == 0 {
-            return None;
-        }
+    /// Reads the text of the settings file and, if there is one, of the state
+    /// file. `None` when one of them is not complete (no version line or no
+    /// `end` line).
+    pub fn parse(text: &str, state: Option<&str>) -> Option<Self> {
+        let own = pairs(text)?;
+        let state = match state {
+            Some(state) => Some(pairs(state)?),
+            None => None,
+        };
         let mut settings = Settings::default();
-        let mut complete = false;
-        for line in lines {
-            if line == END {
-                complete = true;
-                break;
-            }
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            settings.apply(key.trim(), value.trim());
+        // These lists are replaced as a whole. Without the first line the
+        // colors are from version 1.1, where they added to the standard ones.
+        if text.lines().any(|line| line.trim() == ALL_COLORS) {
+            settings.extension_colors.clear();
         }
-        complete.then_some(settings)
+        if own.iter().any(|(key, _)| *key == "copy_filter") {
+            settings.tuning.filters.clear();
+        }
+        // Without a state file this one is from before there were two.
+        let split = state.is_some();
+        for (key, value) in own {
+            if !(split && is_state(key)) {
+                settings.apply(key, value);
+            }
+        }
+        for (key, value) in state.into_iter().flatten() {
+            if is_state(key) {
+                settings.apply(key, value);
+            }
+        }
+        Some(settings)
     }
 
     fn apply(&mut self, key: &str, value: &str) {
+        if self.tuning.read(key, value) {
+            return;
+        }
         match key {
+            "icons" => {
+                let named = Icons::NAMES.iter().find(|(_, name)| *name == value);
+                self.icons = named.map_or(self.icons, |(icons, _)| *icons);
+            }
             "active" => {
                 if let Some(side) = parse_side(value) {
                     self.active = side;
@@ -471,10 +573,84 @@ impl Settings {
         }
     }
 
+    /// What the user chooses, for `fn.ini`.
     pub fn to_text(&self) -> String {
-        let mut text =
-            String::from("# Ferrum Navigator settings. Unknown or malformed lines are ignored.\n");
-        text.push_str(&format!("version={VERSION}\n"));
+        let flag = u8::from;
+        let mut text = format!(
+            "# Ferrum Navigator settings. Unknown or malformed lines are ignored, and the\n\
+             # sections are only for reading. Open tabs and the like are in the state file.\n\
+             version={VERSION}\n"
+        );
+        text.push_str("\n[General]\n");
+        text.push_str("# 1: ask github.com once a day whether there is a newer version\n");
+        text.push_str(&format!("update_check={}\n", flag(self.update_check)));
+        text.push_str("# Dates this many seconds apart count as the same when comparing\n");
+        text.push_str(&format!("compare_seconds={}\n", self.compare_seconds));
+        self.copy.write(&mut text);
+
+        text.push_str("\n[Display]\n");
+        text.push_str(match self.theme {
+            ThemeChoice::System => "theme=system\n",
+            ThemeChoice::Light => "theme=light\n",
+            ThemeChoice::Dark => "theme=dark\n",
+        });
+        text.push_str(&format!("font={}\n", self.font));
+        let icons = Icons::NAMES.iter().find(|(icons, _)| *icons == self.icons);
+        text.push_str("# none, generic, programs (original for programs only) or original\n");
+        text.push_str(&format!("icons={}\n", icons.map_or("", |(_, name)| name)));
+        for (key, on) in [
+            ("function_keys", self.function_keys),
+            ("programs_first", self.programs_first),
+            ("full_names", self.full_names),
+            ("fit_columns", self.fit_columns),
+            ("folder_brackets", self.folder_brackets),
+            ("lock_split", self.lock_split),
+        ] {
+            text.push_str(&format!("{key}={}\n", flag(on)));
+        }
+
+        text.push_str(
+            "\n[File colors]\n\
+             # Names with these extensions: the color in the Light theme, in Dark, extensions.\n\
+             # The last line with an extension counts; * is for all others.\n",
+        );
+        text.push_str(&format!("{ALL_COLORS}\n"));
+        for color in &self.extension_colors {
+            text.push_str(&format!("color=#{:06x} ", color.light));
+            if color.dark != color.light {
+                text.push_str(&format!("#{:06x} ", color.dark));
+            }
+            text.push_str(&format!("{}\n", color.extensions.join(" ")));
+        }
+
+        text.push_str("\n[Programs]\n");
+        text.push_str(&format!("editor={}\n", self.editor));
+        text.push_str(&format!("winrar={}\n", self.winrar));
+        text.push_str("# Unpacking more than this many GB, or files, asks first\n");
+        text.push_str(&format!("unpack_ask_gb={}\n", self.unpack_ask_gb));
+        text.push_str(&format!("unpack_ask_files={}\n", self.unpack_ask_files));
+
+        text.push_str("\n[Shortcuts]\n# For example key.copy=F5, Ctrl+C; see SHORTCUTS.txt\n");
+        for (action, chords) in &self.keys {
+            text.push_str(&format!("key.{action}={chords}\n"));
+        }
+
+        text.push_str("\n[Multi-rename]\n");
+        for preset in &self.rename_presets {
+            text.push_str(&format!("rename_preset={}\n", preset.to_line()));
+        }
+        self.tuning.write(&mut text);
+        text.push_str(&format!("\n{END}\n"));
+        text
+    }
+
+    /// What the program remembers, for the state file. A new key here belongs
+    /// into [`is_state`] too.
+    pub fn state_to_text(&self) -> String {
+        let mut text = format!(
+            "# What Ferrum Navigator remembers by itself. The settings are in the other file.\n\
+             version={VERSION}\n\n[Window]\n"
+        );
         text.push_str(&format!("active={}\n", side_name(self.active)));
         text.push_str(&format!("split={:.3}\n", self.split));
         if let Some(w) = self.window {
@@ -487,36 +663,22 @@ impl Settings {
                 u8::from(w.maximized)
             ));
         }
-        text.push_str(match self.theme {
-            ThemeChoice::System => "theme=system\n",
-            ThemeChoice::Light => "theme=light\n",
-            ThemeChoice::Dark => "theme=dark\n",
-        });
-        text.push_str(&format!("font={}\n", self.font));
-        text.push_str(&format!("function_keys={}\n", u8::from(self.function_keys)));
-        text.push_str(&format!(
-            "programs_first={}\n",
-            u8::from(self.programs_first)
-        ));
-        text.push_str(&format!("full_names={}\n", u8::from(self.full_names)));
-        text.push_str(&format!("fit_columns={}\n", u8::from(self.fit_columns)));
-        text.push_str(&format!(
-            "folder_brackets={}\n",
-            u8::from(self.folder_brackets)
-        ));
-        text.push_str(&format!("lock_split={}\n", u8::from(self.lock_split)));
-        text.push_str(&format!("editor={}\n", self.editor));
-        text.push_str(&format!("winrar={}\n", self.winrar));
-        text.push_str(&format!("unpack_ask_gb={}\n", self.unpack_ask_gb));
-        text.push_str(&format!("unpack_ask_files={}\n", self.unpack_ask_files));
-        text.push_str(&format!("compare_seconds={}\n", self.compare_seconds));
-        text.push_str(&format!("update_check={}\n", u8::from(self.update_check)));
-        text.push_str(&format!("update_checked={}\n", self.update_checked));
-        text.push_str(&format!("update_found={}\n", self.update_found));
-        text.push_str(&format!("branch={}\n", self.branch));
-        for preset in &self.rename_presets {
-            text.push_str(&format!("rename_preset={}\n", preset.to_line()));
+        for side in [Side::Left, Side::Right] {
+            let panel = &self.panels[side.index()];
+            let name = side_name(side);
+            text.push_str(match side {
+                Side::Left => "\n[Left panel]\n",
+                Side::Right => "\n[Right panel]\n",
+            });
+            panel.write_tabs(&mut text, name);
+            if !panel.columns.is_empty() {
+                let widths: Vec<String> = panel.columns.iter().map(i32::to_string).collect();
+                text.push_str(&format!("{name}.columns={}\n", widths.join(" ")));
+            }
         }
+        text.push_str("\n[Last used]\n");
+        text.push_str(&format!("branch={}\n", self.branch));
+        self.copy.write_state(&mut text);
         self.rename_typed.write(&mut text);
         for mask in self.sync_masks.iter().filter(|m| !m.contains(['\r', '\n'])) {
             text.push_str(&format!("sync_mask={mask}\n"));
@@ -524,30 +686,61 @@ impl Settings {
         for typed in &self.new_folders {
             text.push_str(&format!("new_folder={typed}\n"));
         }
-        self.copy.write(&mut text);
-        for color in &self.extension_colors {
-            text.push_str(&format!(
-                "color=#{:06x} {}\n",
-                color.rgb,
-                color.extensions.join(" ")
-            ));
-        }
-        for (action, chords) in &self.keys {
-            text.push_str(&format!("key.{action}={chords}\n"));
-        }
-        for side in [Side::Left, Side::Right] {
-            let panel = &self.panels[side.index()];
-            let name = side_name(side);
-            panel.write_tabs(&mut text, name);
-            if !panel.columns.is_empty() {
-                let widths: Vec<String> = panel.columns.iter().map(i32::to_string).collect();
-                text.push_str(&format!("{name}.columns={}\n", widths.join(" ")));
-            }
-        }
-        text.push_str(END);
-        text.push('\n');
+        text.push_str("\n[New versions]\n");
+        text.push_str(&format!("update_checked={}\n", self.update_checked));
+        text.push_str(&format!("update_found={}\n", self.update_found));
+        text.push_str(&format!("\n{END}\n"));
         text
     }
+}
+
+/// The keys and values of a complete file, in their order.
+fn pairs(text: &str) -> Option<Vec<(&str, &str)>> {
+    let mut lines = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(['#', '[']));
+    let version = lines
+        .next()?
+        .strip_prefix("version=")?
+        .parse::<u32>()
+        .ok()?;
+    if version == 0 {
+        return None;
+    }
+    let mut pairs = Vec::new();
+    for line in lines {
+        if line == END {
+            return Some(pairs);
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            pairs.push((key.trim(), value.trim()));
+        }
+    }
+    None
+}
+
+/// Whether a key is in the state file.
+fn is_state(key: &str) -> bool {
+    matches!(
+        key,
+        "active"
+            | "split"
+            | "window"
+            | "branch"
+            | "sync_mask"
+            | "new_folder"
+            | "copy_show_advanced"
+            | "packer"
+            | "pack_level"
+            | "copy_target"
+            | "copy_type"
+            | "update_checked"
+            | "update_found"
+    ) || ["left.", "right.", "rename_typed."]
+        .iter()
+        .any(|start| key.starts_with(start))
 }
 
 /// The program and parameters that open `file` in the editor. `template` is
@@ -643,17 +836,22 @@ pub fn parse_font(value: &str) -> (Option<&str>, Option<f32>) {
 }
 
 fn parse_extension_color(value: &str) -> Option<ExtensionColor> {
-    let mut parts = value.split_whitespace();
-    let hex = parts.next()?.strip_prefix('#')?;
-    if hex.len() != 6 {
-        return None;
-    }
-    let rgb = u32::from_str_radix(hex, 16).ok()?;
-    let extensions: Vec<String> = parts
-        .map(|ext| ext.trim_start_matches('.').to_lowercase())
-        .filter(|ext| !ext.is_empty())
-        .collect();
-    (!extensions.is_empty()).then_some(ExtensionColor { rgb, extensions })
+    let (first, rest) = value.split_once(char::is_whitespace)?;
+    let light = parse_color(first)?;
+    let (second, others) = rest
+        .trim_start()
+        .split_once(char::is_whitespace)
+        .unwrap_or((rest, ""));
+    let (dark, extensions) = match parse_color(second) {
+        Some(dark) => (dark, others),
+        None => (light, rest),
+    };
+    let extensions = words(extensions);
+    (!extensions.is_empty()).then_some(ExtensionColor {
+        light,
+        dark,
+        extensions,
+    })
 }
 
 fn parse_window(value: &str) -> Option<WindowPlacement> {
@@ -674,7 +872,8 @@ fn parse_window(value: &str) -> Option<WindowPlacement> {
     })
 }
 
-/// Where settings live, and how they are read and written safely.
+/// Where settings live, and how they are read and written safely. Its path is
+/// the one of `fn.ini`; the state file is beside it.
 #[derive(Debug, Clone)]
 pub struct SettingsFile {
     path: PathBuf,
@@ -684,8 +883,8 @@ pub struct SettingsFile {
 #[derive(Debug)]
 pub struct Loaded {
     pub settings: Settings,
-    /// Set when the file was damaged: it was moved here and the backup (or
-    /// the defaults) used instead.
+    /// Set when a file was damaged: it was moved here and the backup (or the
+    /// defaults) used instead.
     pub damaged: Option<PathBuf>,
 }
 
@@ -766,7 +965,10 @@ impl SettingsFile {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => {}
             }
-            let _ = fs::remove_file(self.backup_path());
+            let state = self.state_path();
+            for file in [self.backup_path(), backup_of(&state), state] {
+                let _ = fs::remove_file(file);
+            }
             for file in copied {
                 let _ = fs::remove_file(file);
             }
@@ -784,74 +986,122 @@ impl SettingsFile {
         self.path.parent().unwrap_or(&self.path)
     }
 
-    fn sibling(&self, suffix: &str) -> PathBuf {
-        let mut name = self.path.file_name().unwrap_or_default().to_os_string();
-        name.push(suffix);
+    /// `fn-state.ini` for `fn.ini`.
+    pub fn state_path(&self) -> PathBuf {
+        let mut name = self.path.file_stem().unwrap_or_default().to_os_string();
+        name.push("-state");
+        if let Some(ending) = self.path.extension() {
+            name.push(".");
+            name.push(ending);
+        }
         self.path.with_file_name(name)
     }
 
     pub fn backup_path(&self) -> PathBuf {
-        self.sibling(".bak")
+        backup_of(&self.path)
     }
 
     /// The settings on disk now, without falling back or moving anything:
     /// used to keep preferences edited in the file while the app runs.
     pub fn read(&self) -> Option<Settings> {
         let text = fs::read_to_string(&self.path).ok()?;
-        Settings::parse(&text)
+        let path = self.state_path();
+        let state = match fs::read_to_string(&path) {
+            Ok(state) => Some(state),
+            // Not while another instance is just replacing it.
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !backup_of(&path).exists() => {
+                None
+            }
+            Err(_) => return None,
+        };
+        Settings::parse(&text, state.as_deref())
     }
 
-    /// Reads the settings, falling back to the backup and then the defaults.
+    /// Reads the settings, falling back to the backups and then the defaults.
     /// Never fails: a damaged file is moved aside (`.damaged`) so the next
     /// save does not overwrite the evidence, and so it is not read again.
     pub fn load(&self) -> Loaded {
-        let read = |path: &Path| -> Result<Option<Settings>, ()> {
-            match fs::read(path) {
-                Ok(bytes) => String::from_utf8(bytes)
-                    .ok()
-                    .and_then(|text| Settings::parse(&text))
-                    .map(Some)
-                    .ok_or(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(_) => Err(()),
-            }
-        };
-        let mut damaged = None;
-        match read(&self.path) {
-            Ok(Some(settings)) => return Loaded { settings, damaged },
-            Ok(None) => {}
-            Err(()) => {
-                let aside = self.sibling(".damaged");
-                if fs::rename(&self.path, &aside).is_ok() {
-                    damaged = Some(aside);
-                }
-            }
+        let (own, damaged) = read_or_backup(&self.path);
+        let (state, damaged_state) = read_or_backup(&self.state_path());
+        // Without settings the state still counts.
+        let own = own.unwrap_or_else(|| format!("version={VERSION}\n{END}\n"));
+        Loaded {
+            settings: Settings::parse(&own, state.as_deref()).unwrap_or_default(),
+            damaged: damaged.or(damaged_state),
         }
-        let settings = match read(&self.backup_path()) {
-            Ok(Some(settings)) => settings,
-            _ => Settings::default(),
-        };
-        Loaded { settings, damaged }
     }
 
-    /// Writes the settings: a temporary file first, flushed to disk, then
-    /// the current file becomes the backup and the new one takes its place.
-    /// A failure at any point leaves a readable file or backup behind.
+    /// Writes both files, each only if something in it is new. The settings
+    /// come last: a file from before there were two holds the state as well,
+    /// until that has its own.
     pub fn save(&self, settings: &Settings) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let temporary = self.sibling(".tmp");
-        {
-            let mut file = fs::File::create(&temporary)?;
-            file.write_all(settings.to_text().as_bytes())?;
-            file.sync_all()?;
-        }
-        if self.path.exists() {
-            fs::rename(&self.path, self.backup_path())?;
-        }
-        fs::rename(&temporary, &self.path)
+        replace(&self.state_path(), &settings.state_to_text())?;
+        replace(&self.path, &settings.to_text())
     }
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+fn backup_of(path: &Path) -> PathBuf {
+    sibling(path, ".bak")
+}
+
+/// The text of a complete file or else of its backup, and where a damaged one
+/// was moved to.
+fn read_or_backup(path: &Path) -> (Option<String>, Option<PathBuf>) {
+    let read = |path: &Path| -> Result<Option<String>, ()> {
+        match fs::read(path) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .ok()
+                .filter(|text| pairs(text).is_some())
+                .map(Some)
+                .ok_or(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+        }
+    };
+    let mut damaged = None;
+    match read(path) {
+        Ok(Some(text)) => return (Some(text), None),
+        Ok(None) => {}
+        Err(()) => {
+            let aside = sibling(path, ".damaged");
+            if fs::rename(path, &aside).is_ok() {
+                damaged = Some(aside);
+            }
+        }
+    }
+    (read(&backup_of(path)).ok().flatten(), damaged)
+}
+
+/// Writes a file: a temporary one first, flushed to disk, then the current
+/// file becomes the backup and the new one takes its place. A failure at any
+/// point leaves a readable file or backup behind.
+fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let backup = backup_of(path);
+    if fs::read(path).is_ok_and(|now| now == text.as_bytes()) {
+        if !backup.exists() {
+            fs::copy(path, backup)?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = sibling(path, ".tmp");
+    {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    if path.exists() {
+        fs::rename(path, backup)?;
+    }
+    fs::rename(&temporary, path)
 }
 
 #[cfg(test)]
@@ -931,7 +1181,8 @@ mod tests {
             ("filter".into(), String::new()),
         ];
         settings.extension_colors = vec![ExtensionColor {
-            rgb: 0x00c0_4000,
+            light: 0x00c0_4000,
+            dark: 0x123456,
             extensions: vec!["exe".into(), "cmd".into()],
         }];
         settings.panels[1].tabs.push(SavedTab {
@@ -956,7 +1207,7 @@ mod tests {
         assert_eq!(find().path(), profile.join("fn.ini"));
 
         // An old file keeps what is in it.
-        fs::write(profile.join("settings.ini"), sample().to_text()).unwrap();
+        fs::write(profile.join("settings.ini"), one_file(&sample())).unwrap();
         fs::write(profile.join("settings.ini.bak"), "before").unwrap();
         assert_eq!(find().load().settings, sample());
         assert!(!profile.join("settings.ini").exists());
@@ -984,6 +1235,7 @@ mod tests {
         let portable = file.move_to(&program, &sample(), false).unwrap();
         assert_eq!(portable.path(), program.join("fn.ini"));
         assert!(profile.join("fn.ini").exists() && profile.join("sync/pair").exists());
+        assert!(program.join("fn-state.ini").exists());
         assert_eq!(fs::read(program.join("sync/pair")).unwrap(), b"known");
 
         // Back: nothing beside the program says that it is portable.
@@ -1025,7 +1277,66 @@ mod tests {
     #[test]
     fn text_round_trips() {
         let settings = sample();
-        assert_eq!(Settings::parse(&settings.to_text()), Some(settings));
+        let (text, state) = (settings.to_text(), settings.state_to_text());
+        assert_eq!(Settings::parse(&text, Some(&state)), Some(settings.clone()));
+        // Each key is in the file it belongs to.
+        assert!(pairs(&text).unwrap().iter().all(|(key, _)| !is_state(key)));
+        assert!(pairs(&state).unwrap().iter().all(|(key, _)| is_state(key)));
+
+        // One file, from before there were two; beside a state file, what it
+        // remembers no longer counts.
+        let old = one_file(&settings);
+        assert_eq!(Settings::parse(&old, None), Some(settings.clone()));
+        let fresh = Settings::default().state_to_text();
+        let both = Settings::parse(&old, Some(&fresh)).unwrap();
+        assert_eq!(both.panels, <[PanelSettings; 2]>::default());
+        assert_eq!(both.font, settings.font);
+    }
+
+    /// As version 1.1 wrote it.
+    fn one_file(settings: &Settings) -> String {
+        let (text, state) = (settings.to_text(), settings.state_to_text());
+        let state = state.replace("version=1\n", "");
+        text.replace("\nend\n", &state)
+    }
+
+    #[test]
+    fn an_old_file_becomes_two_and_only_what_is_new_is_written() {
+        let file = SettingsFile::new(scratch("two").with_file_name("fn.ini"));
+        let folder = file.folder().to_path_buf();
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(file.path(), one_file(&sample())).unwrap();
+        assert_eq!(file.read(), Some(sample()));
+        let mut settings = file.load().settings;
+        assert_eq!(settings, sample());
+        file.save(&settings).unwrap();
+        assert_eq!(file.state_path(), folder.join("fn-state.ini"));
+        let text = || fs::read_to_string(file.path()).unwrap();
+        let before = text();
+        assert!(!before.contains("left.tab"));
+        assert_eq!(file.load().settings, sample());
+
+        // Another tab: the settings, and their backup, stay as they are.
+        let backup = fs::read(file.backup_path()).unwrap();
+        settings.panels[0].active_tab = 0;
+        file.save(&settings).unwrap();
+        assert_eq!(text(), before);
+        assert_eq!(fs::read(file.backup_path()).unwrap(), backup);
+        assert_eq!(file.read(), Some(settings.clone()));
+
+        // A damaged state file costs no settings, and the other way round.
+        fs::write(file.state_path(), "version=1\nleft.tab=na").unwrap();
+        assert_eq!(file.read(), None);
+        let loaded = file.load();
+        assert_eq!(loaded.settings, sample(), "the state before");
+        assert_eq!(loaded.damaged, Some(folder.join("fn-state.ini.damaged")));
+        fs::write(file.path(), "rubbish").unwrap();
+        fs::remove_file(file.backup_path()).unwrap();
+        let loaded = file.load();
+        assert_eq!(loaded.damaged, Some(folder.join("fn.ini.damaged")));
+        assert_eq!(loaded.settings.font, "");
+        assert_eq!(loaded.settings.panels, sample().panels);
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -1043,7 +1354,7 @@ mod tests {
 
     #[test]
     fn the_palette_of_1_0_is_the_dark_theme() {
-        let settings = Settings::parse("version=1\ntheme=navigator\nend\n").unwrap();
+        let settings = Settings::parse("version=1\ntheme=navigator\nend\n", None).unwrap();
         assert_eq!(settings.theme, ThemeChoice::Dark);
     }
 
@@ -1053,17 +1364,21 @@ mod tests {
                     color=#12345 exe\ncolor=#123456\ncolor=#00FF00 .Rs TXT\nleft.tab=name asc relative\n\
                     left.tab=bogus asc C:\\x\nleft.tab=name asc C:\\ok\nleft.columns=60 x 90\n\
                     future.key=1\nno equals sign\nend\n";
-        let settings = Settings::parse(text).unwrap();
+        let settings = Settings::parse(text, None).unwrap();
         assert_eq!(settings.active, Side::Left);
         assert_eq!(settings.split, 0.5);
         assert_eq!(settings.window, None);
         assert_eq!(settings.panels[0].tabs.len(), 1);
         assert_eq!(settings.panels[0].columns, Vec::<i32>::new());
         assert_eq!(settings.theme, ThemeChoice::System);
+        // Added to the standard ones, as in version 1.1.
+        let standard = ExtensionColor::standard();
+        assert_eq!(settings.extension_colors[..standard.len()], standard);
         assert_eq!(
-            settings.extension_colors,
-            vec![ExtensionColor {
-                rgb: 0x00ff00,
+            settings.extension_colors[standard.len()..],
+            [ExtensionColor {
+                light: 0x00ff00,
+                dark: 0x00ff00,
                 extensions: vec!["rs".into(), "txt".into()],
             }]
         );
@@ -1073,13 +1388,13 @@ mod tests {
     fn incomplete_text_is_rejected() {
         let text = sample().to_text();
         let torn = &text[..text.len() / 2];
-        assert_eq!(Settings::parse(torn), None);
+        assert_eq!(Settings::parse(torn, None), None);
         assert_eq!(
-            Settings::parse("left.tab=name asc C:\\\nend\n"),
+            Settings::parse("left.tab=name asc C:\\\nend\n", None),
             None,
             "no version"
         );
-        assert_eq!(Settings::parse(""), None);
+        assert_eq!(Settings::parse("", None), None);
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -1100,7 +1415,9 @@ mod tests {
         let loaded = file.load();
         assert_eq!(loaded.settings, first);
         assert!(loaded.damaged.is_none());
-        let backup = Settings::parse(&fs::read_to_string(file.backup_path()).unwrap()).unwrap();
+        let text = |path: &Path| fs::read_to_string(path).unwrap();
+        let state = text(&backup_of(&file.state_path()));
+        let backup = Settings::parse(&text(file.path()), Some(&state)).unwrap();
         assert_eq!(backup.split, 0.4, "the previous save is the backup");
         let _ = fs::remove_dir_all(file.path().parent().unwrap());
     }
@@ -1118,6 +1435,8 @@ mod tests {
         assert!(aside.exists() && !file.path().exists());
 
         // Without a usable backup: defaults.
+        fs::remove_file(file.state_path()).unwrap();
+        fs::remove_file(backup_of(&file.state_path())).unwrap();
         fs::write(file.path(), [0xff, 0xfe, 0x00]).unwrap();
         fs::remove_file(file.backup_path()).unwrap();
         let loaded = file.load();

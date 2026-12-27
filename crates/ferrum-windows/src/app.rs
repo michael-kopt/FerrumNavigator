@@ -10,6 +10,7 @@
 //! of a model call, never while messages are sent to controls.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -28,16 +29,17 @@ use ferrum_core::plan::{self, Destination, Operation};
 use ferrum_core::rename::{self, Preset, Typed};
 use ferrum_core::rename_job::{self, Renamed, Work};
 use ferrum_core::settings::{
-    CopySettings, ExtensionColor, Loaded, PanelSettings, SavedTab, Settings, SettingsFile, TabFile,
-    ThemeChoice, WindowPlacement, editor_command, parse_font,
+    CopySettings, ExtensionColor, Icons, Loaded, PanelSettings, SavedTab, Settings, SettingsFile,
+    TabFile, ThemeChoice, WindowPlacement, editor_command, parse_font,
 };
+use ferrum_core::tuning::{self, Tuning};
 use ferrum_core::update::{self, Version};
 use ferrum_core::zip::Content;
 use ferrum_core::{
     BranchOptions, Command, Effects, Entry, Filter, Found, Navigator, Panel, Row, Side, SortKey,
     TabLock, TabState, TabTag, ViewChange, Waker, location, metrics, text,
 };
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{COLORREF, POINT};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, COLOR_WINDOW, CreateFontIndirectW, CreateSolidBrush, DEFAULT_CHARSET,
@@ -100,17 +102,17 @@ use crate::chrome::{self, FunctionStrip, MenuCommand, PopupItem};
 use crate::clipboard;
 use crate::copy_ops::WindowsOps;
 use crate::dark;
-use crate::dialogs;
+use crate::dialogs::{self, Weight};
 use crate::drives::{self, Space, WM_APP_SPACE};
 use crate::drop_target::{self, Dropped};
 use crate::file_dialog;
 use crate::find;
 use crate::fs_enum::FindFileEnumerator;
-use crate::icons::{IconCache, IconMode, WM_APP_ICONS, destroy_list};
+use crate::icons::{IconCache, WM_APP_ICONS, destroy_list};
 use crate::menu_bar;
 use crate::multi_rename;
 use crate::new_folder;
-use crate::panel_view::{NameLook, Palette, PanelView, Theme, column_sort_key};
+use crate::panel_view::{NameLook, Palette, PanelView, Theme, WAIT_TIMER, column_sort_key};
 use crate::probe;
 use crate::settings_window::{self, Place};
 use crate::shell;
@@ -143,13 +145,6 @@ const WM_APP_COMPARING: u32 = WM_APP + 7;
 /// lParam is a `Box<QuickLoaded>`.
 const WM_APP_QUICK_LOADED: u32 = WM_APP + 11;
 
-/// Initial window size at 96 DPI.
-const INITIAL_WIDTH: i32 = 1200;
-const INITIAL_HEIGHT: i32 = 760;
-/// How often a running comparison says how far it is.
-const PROGRESS: Duration = Duration::from_millis(250);
-/// Splitter gap at 96 DPI.
-const SPLITTER: i32 = 6;
 /// Typed characters further apart than this start a new type-ahead prefix.
 const TYPE_AHEAD_RESET: std::time::Duration = std::time::Duration::from_millis(1000);
 /// History menu ids: back places are HISTORY_BACK + steps, forward places
@@ -178,9 +173,10 @@ pub fn run() -> Result<u8> {
     sync_window::register_class()?;
     transfer::register_class()?;
     background::register_class()?;
+    let file = settings_file();
+    let loaded = file.load();
+    tuning::set(&loaded.settings.tuning);
     let result = create_main_window(instance).and_then(|hwnd| {
-        let file = settings_file();
-        let loaded = file.load();
         let app = App::create(hwnd, instance, file)?;
         let app = Box::into_raw(Box::new(app));
         // SAFETY: stores a pointer that stays valid until after the message
@@ -455,6 +451,8 @@ struct App {
     naming: Cell<usize>,
     /// The click under way chose another tab.
     tab_chosen: Cell<bool>,
+    /// The tab that the left button is down on.
+    tab_dragged: Cell<Option<usize>>,
     /// The space of each panel's drive.
     space: RefCell<[DriveSpace; 2]>,
     /// Exit as soon as the stopped jobs have ended.
@@ -483,10 +481,6 @@ const RENAME_TIMER: usize = 0xF402;
 /// Of the main window.
 const TRANSFER_TIMER: usize = 0xF403;
 const QUICK_TIMER: usize = 0xF404;
-/// How long the cursor rests on a file before the quick view reads it.
-const QUICK_DELAY: u32 = 100;
-/// The right button opens the menu when it is held this long.
-const HOLD_MS: u32 = 500;
 /// Clicks further apart than this are not one gesture.
 const SLOW_CLICK: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -534,7 +528,9 @@ struct Prefs {
     folder_brackets: bool,
     lock_split: bool,
     keys: Vec<(String, String)>,
+    icons: Icons,
     extension_colors: Vec<ExtensionColor>,
+    tuning: Tuning,
     editor: String,
     winrar: String,
     unpack_ask_gb: u64,
@@ -631,11 +627,12 @@ impl App {
             dragging: Cell::new(false),
             shell_menu: RefCell::new(None),
             separator: crate::format::thousands_separator(),
-            icons: RefCell::new(IconCache::new(IconMode::from_env(), hwnd)),
+            icons: RefCell::new(IconCache::new(hwnd)),
             prompt: Cell::new(None),
             prompt_held: Cell::new(false),
             naming: Cell::default(),
             tab_chosen: Cell::default(),
+            tab_dragged: Cell::default(),
             space: RefCell::default(),
             right_press: Cell::new(None),
             clicked: RefCell::new(None),
@@ -665,14 +662,12 @@ impl App {
         let Ok(mut icons) = self.icons.try_borrow_mut() else {
             return;
         };
-        let (new, old) = icons.rebuild(size, &palette);
+        let (new, old) = icons.rebuild(self.prefs.borrow().icons, size, &palette);
         drop(icons);
         // Setting the image list makes the lists ask for display info, which
         // borrows the cache again, so no borrow is held here.
-        if let Some(list) = new {
-            for view in &self.views {
-                view.set_image_list(list);
-            }
+        for view in &self.views {
+            view.set_image_list(new);
         }
         if let Some(old) = old {
             destroy_list(old);
@@ -814,7 +809,9 @@ impl App {
             folder_brackets: prefs.folder_brackets,
             lock_split: prefs.lock_split,
             keys: prefs.keys,
+            icons: prefs.icons,
             extension_colors: prefs.extension_colors,
+            tuning: prefs.tuning,
             editor: prefs.editor,
             winrar: prefs.winrar,
             unpack_ask_gb: prefs.unpack_ask_gb,
@@ -889,7 +886,7 @@ impl App {
             return;
         }
         let bar = self.theme.borrow().bar_height;
-        let gap = self.scale(SPLITTER);
+        let gap = self.scale(tuning::numbers().splitter_width as i32);
         let width = client.right - client.left;
         let mut height = client.bottom - client.top;
         if self.prefs.try_borrow().is_ok_and(|p| p.function_keys) {
@@ -914,7 +911,12 @@ impl App {
             // SAFETY: starts or ends a timer of a live window.
             unsafe {
                 if self.transfers.shown() {
-                    SetTimer(Some(self.hwnd), TRANSFER_TIMER, 300, None);
+                    SetTimer(
+                        Some(self.hwnd),
+                        TRANSFER_TIMER,
+                        tuning::numbers().background_update_ms as u32,
+                        None,
+                    );
                 } else {
                     let _ = KillTimer(Some(self.hwnd), TRANSFER_TIMER);
                 }
@@ -1076,6 +1078,10 @@ impl App {
                     set_lock(TabLock::Home(home));
                 }
             }
+            A::MoveTabLeft if index > 0 => {
+                self.edit_model(|nav| nav.move_tab(side, index, index - 1));
+            }
+            A::MoveTabRight => self.edit_model(|nav| nav.move_tab(side, index, index + 1)),
             A::CopyTab => self.edit_model(|nav| nav.copy_tab(side, index)),
             A::SaveTabs | A::SaveTabsBoth => self.save_tabs(side, action == A::SaveTabsBoth),
             A::LoadTabs | A::ReplaceTabs => self.load_tabs(side, action == A::ReplaceTabs),
@@ -1084,7 +1090,7 @@ impl App {
                     return;
                 }
                 let question = "This tab is locked. Close it anyway?";
-                if tag.lock == TabLock::Open || self.confirm(question, true) {
+                if tag.lock == TabLock::Open || self.confirm(question, Weight::Careful) {
                     self.edit_model(|nav| nav.close_tab(side, index));
                 }
             }
@@ -1343,7 +1349,12 @@ impl App {
         unsafe {
             SetCapture(list);
             if row.is_some() {
-                SetTimer(Some(list), HOLD_TIMER, HOLD_MS, None);
+                SetTimer(
+                    Some(list),
+                    HOLD_TIMER,
+                    tuning::numbers().hold_ms as u32,
+                    None,
+                );
             }
         }
         self.right_press.set(Some((side, row, POINT { x, y })));
@@ -1607,7 +1618,14 @@ impl App {
         quick.cancel.store(true, Ordering::Relaxed);
         quick.cancel = Arc::default();
         // SAFETY: (re)starts a timer of the live main window.
-        unsafe { SetTimer(Some(self.hwnd), QUICK_TIMER, QUICK_DELAY, None) };
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                QUICK_TIMER,
+                tuning::numbers().quick_view_ms as u32,
+                None,
+            )
+        };
     }
 
     /// Reads what the quick view is to show, on a thread.
@@ -1695,7 +1713,7 @@ impl App {
                 };
                 let mut told = Instant::now();
                 let go_on = &mut |found: &Contents| {
-                    if told.elapsed() > PROGRESS {
+                    if told.elapsed() > archive_progress() {
                         told = Instant::now();
                         note(found, "\n\nCounting\u{2026}");
                     }
@@ -1842,7 +1860,7 @@ impl App {
                 let mut told = Instant::now();
                 let found =
                     compare::compare(&sides, options, &*archives, &cancel, &mut |percent| {
-                        if told.elapsed() < PROGRESS {
+                        if told.elapsed() < archive_progress() {
                             return;
                         }
                         told = Instant::now();
@@ -1988,8 +2006,8 @@ impl App {
     }
 
     /// Asks a yes/no question; `risky` makes No the default.
-    fn confirm(&self, message: &str, risky: bool) -> bool {
-        dialogs::ask(self.hwnd, ferrum_core::APP_NAME, message, risky)
+    fn confirm(&self, message: &str, weight: Weight) -> bool {
+        dialogs::ask(self.hwnd, ferrum_core::APP_NAME, message, weight)
     }
 
     /// F7: asks for a name, makes the folder (and any missing parents) and
@@ -2242,7 +2260,7 @@ impl App {
                 self.warn(&text);
                 false
             } else {
-                self.confirm(&format!("{text}{question}"), false)
+                self.confirm(&format!("{text}{question}"), Weight::Think)
             };
             let failed: String = job
                 .dismiss(delete)
@@ -2258,7 +2276,7 @@ impl App {
     /// After a multi-rename that was cut short.
     fn offer_old_names(&self, job: Interrupted, text: &str, renamed: &[Renamed]) {
         let question = format!("{text}\n\nGive these items their old names back?");
-        if self.confirm(&question, false) {
+        if self.confirm(&question, Weight::Think) {
             let root = renamed[0].from.parent().unwrap_or(Path::new(""));
             let outcome = rename_job::run(
                 &Work::undo(renamed),
@@ -2328,7 +2346,7 @@ impl App {
         }
         let stop = self.confirm(
             "Files are still being copied or moved. Stop and exit?\n\nWhat is finished stays.",
-            true,
+            Weight::Careful,
         );
         if stop && !transfer::running() {
             return true;
@@ -2401,12 +2419,13 @@ impl App {
             what.push_str(transfer::INCOMPLETE);
         }
         let asked = match mode {
-            DeleteMode::Recycle => {
-                self.confirm(&format!("Move to the Recycle Bin?\n\n{what}"), false)
-            }
+            DeleteMode::Recycle => self.confirm(
+                &format!("Move to the Recycle Bin?\n\n{what}"),
+                Weight::Think,
+            ),
             DeleteMode::Permanent => self.confirm(
                 &format!("Delete permanently? This cannot be undone.\n\n{what}"),
-                true,
+                Weight::Final,
             ),
         };
         if !asked {
@@ -2574,6 +2593,8 @@ impl App {
             | A::LockTab
             | A::LockTabLoosely
             | A::CopyTab
+            | A::MoveTabLeft
+            | A::MoveTabRight
             | A::SaveTabs
             | A::SaveTabsBoth
             | A::LoadTabs
@@ -3365,6 +3386,20 @@ impl App {
         }
     }
 
+    /// The mouse moved over a tab strip with the left button down.
+    fn drag_tab(&self, view: &PanelView) {
+        let Some(from) = self.tab_dragged.get() else {
+            return;
+        };
+        let to = view.tab_drop(from, pointer());
+        if from != to {
+            self.tab_dragged.set(Some(to));
+            // Letting go is not a click on the tab.
+            self.tab_chosen.set(true);
+            self.edit_model(|nav| nav.move_tab(view.side, from, to));
+        }
+    }
+
     fn on_notify(&self, header: &NMHDR, lparam: LPARAM) -> Option<LRESULT> {
         if header.code == TCN_SELCHANGE
             && let Some(view) = self.views.iter().find(|v| v.tabs == header.hwndFrom)
@@ -3574,6 +3609,7 @@ impl App {
         let mut prefs = self.prefs.borrow_mut();
         prefs.take_changes(before, after);
         self.archives.set_winrar(&prefs.winrar);
+        tuning::set(&prefs.tuning);
         drop(prefs);
         self.apply_preferences();
     }
@@ -3695,7 +3731,7 @@ impl App {
              Nothing is downloaded or replaced by itself.",
             ferrum_core::VERSION
         );
-        if self.confirm(&question, false) {
+        if self.confirm(&question, Weight::Plain) {
             let target = self.hwnd.0 as usize;
             shell::open(PathBuf::from(update::page()), move |message| {
                 post_error(target, message)
@@ -4206,14 +4242,22 @@ fn create_theme(dpi: u32, prefs: &Prefs) -> Theme {
         ThemeChoice::System => Palette::light(),
     };
     crate::skin::set(palette);
-    let extension_colors = prefs
+    let color_of = |color: &ExtensionColor| {
+        let dark = palette.is_dark();
+        Palette::from_rgb(if dark { color.dark } else { color.light })
+    };
+    // Of an extension that is there twice the last one stays.
+    let mut extension_colors: HashMap<String, COLORREF> = prefs
         .extension_colors
         .iter()
         .flat_map(|color| {
-            let value = Palette::from_rgb(color.rgb);
+            let value = color_of(color);
             color.extensions.iter().map(move |ext| (ext.clone(), value))
         })
         .collect();
+    let other_color = extension_colors
+        .remove(ExtensionColor::OTHERS)
+        .unwrap_or(palette.text);
     // SAFETY: plain GDI object creation; the theme deletes them in Drop.
     let brushes = [
         palette.cursor,
@@ -4231,6 +4275,7 @@ fn create_theme(dpi: u32, prefs: &Prefs) -> Theme {
         bar_height: text_height + text_height / 2 + 8 * dpi as i32 / 96,
         palette,
         extension_colors,
+        other_color,
         brushes,
     }
 }
@@ -4390,6 +4435,12 @@ unsafe extern "system" fn list_proc(
             app.take_right_press();
             default()
         }
+        (WM_TIMER, Some(app)) if wparam.0 == WAIT_TIMER => {
+            if let Ok(nav) = app.nav.try_borrow() {
+                app.view(side).end_wait(nav.panel(side));
+            }
+            LRESULT(0)
+        }
         (WM_TIMER, Some(app)) if wparam.0 == HOLD_TIMER => {
             app.on_right_held();
             LRESULT(0)
@@ -4475,6 +4526,38 @@ unsafe extern "system" fn tabs_proc(
     if msg == WM_NCDESTROY {
         // SAFETY: removes the subclass installed at creation.
         let _ = unsafe { RemoveWindowSubclass(hwnd, Some(tabs_proc), id) };
+    }
+    // SAFETY: as above.
+    if let Some(app) = unsafe { app.as_ref() }
+        && let Some(view) = app.views.iter().find(|view| view.tabs == hwnd)
+    {
+        match msg {
+            WM_LBUTTONDOWN => {
+                app.tab_chosen.set(false);
+                let pressed = view.tab_at(pointer());
+                // SAFETY: the click selects the tab; then the mouse is
+                // captured until the button is up.
+                let result = unsafe {
+                    let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    if pressed.is_some() {
+                        SetCapture(hwnd);
+                    }
+                    result
+                };
+                app.tab_dragged.set(pressed);
+                return result;
+            }
+            WM_MOUSEMOVE if app.tab_dragged.get().is_some() => {
+                app.drag_tab(view);
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP if app.tab_dragged.take().is_some() => {
+                // SAFETY: ends the capture from above.
+                let _ = unsafe { ReleaseCapture() };
+            }
+            WM_CAPTURECHANGED => app.tab_dragged.set(None),
+            _ => {}
+        }
     }
     // SAFETY: forwards the unmodified message along the subclass chain.
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
@@ -4595,8 +4678,8 @@ fn create_main_window(instance: HINSTANCE) -> Result<HWND> {
             None,
             0,
             0,
-            INITIAL_WIDTH * dpi / 96,
-            INITIAL_HEIGHT * dpi / 96,
+            tuning::numbers().start_width as i32 * dpi / 96,
+            tuning::numbers().start_height as i32 * dpi / 96,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
@@ -4688,6 +4771,11 @@ fn merge_effects(into: &mut Effects, other: Effects) {
     }
 }
 
+/// How often the progress of reading an archive is shown.
+fn archive_progress() -> Duration {
+    tuning::ms(tuning::numbers().archive_progress_ms)
+}
+
 /// Seconds since 1970.
 fn unix_now() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -4705,7 +4793,7 @@ impl Prefs {
             )*};
         }
         take!(theme font function_keys programs_first full_names fit_columns folder_brackets);
-        take!(keys extension_colors editor winrar unpack_ask_gb unpack_ask_files);
+        take!(icons tuning keys extension_colors editor winrar unpack_ask_gb unpack_ask_files);
         take!(compare_seconds update_check lock_split);
     }
 }
@@ -4722,7 +4810,9 @@ impl From<&Settings> for Prefs {
             folder_brackets: settings.folder_brackets,
             lock_split: settings.lock_split,
             keys: settings.keys.clone(),
+            icons: settings.icons,
             extension_colors: settings.extension_colors.clone(),
+            tuning: settings.tuning.clone(),
             editor: settings.editor.clone(),
             winrar: settings.winrar.clone(),
             unpack_ask_gb: settings.unpack_ask_gb,

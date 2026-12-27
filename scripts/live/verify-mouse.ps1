@@ -110,7 +110,7 @@ Check 'and used at the next start' ((Names) -eq '.. docs other run tool beta gam
 Quit
 }
 catch { Check 'the script ran to its end' $false "$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; [D]::mouse_event(20, 0, 0, 0, [UIntPtr]::Zero); if ($p -and -not $p.HasExited) { $p.Kill() } }
-finally { Start-Sleep -Milliseconds 300; Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item "$env:FERRUM_SETTINGS*" -Force -ErrorAction SilentlyContinue }
+finally { Start-Sleep -Milliseconds 300; Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -Force -ErrorAction SilentlyContinue }
 & (Join-Path $PSScriptRoot 'shot-themes.ps1') -Exe $Exe -Out $out
 Write-Host "$failures failure(s)"
 exit [int]($failures -gt 0)

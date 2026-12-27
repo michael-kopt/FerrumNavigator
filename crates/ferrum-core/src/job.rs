@@ -32,9 +32,7 @@ use crate::entry::Entry;
 use crate::journal::{self, Journal, Record};
 use crate::loader::{Enumerator, Waker};
 use crate::plan::{Inside, NodeKind, Stamp, Step, Steps, Totals, kind_of};
-
-/// FAT keeps times to two seconds.
-const TIME_TOLERANCE: Duration = Duration::from_secs(2);
+use crate::tuning;
 
 /// What a copy could not carry over.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -303,9 +301,6 @@ struct Settler {
     settled: Receiver<(PathBuf, Option<Kept>)>,
     waiting: usize,
 }
-
-/// So many files may wait for the disk before the job waits, too.
-const SETTLING: usize = 4;
 
 /// Removes the original of a moved file, or tells why it is still there.
 fn settle(ops: &dyn FileOps, moved: &Moved) -> Option<Kept> {
@@ -698,7 +693,8 @@ impl<'a> Runner<'a> {
         }
         thread::scope(|scope| {
             let ops = self.ops;
-            let (queue, work) = mpsc::sync_channel::<Moved>(SETTLING);
+            let (queue, work) =
+                mpsc::sync_channel::<Moved>(tuning::numbers().transfer_settling as usize);
             let (tell, settled) = mpsc::channel();
             let settling = thread::Builder::new()
                 .name("file-job-settle".to_owned())
@@ -1351,7 +1347,8 @@ fn real_stamp(metadata: &std::fs::Metadata) -> Stamp {
 fn same_time(a: Stamp, b: Stamp) -> bool {
     match (a.modified, b.modified) {
         (Some(a), Some(b)) => {
-            a.duration_since(b).unwrap_or_else(|e| e.duration()) <= TIME_TOLERANCE
+            a.duration_since(b).unwrap_or_else(|e| e.duration())
+                <= Duration::from_secs(tuning::numbers().same_time_seconds)
         }
         (a, b) => a == b,
     }

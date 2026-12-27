@@ -3,7 +3,9 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use crate::panel_view::Palette;
+use ferrum_core::tuning;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_BTNSHADOW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect,
     GetSysColorBrush, PAINTSTRUCT,
@@ -12,16 +14,14 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 /// Parts of the bar that each remember a speed.
 const PARTS: usize = 250;
-/// The speed shown is that of the last moments, the time left is
-/// reckoned from more, so that it does not jump about.
-const SHORT: Duration = Duration::from_secs(2);
-const LONG: Duration = Duration::from_secs(12);
 /// Less than this says nothing about the speed.
 const LEAST: Duration = Duration::from_millis(250);
 
-/// 0x00BBGGRR.
-const SPEED: COLORREF = COLORREF(0x0025_B006);
-const DONE: COLORREF = COLORREF(0x00A6_E6A8);
+/// The time left is reckoned from more than the speed shown, so that it does
+/// not jump about.
+fn long() -> Duration {
+    Duration::from_secs(tuning::numbers().time_left_seconds)
+}
 
 #[derive(Debug, Default)]
 pub struct Meter {
@@ -36,7 +36,7 @@ impl Meter {
     /// the work.
     pub fn note(&mut self, now: Instant, bytes: u64, share: f64) {
         self.samples
-            .retain(|(at, _)| now.duration_since(*at) <= LONG);
+            .retain(|(at, _)| now.duration_since(*at) <= long());
         self.samples.push_back((now, bytes));
         let filled = (share.clamp(0.0, 1.0) * PARTS as f64) as usize;
         let speed = self.speed().unwrap_or(0.0);
@@ -68,12 +68,12 @@ impl Meter {
 
     /// Bytes per second just now.
     pub fn speed(&self) -> Option<f64> {
-        self.over(SHORT)
+        self.over(Duration::from_secs(tuning::numbers().speed_seconds))
     }
 
     /// Seconds that `rest` bytes still take.
     pub fn left(&self, rest: u64) -> Option<u64> {
-        let speed = self.over(LONG).filter(|speed| *speed >= 1.0)?;
+        let speed = self.over(long()).filter(|speed| *speed >= 1.0)?;
         Some((rest as f64 / speed).ceil() as u64)
     }
 
@@ -93,7 +93,10 @@ impl Meter {
             let (top, bottom) = (area.top + 1, area.bottom - 1);
             let width = f64::from((right - left).max(0));
             let end = left + (width * share.clamp(0.0, 1.0)).round() as i32;
-            let (speed, done) = (CreateSolidBrush(SPEED), CreateSolidBrush(DONE));
+            let shade = usize::from(crate::skin::palette().is_dark());
+            let colors = &tuning::get().colors[shade];
+            let brush = |color| CreateSolidBrush(Palette::from_rgb(color));
+            let (speed, done) = (brush(colors.speed), brush(colors.done));
             let most = self.speeds.iter().copied().fold(0.0, f64::max);
             let at = |part: usize| left + (width * part as f64 / PARTS as f64).round() as i32;
             let mut x = left;

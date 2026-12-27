@@ -25,7 +25,7 @@ try {
     [IO.File]::WriteAllText("$dir\fn.ini", "version=1`r`nend`r`n")
     $first = Run-Once
     Check 'it starts and ends cleanly, with its own settings' ($first -match 'Ferrum Navigator.*\|True\|0$') $first
-    Check 'which it writes beside itself' ((Get-Content "$dir\fn.ini" -Raw) -match 'left\.tab=' -and (Test-Path "$dir\fn.ini.bak") -and -not (Test-Path "$dir\fn.ini.damaged")) 'not written'
+    Check 'which it writes beside itself' ((Get-Content "$dir\fn-state.ini" -Raw) -match 'left\.tab=' -and (Get-Content "$dir\fn.ini" -Raw) -match '\[Display\]' -and (Test-Path "$dir\fn.ini.bak") -and -not (Test-Path "$dir\fn.ini.damaged")) 'not written'
     Check 'and the profile is left alone' ($before -eq (State)) 'changed'
     [IO.File]::WriteAllText("$dir\fn.ini", 'rubbish')
     $p = Start-Process $exe -PassThru; [void](WaitFor { Test-Path "$dir\fn.ini.damaged" }); Start-Sleep -Milliseconds 300; $p.Kill(); $p.WaitForExit()

@@ -39,17 +39,17 @@ foreach ($c in @("$local\scripts.zip", "$fn\scripts-$id.zip"), @("$local\go.ps1"
 $r = Guest 30 runProgramInGuest -noWait -activeWindow -interactive "$fn\pwsh\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -File "$fn\go-$id.ps1"; if ($VmExit) { throw "starting: $r" }
 $sw = [Diagnostics.Stopwatch]::StartNew(); $sum = "$local\summary.txt"
 while ($sw.Elapsed.TotalMinutes -lt 30) { Start-Sleep 10; [void](Guest 20 copyFileFromGuestToHost "$fn\out\$id\summary.txt" $sum); if ((Test-Path $sum) -and (Get-Content $sum -Tail 1) -eq 'done') { break } }
-if ('tabs' -in $Names) { foreach ($n in 'tabs-menu', 'tabs-split', 'tabs-fit', 'tabs-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
+if ('tabs' -in $Names) { foreach ($n in 'tabs-menu', 'tabs-split', 'tabs-fit', 'tabs-dark', 'tabs-moved') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
 if ('queue' -in $Names) { foreach ($n in 'queue-ask', 'queue-ask-all', 'queue-bar', 'queue-marked', 'queue-progress', 'queue-list', 'queue-light', 'queue-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
 if ('scale' -in $Names) { foreach ($n in 1..4) { [void](Guest 30 copyFileFromGuestToHost "$fn\out\scale-$n.png" "$local\scale-$n.png") } }
 if ('sync' -in $Names) { foreach ($n in 'sync-like-tc', 'sync-asymmetric', 'sync-both') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
 if ('syncrun' -in $Names) { foreach ($n in ,'copy-stopped') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
 if ('rename' -in $Names) { foreach ($n in 'rename-like-tc', 'rename-range', 'rename-problem', 'rename-preview') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
 if ('look' -in $Names) { foreach ($n in 'light','dark','space','branch','branch-dark','pack-light','ask-dark','pack-dark','find-dark','rename-dark','sync-dark','transfers-dark','ask-light','find-light','rename-light','sync-light') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\look-$n.png" "$local\look-$n.png") } }
-if ('settings' -in $Names) { foreach ($n in 'display-dark','programs-dark','general-dark','display-light','menu-dark','menu-light') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\settings-$n.png" "$local\settings-$n.png") } }
+if ('settings' -in $Names) { foreach ($n in 'display-dark','programs-dark','general-dark','colors-dark','icons-none','icons-original','display-light','menu-dark','menu-light') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\settings-$n.png" "$local\settings-$n.png") } }
 if ('menus' -in $Names) { foreach ($n in 'menus-mark', 'menus-view', 'menus-view-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
 if ('quick' -in $Names) { foreach ($n in 'quick-light', 'quick-folder', 'quick-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
-if ('dialogs' -in $Names) { foreach ($n in 'folder', 'folder-menu', 'delete', 'conflict', 'separator', 'counting', 'folder-light', 'delete-light') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\dialogs-$n.png" "$local\dialogs-$n.png") } }
+if ('dialogs' -in $Names) { foreach ($n in 'folder', 'folder-menu', 'delete', 'conflict', 'separator', 'counting', 'folder-light', 'delete-light', 'forever', 'forever-light', 'told') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\dialogs-$n.png" "$local\dialogs-$n.png") } }
 if ('mouse' -in $Names) { foreach ($n in 'mouse-rename', 'mouse-hidden', 'theme-light', 'theme-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
 foreach ($n in $Names) { [void](Guest 20 copyFileFromGuestToHost "$fn\out\$id\$n.log" "$local\$n.log") }
 "after $([int]$sw.Elapsed.TotalSeconds) s, logs in $local"; Get-Content $sum

@@ -199,7 +199,7 @@ $p.Refresh(); $script:main = $p.MainWindowHandle; Quit
 } catch { Check 'the script ran to its end' $false "$_ at line $($_.InvocationInfo.ScriptLineNumber)" }
 finally { if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() } }
 $ErrorActionPreference = 'Continue'
-Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 Clean
 if ((Test-Path $jobs) -and -not (Get-ChildItem $jobs)) { Remove-Item $jobs }
 Write-Host "$failures failure(s)"

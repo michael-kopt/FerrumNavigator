@@ -55,7 +55,7 @@ Quit
 
 # A day later, offline
 $state.listener.Stop()
-[IO.File]::WriteAllText($ini, ((Ini) -replace 'update_checked=\d+', 'update_checked=1000'))
+$stateFile = $ini -replace '\.ini$', '-state.ini'; [IO.File]::WriteAllText($stateFile, ((Get-Content $stateFile -Raw) -replace 'update_checked=\d+', 'update_checked=1000'))
 $sw = [Diagnostics.Stopwatch]::StartNew(); Launch @("`"$fx`"", "`"$fx`""); $before = Seen; Start-Sleep -Milliseconds 2500
 Check 'offline the start is quiet' ([W]::FindWindow('#32770', 'Ferrum Navigator') -eq [IntPtr]::Zero -and (Seen) -eq $before) 'a dialog'
 $sw.Restart(); Key @(0x24); Check 'and the panels answer' ($sw.ElapsedMilliseconds -lt 200) "$($sw.ElapsedMilliseconds) ms"
@@ -68,7 +68,7 @@ Check 'switching it off in the file holds' ((Ini) -match 'update_check=0') ((Ini
 } catch { Check 'the script ran to its end' $false "$_ at line $($_.InvocationInfo.ScriptLineNumber)" }
 finally { if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() }; $state.listener.Stop(); $shellPs.Dispose(); $env:FERRUM_UPDATE_PORT = $null }
 $ErrorActionPreference = 'Continue'
-Remove-Item "$ini*" -ErrorAction SilentlyContinue; Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item "$($ini -replace '\.ini$')*" -ErrorAction SilentlyContinue; Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue
 if ((Test-Path "$TestWork\jobs") -and -not (Get-ChildItem "$TestWork\jobs")) { Remove-Item "$TestWork\jobs" }
 Write-Host "$failures failure(s)"
 exit $failures

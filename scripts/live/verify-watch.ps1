@@ -33,7 +33,7 @@ New-Item -ItemType Directory (Join-Path $work 'gone') | Out-Null
 
 # Settings of its own, empty: no saved tabs or window placement.
 $env:FERRUM_SETTINGS = Join-Path $TestWork "ferrum-verify-$PID.ini"
-Remove-Item "$env:FERRUM_SETTINGS*" -ErrorAction SilentlyContinue
+Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
 $p = Start-Process $Exe -ArgumentList "`"$work`"", "`"$work\gone`"" -PassThru
 Start-Sleep -Milliseconds 1200
 $p.Refresh()

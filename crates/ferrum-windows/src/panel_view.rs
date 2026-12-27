@@ -16,7 +16,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use ferrum_core::{Entry, FileGroup, IconKind, Panel, Row, Side, SortKey, ViewChange, text};
+use ferrum_core::tuning::{self, Colors};
+use ferrum_core::{Entry, IconKind, Panel, Row, Side, SortKey, ViewChange, text};
+use windows::Win32::Graphics::Gdi::{
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
+};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, WM_SETREDRAW};
 
 use crate::glyphs::{self, Shade};
 use crate::{accessible, dark};
@@ -80,6 +85,8 @@ const MODIFIED: usize = 3;
 const ATTRIBUTES: usize = 4;
 /// Above this many rows, dates are taken to be as wide as they get.
 const DATES_MEASURED: usize = 1000;
+/// Of a list: it has waited long enough for a folder.
+pub const WAIT_TIMER: usize = 0xF405;
 
 pub fn column_sort_key(column: i32) -> Option<SortKey> {
     usize::try_from(column)
@@ -107,6 +114,8 @@ pub struct Theme {
     pub palette: Palette,
     /// Text colors by lower-case extension. Ignored in high contrast.
     pub extension_colors: HashMap<String, COLORREF>,
+    /// Of files with other extensions.
+    pub other_color: COLORREF,
     /// Solid brushes: the cursor, inactive path bars, status lines, the ground
     /// of the lists and text fields, and the active path bar.
     /// Deleted with the theme.
@@ -131,10 +140,11 @@ pub struct Palette {
     pub bar_active_text: COLORREF,
     pub bar: COLORREF,
     pub bar_text: COLORREF,
-}
-
-const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
+    /// Questions that need a thought, and those about what cannot be undone.
+    pub warning: COLORREF,
+    pub danger: COLORREF,
+    /// Frames and lines.
+    pub line: COLORREF,
 }
 
 impl Palette {
@@ -153,44 +163,42 @@ impl Palette {
             bar_active_text: sys_color(COLOR_HIGHLIGHTTEXT),
             bar: sys_color(COLOR_BTNFACE),
             bar_text: sys_color(COLOR_BTNTEXT),
+            warning: sys_color(COLOR_BTNTEXT),
+            danger: sys_color(COLOR_BTNTEXT),
+            line: sys_color(COLOR_BTNTEXT),
         }
     }
 
     /// Black on a very light grey, with DOS Navigator's cursor: black on cyan.
     pub fn light() -> Self {
-        Self {
-            shade: Some(Shade::Light),
-            window: rgb(0xEC, 0xEC, 0xEC),
-            text: rgb(0, 0, 0),
-            dim: rgb(0x5C, 0x5C, 0x5C),
-            cursor: rgb(0, 0xAA, 0xAA),
-            cursor_text: rgb(0, 0, 0),
-            // The red of marks, darker to be read on cyan.
-            cursor_mark: rgb(0x80, 0, 0),
-            mark: rgb(0xB8, 0, 0),
-            bar_active: rgb(0xEC, 0xEC, 0xEC),
-            bar_active_text: rgb(0, 0, 0),
-            bar: rgb(0xDA, 0xDA, 0xDA),
-            bar_text: rgb(0, 0, 0),
-        }
+        Self::of(Shade::Light)
     }
 
     /// White and grey on near black, with yellow marks and black on teal for
     /// the cursor.
     pub fn dark() -> Self {
+        Self::of(Shade::Dark)
+    }
+
+    fn of(shade: Shade) -> Self {
+        let colors: &Colors = &tuning::get().colors[shade as usize];
+        let rgb = Self::from_rgb;
         Self {
-            shade: Some(Shade::Dark),
-            window: rgb(0x14, 0x17, 0x18),
-            text: rgb(0xFF, 0xFF, 0xFF),
-            dim: rgb(0x90, 0x90, 0x90),
-            cursor: rgb(0, 0x83, 0x83),
-            cursor_text: rgb(0, 0, 0),
-            cursor_mark: rgb(0xED, 0xD4, 0),
-            mark: rgb(0xED, 0xD4, 0),
-            bar_active: rgb(0x14, 0x17, 0x18),
-            bar_active_text: rgb(0xFF, 0xFF, 0xFF),
-            bar: rgb(0x2A, 0x2F, 0x31),
-            bar_text: rgb(0xD8, 0xDC, 0xDE),
+            shade: Some(shade),
+            window: rgb(colors.ground),
+            text: rgb(colors.text),
+            dim: rgb(colors.hidden),
+            cursor: rgb(colors.cursor),
+            cursor_text: rgb(colors.cursor_text),
+            cursor_mark: rgb(colors.cursor_marked),
+            mark: rgb(colors.marked),
+            bar_active: rgb(colors.path),
+            bar_active_text: rgb(colors.path_text),
+            bar: rgb(colors.bar),
+            bar_text: rgb(colors.bar_text),
+            warning: rgb(colors.warning),
+            danger: rgb(colors.danger),
+            line: rgb(colors.line),
         }
     }
 
@@ -199,7 +207,7 @@ impl Palette {
     }
 
     pub fn from_rgb(value: u32) -> COLORREF {
-        rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+        COLORREF((value >> 16) & 0xFF | value & 0xFF00 | (value & 0xFF) << 16)
     }
 }
 
@@ -212,14 +220,11 @@ impl Theme {
             return self.palette.dim;
         }
         match self.palette.shade {
-            Some(shade) if !entry.is_dir() => self
+            Some(_) if !entry.is_dir() => self
                 .extension_colors
                 .get(entry.sort_ext())
                 .copied()
-                .unwrap_or_else(|| {
-                    let group = FileGroup::for_extension(entry.sort_ext());
-                    Palette::from_rgb(glyphs::name_color(group, shade))
-                }),
+                .unwrap_or(self.other_color),
             _ => self.palette.text,
         }
     }
@@ -288,6 +293,8 @@ pub struct PanelView {
     names: Cell<NameLook>,
     /// The columns are as wide as what is in them.
     fit_columns: Cell<bool>,
+    /// The list keeps what it showed until the next folder is read.
+    waiting: Cell<bool>,
     /// The user's widths of the fixed columns at 96 DPI. Behind the ones in
     /// the list unless an option sets those.
     widths: RefCell<Vec<i32>>,
@@ -408,6 +415,7 @@ impl PanelView {
             branch: Cell::new(false),
             names: Cell::default(),
             fit_columns: Cell::new(false),
+            waiting: Cell::new(false),
             widths: RefCell::new(COLUMNS[1..FOLDER].iter().map(|c| c.1).collect()),
         })
     }
@@ -432,7 +440,7 @@ impl PanelView {
     }
 
     pub fn layout(&self, x: i32, width: i32, height: i32, bar: i32) {
-        let drives = bar + bar / 6;
+        let drives = bar * tuning::numbers().drive_row_percent as i32 / 100;
         let tabs = if self.tabs_shown.get() { bar } else { 0 };
         let top = drives + tabs;
         let button = (bar * 3 / 2).min(width);
@@ -649,6 +657,25 @@ impl PanelView {
         usize::try_from(send(self.tabs, TCM_HITTEST, 0, (&raw mut hit) as isize).0).ok()
     }
 
+    /// Where a tab that is dragged from `index` goes when the pointer is at
+    /// `point`: past the middle of others, so that it stays under it.
+    pub fn tab_drop(&self, index: usize, mut point: POINT) -> usize {
+        // SAFETY: `point` is a valid in-out parameter for a live window.
+        let _ = unsafe { ScreenToClient(self.tabs, &mut point) };
+        let place = |index: usize| {
+            let mut at = RECT::default();
+            send(self.tabs, TCM_GETITEMRECT, index, (&raw mut at) as isize);
+            at
+        };
+        let own = place(index);
+        let width = own.right - own.left;
+        let count = self.tab_labels.borrow().len();
+        // Only where it is under the pointer afterwards: tabs differ in width.
+        let right = (index + 1..count).rfind(|&i| point.x >= place(i).right - width);
+        let left = (0..index).find(|&i| point.x < place(i).left + width);
+        right.or(left).unwrap_or(index)
+    }
+
     /// The tab a click selected.
     pub fn selected_tab(&self) -> Option<usize> {
         usize::try_from(send(self.tabs, TCM_GETCURSEL, 0, 0).0).ok()
@@ -860,6 +887,9 @@ impl PanelView {
             return;
         }
         if change.location {
+            if panel.is_opening() {
+                self.wait();
+            }
             self.set_branch(panel.branch().is_some());
             // A leading space keeps the text off the control's edge.
             let path = panel.location().map(|p| match panel.branch() {
@@ -904,6 +934,9 @@ impl PanelView {
             }
             self.redraw(cursor);
         }
+        if !panel.is_opening() {
+            self.end_wait(panel);
+        }
         if change.status || change.layout {
             let (totals, state) = (panel.totals(), panel.state());
             let status = match panel.branch() {
@@ -933,6 +966,45 @@ impl PanelView {
             // SAFETY: `self.status` is a live static control.
             let _ = unsafe { SetWindowTextW(self.status, &HSTRING::from(line)) };
         }
+    }
+
+    /// Leaves on the screen what the list shows, for a moment: a folder is
+    /// often read at once, and its top would flash up before the list goes to
+    /// the entry to come back to.
+    fn wait(&self) {
+        let most = tuning::numbers().folder_wait_ms as u32;
+        if most == 0 {
+            return;
+        }
+        if !self.waiting.replace(true) {
+            send(self.list, WM_SETREDRAW, 0, 0);
+        }
+        // SAFETY: a timer of a live window of this thread.
+        unsafe { SetTimer(Some(self.list), WAIT_TIMER, most, None) };
+    }
+
+    /// Shows the list as it is now.
+    pub fn end_wait(&self, panel: &Panel) {
+        if !self.waiting.replace(false) {
+            return;
+        }
+        // SAFETY: ends the timer of a live window of this thread.
+        let _ = unsafe { KillTimer(Some(self.list), WAIT_TIMER) };
+        send(self.list, WM_SETREDRAW, 1, 0);
+        // The scroll bar is there or gone only now.
+        self.fit_name_column();
+        if panel.row_count() > 0 {
+            send(self.list, LVM_ENSUREVISIBLE, panel.cursor(), 0);
+        }
+        // SAFETY: repaints a live window with its frame.
+        let _ = unsafe {
+            RedrawWindow(
+                Some(self.list),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            )
+        };
     }
 
     /// Shows `cover` in place of the list and the status line, or these
@@ -990,12 +1062,13 @@ impl PanelView {
 
     /// Shows icons from `image_list`. The app owns the list and shares it
     /// between both panels, hence `LVS_SHAREIMAGELISTS` at creation.
-    pub fn set_image_list(&self, image_list: HIMAGELIST) {
+    /// `None`: no icons.
+    pub fn set_image_list(&self, image_list: Option<HIMAGELIST>) {
         send(
             self.list,
             LVM_SETIMAGELIST,
             LVSIL_SMALL as usize,
-            image_list.0,
+            image_list.unwrap_or_default().0,
         );
         // Hidden entries get dimmed icons; the state comes from the model
         // through LVN_GETDISPINFO.
@@ -1201,9 +1274,6 @@ impl PanelView {
             ..Default::default()
         };
         let known = send(self.list, LVM_GETITEMW, 0, (&raw mut item) as isize).0 != 0;
-        if list.is_invalid() || !known || item.iImage < 0 {
-            return;
-        }
         // The arrow to the parent folder is black like the text beside it.
         if item.iImage == glyphs::image_index(IconKind::Parent, false) {
             item.iImage = glyphs::PARENT_AT_CURSOR;
@@ -1213,6 +1283,12 @@ impl PanelView {
             right: self.row_rect(row, LVIR_LABEL).left,
             ..self.row_rect(row, LVIR_BOUNDS)
         };
+        // SAFETY: `hdc` belongs to the list during this notification; the
+        // brush outlives the paint.
+        unsafe { FillRect(hdc, &ground, bar) };
+        if list.is_invalid() || !known || item.iImage < 0 {
+            return;
+        }
         // Hidden files stay dimmed.
         let style = if item.state.0 & LVIS_CUT.0 != 0 {
             ILD_TRANSPARENT | ILD_BLEND50
@@ -1221,10 +1297,9 @@ impl PanelView {
         };
         let (mut width, mut height) = (0, 0);
         // SAFETY: `hdc` belongs to the list during this notification; the
-        // image list and the brush outlive the paint.
+        // image list outlives the paint.
         unsafe {
             let _ = ImageList_GetIconSize(list, Some(&raw mut width), Some(&raw mut height));
-            FillRect(hdc, &ground, bar);
             let y = icon.top + (icon.bottom - icon.top - height) / 2;
             let none = COLORREF(CLR_NONE as u32);
             let _ = ImageList_DrawEx(

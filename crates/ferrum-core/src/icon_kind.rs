@@ -6,6 +6,7 @@
 
 use crate::entry::Entry;
 use crate::panel::Row;
+use crate::tuning;
 
 /// The generic icon of a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,113 +40,11 @@ pub enum IconKind {
     Temporary,
 }
 
-/// What a file is for. Its name has the color of its group: a few colors that
-/// can be learned, where icons tell the exact type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FileGroup {
-    /// What can be run, scripts and shortcuts too.
-    Program,
-    /// Archives, packages and disk images.
-    Archive,
-    Temporary,
-    Text,
-    Config,
-    Document,
-    Table,
-    /// Made for reading: PDF, e-books, presentations.
-    Reader,
-    Database,
-    /// Source code and web pages.
-    Code,
-    Audio,
-    Video,
-    Image,
-    Other,
-}
-
-impl FileGroup {
-    pub const ALL: [FileGroup; 14] = [
-        FileGroup::Program,
-        FileGroup::Archive,
-        FileGroup::Temporary,
-        FileGroup::Text,
-        FileGroup::Config,
-        FileGroup::Document,
-        FileGroup::Table,
-        FileGroup::Reader,
-        FileGroup::Database,
-        FileGroup::Code,
-        FileGroup::Audio,
-        FileGroup::Video,
-        FileGroup::Image,
-        FileGroup::Other,
-    ];
-
-    /// The group of a case-folded extension (without the dot).
-    pub fn for_extension(ext: &str) -> FileGroup {
-        if matches!(ext, "lnk" | "pif") {
-            return FileGroup::Program;
-        }
-        match IconKind::for_extension(ext) {
-            IconKind::Executable | IconKind::Script => FileGroup::Program,
-            IconKind::Archive | IconKind::DiskImage | IconKind::Package => FileGroup::Archive,
-            IconKind::Temporary => FileGroup::Temporary,
-            IconKind::Text => FileGroup::Text,
-            IconKind::Config => FileGroup::Config,
-            IconKind::Document => FileGroup::Document,
-            IconKind::Spreadsheet => FileGroup::Table,
-            IconKind::Pdf | IconKind::Ebook | IconKind::Presentation => FileGroup::Reader,
-            IconKind::Database => FileGroup::Database,
-            IconKind::Code => FileGroup::Code,
-            IconKind::Audio => FileGroup::Audio,
-            IconKind::Video => FileGroup::Video,
-            IconKind::Image | IconKind::Font => FileGroup::Image,
-            IconKind::Parent
-            | IconKind::Folder
-            | IconKind::File
-            | IconKind::Library
-            | IconKind::Certificate
-            | IconKind::Email
-            | IconKind::Model3d => FileGroup::Other,
-        }
-    }
-}
-
 /// Whether a file with this case-folded extension can be run: the program
 /// group, and installers. Asked for every comparison of a sort, so it looks
 /// at a short list.
 pub fn is_runnable(ext: &str) -> bool {
-    matches!(
-        ext,
-        "exe"
-            | "com"
-            | "scr"
-            | "appref-ms"
-            | "appimage"
-            | "msc"
-            | "bat"
-            | "cmd"
-            | "ps1"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "nu"
-            | "csh"
-            | "ksh"
-            | "vbs"
-            | "wsf"
-            | "jse"
-            | "ahk"
-            | "au3"
-            | "lnk"
-            | "pif"
-            | "msi"
-            | "msix"
-            | "msixbundle"
-            | "appx"
-            | "appxbundle"
-    )
+    tuning::get().lists.programs.iter().any(|p| p == ext)
 }
 
 impl IconKind {
@@ -183,88 +82,145 @@ impl IconKind {
         self as usize
     }
 
+    /// The kinds that go by the extension, their names in the settings file and
+    /// the extensions that belong to them unless that file says otherwise.
+    pub const EXTENSIONS: [(IconKind, &'static str, &'static str); 23] = [
+        (
+            IconKind::Text,
+            "text",
+            "txt log md mdx markdown rst adoc org tex nfo diz 1st me srt sub ass vtt",
+        ),
+        (
+            IconKind::Document,
+            "document",
+            "doc docx docm dot dotx dotm odt ott rtf wpd wps sxw pages",
+        ),
+        (IconKind::Pdf, "pdf", "pdf xps oxps djvu ps"),
+        (
+            IconKind::Spreadsheet,
+            "spreadsheet",
+            "xls xlsx xlsm xlsb xlt xltx xltm ods ots csv tsv numbers",
+        ),
+        (
+            IconKind::Presentation,
+            "presentation",
+            "ppt pptx pptm pps ppsx pot potx odp otp",
+        ),
+        (
+            IconKind::Image,
+            "image",
+            "jpg jpeg jpe jfif png apng gif bmp dib tif tiff webp heic heif avif ico cur ani \
+             icns svg eps ai emf wmf cdr odg psd psb raw cr2 cr3 nef arw dng raf orf rw2 jp2 \
+             jxl tga pcx dds exr hdr xcf kra sketch fig",
+        ),
+        (
+            IconKind::Audio,
+            "audio",
+            "mp3 wav flac ogg oga opus m4a m4b aac wma aiff aif aifc ape wv mpc ac3 dts amr \
+             caf au mid midi alac mod s3m xm m3u m3u8 pls cue",
+        ),
+        (
+            IconKind::Video,
+            "video",
+            "mp4 m4v mkv avi mov wmv webm flv f4v mpg mpeg m2v m2ts mts 3gp 3g2 ogv ogm asf \
+             divx rm rmvb vob",
+        ),
+        (
+            IconKind::Archive,
+            "archive",
+            "zip zipx 7z rar tar gz tgz bz2 tbz2 xz txz zst tzst br lz lz4 lzma cab arj lzh \
+             lha ace sit cpio z",
+        ),
+        (
+            IconKind::Code,
+            "code",
+            "rs c h cc cpp cxx hpp hxx hh inl ixx cs csx java kt kts go py pyw pyi rb php js \
+             mjs cjs jsx ts cts tsx swift m mm scala clj ex exs erl lua pl pm r jl dart zig \
+             nim ml mli hs fs fsx vb pas asm s f90 sql html htm xhtml css scss sass less \
+             json json5 jsonc jsonl xml xsd xsl xslt dtd xaml yaml yml toml proto graphql \
+             prisma vue svelte astro razor cshtml asp aspx jsp ipynb diff patch csproj \
+             vbproj fsproj sln slnx vcxproj props targets rc cmake gradle groovy tf hcl \
+             bicep nix psm1 psd1 gd glsl hlsl wgsl wat map lock",
+        ),
+        (
+            IconKind::Script,
+            "script",
+            "bat cmd ps1 sh bash zsh fish nu csh ksh vbs wsf jse ahk au3",
+        ),
+        (
+            IconKind::Executable,
+            "executable",
+            "exe com scr appref-ms appimage msc",
+        ),
+        (
+            IconKind::Library,
+            "library",
+            "dll sys ocx drv cpl ax so dylib lib a o obj exp pdb ilk pch mui efi tlb winmd \
+             wasm node pyd pyc class rlib rmeta",
+        ),
+        (
+            IconKind::Config,
+            "config",
+            "ini cfg conf config inf reg env properties theme desktop service plist rdp ovpn \
+             vmx editorconfig gitignore gitattributes gitmodules dockerignore npmrc bashrc \
+             zshrc profile vimrc wslconfig manifest",
+        ),
+        (
+            IconKind::DiskImage,
+            "disk_image",
+            "iso img nrg mds ccd vhd vhdx avhdx vmdk vdi qcow2 ova ovf wim esd ffu dmg",
+        ),
+        (
+            IconKind::Package,
+            "package",
+            "msi msp msix msixbundle appx appxbundle msu nupkg deb rpm apk aab ipa snap \
+             flatpak pkg jar war ear whl gem crate vsix xpi crx",
+        ),
+        (
+            IconKind::Database,
+            "database",
+            "db db3 sqlite sqlite3 duckdb mdb accdb dbf mdf ldf ndf sdf odb 1cd parquet \
+             arrow avro gguf safetensors onnx npy npz kdbx",
+        ),
+        (
+            IconKind::Certificate,
+            "certificate",
+            "pem key crt cer der pfx p12 p7b p8 csr pub ppk jks keystore gpg asc sig minisig \
+             md5 sha1 sha256 sha512 sfv",
+        ),
+        (
+            IconKind::Font,
+            "font",
+            "ttf otf ttc woff woff2 eot fon fnt pfb",
+        ),
+        (
+            IconKind::Ebook,
+            "ebook",
+            "epub mobi azw azw3 kfx fb2 lit chm hlp cbz cbr cb7 cbt",
+        ),
+        (
+            IconKind::Email,
+            "email",
+            "eml emlx msg oft mbox pst ost vcf ics",
+        ),
+        (
+            IconKind::Model3d,
+            "model3d",
+            "stl 3mf step stp iges igs fbx glb gltf usd usdz blend dae ply 3ds 3dm skp scad \
+             dwg dxf ifc f3d sldprt sldasm",
+        ),
+        (
+            IconKind::Temporary,
+            "temporary",
+            "tmp temp bak bk bkp backup old orig rej part partial crdownload download swp \
+             swo wbk chk gid dmp $$$ ~",
+        ),
+    ];
+
     /// The kind of a case-folded extension (without the dot).
     pub fn for_extension(ext: &str) -> IconKind {
-        match ext {
-            "txt" | "log" | "md" | "mdx" | "markdown" | "rst" | "adoc" | "org" | "tex" | "nfo"
-            | "diz" | "1st" | "me" | "srt" | "sub" | "ass" | "vtt" => IconKind::Text,
-            "doc" | "docx" | "docm" | "dot" | "dotx" | "dotm" | "odt" | "ott" | "rtf" | "wpd"
-            | "wps" | "sxw" | "pages" => IconKind::Document,
-            "pdf" | "xps" | "oxps" | "djvu" | "ps" => IconKind::Pdf,
-            "xls" | "xlsx" | "xlsm" | "xlsb" | "xlt" | "xltx" | "xltm" | "ods" | "ots" | "csv"
-            | "tsv" | "numbers" => IconKind::Spreadsheet,
-            "ppt" | "pptx" | "pptm" | "pps" | "ppsx" | "pot" | "potx" | "odp" | "otp" => {
-                IconKind::Presentation
-            }
-            "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "apng" | "gif" | "bmp" | "dib" | "tif"
-            | "tiff" | "webp" | "heic" | "heif" | "avif" | "ico" | "cur" | "ani" | "icns"
-            | "svg" | "eps" | "ai" | "emf" | "wmf" | "cdr" | "odg" | "psd" | "psb" | "raw"
-            | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2" | "jp2" | "jxl"
-            | "tga" | "pcx" | "dds" | "exr" | "hdr" | "xcf" | "kra" | "sketch" | "fig" => {
-                IconKind::Image
-            }
-            "mp3" | "wav" | "flac" | "ogg" | "oga" | "opus" | "m4a" | "m4b" | "aac" | "wma"
-            | "aiff" | "aif" | "aifc" | "ape" | "wv" | "mpc" | "ac3" | "dts" | "amr" | "caf"
-            | "au" | "mid" | "midi" | "alac" | "mod" | "s3m" | "xm" | "m3u" | "m3u8" | "pls"
-            | "cue" => IconKind::Audio,
-            "mp4" | "m4v" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "f4v" | "mpg"
-            | "mpeg" | "m2v" | "m2ts" | "mts" | "3gp" | "3g2" | "ogv" | "ogm" | "asf" | "divx"
-            | "rm" | "rmvb" | "vob" => IconKind::Video,
-            "zip" | "zipx" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz"
-            | "txz" | "zst" | "tzst" | "br" | "lz" | "lz4" | "lzma" | "cab" | "arj" | "lzh"
-            | "lha" | "ace" | "sit" | "cpio" | "z" => IconKind::Archive,
-            "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" | "inl" | "ixx"
-            | "cs" | "csx" | "java" | "kt" | "kts" | "go" | "py" | "pyw" | "pyi" | "rb" | "php"
-            | "js" | "mjs" | "cjs" | "jsx" | "ts" | "cts" | "tsx" | "swift" | "m" | "mm"
-            | "scala" | "clj" | "ex" | "exs" | "erl" | "lua" | "pl" | "pm" | "r" | "jl"
-            | "dart" | "zig" | "nim" | "ml" | "mli" | "hs" | "fs" | "fsx" | "vb" | "pas"
-            | "asm" | "s" | "f90" | "sql" | "html" | "htm" | "xhtml" | "css" | "scss" | "sass"
-            | "less" | "json" | "json5" | "jsonc" | "jsonl" | "xml" | "xsd" | "xsl" | "xslt"
-            | "dtd" | "xaml" | "yaml" | "yml" | "toml" | "proto" | "graphql" | "prisma" | "vue"
-            | "svelte" | "astro" | "razor" | "cshtml" | "asp" | "aspx" | "jsp" | "ipynb"
-            | "diff" | "patch" | "csproj" | "vbproj" | "fsproj" | "sln" | "slnx" | "vcxproj"
-            | "props" | "targets" | "rc" | "cmake" | "gradle" | "groovy" | "tf" | "hcl"
-            | "bicep" | "nix" | "psm1" | "psd1" | "gd" | "glsl" | "hlsl" | "wgsl" | "wat"
-            | "map" | "lock" => IconKind::Code,
-            "bat" | "cmd" | "ps1" | "sh" | "bash" | "zsh" | "fish" | "nu" | "csh" | "ksh"
-            | "vbs" | "wsf" | "jse" | "ahk" | "au3" => IconKind::Script,
-            "exe" | "com" | "scr" | "appref-ms" | "appimage" | "msc" => IconKind::Executable,
-            "dll" | "sys" | "ocx" | "drv" | "cpl" | "ax" | "so" | "dylib" | "lib" | "a" | "o"
-            | "obj" | "exp" | "pdb" | "ilk" | "pch" | "mui" | "efi" | "tlb" | "winmd" | "wasm"
-            | "node" | "pyd" | "pyc" | "class" | "rlib" | "rmeta" => IconKind::Library,
-            "ini" | "cfg" | "conf" | "config" | "inf" | "reg" | "env" | "properties" | "theme"
-            | "desktop" | "service" | "plist" | "rdp" | "ovpn" | "vmx" | "editorconfig"
-            | "gitignore" | "gitattributes" | "gitmodules" | "dockerignore" | "npmrc"
-            | "bashrc" | "zshrc" | "profile" | "vimrc" | "wslconfig" | "manifest" => {
-                IconKind::Config
-            }
-            "iso" | "img" | "nrg" | "mds" | "ccd" | "vhd" | "vhdx" | "avhdx" | "vmdk" | "vdi"
-            | "qcow2" | "ova" | "ovf" | "wim" | "esd" | "ffu" | "dmg" => IconKind::DiskImage,
-            "msi" | "msp" | "msix" | "msixbundle" | "appx" | "appxbundle" | "msu" | "nupkg"
-            | "deb" | "rpm" | "apk" | "aab" | "ipa" | "snap" | "flatpak" | "pkg" | "jar"
-            | "war" | "ear" | "whl" | "gem" | "crate" | "vsix" | "xpi" | "crx" => IconKind::Package,
-            "db" | "db3" | "sqlite" | "sqlite3" | "duckdb" | "mdb" | "accdb" | "dbf" | "mdf"
-            | "ldf" | "ndf" | "sdf" | "odb" | "1cd" | "parquet" | "arrow" | "avro" | "gguf"
-            | "safetensors" | "onnx" | "npy" | "npz" | "kdbx" => IconKind::Database,
-            "pem" | "key" | "crt" | "cer" | "der" | "pfx" | "p12" | "p7b" | "p8" | "csr"
-            | "pub" | "ppk" | "jks" | "keystore" | "gpg" | "asc" | "sig" | "minisig" | "md5"
-            | "sha1" | "sha256" | "sha512" | "sfv" => IconKind::Certificate,
-            "ttf" | "otf" | "ttc" | "woff" | "woff2" | "eot" | "fon" | "fnt" | "pfb" => {
-                IconKind::Font
-            }
-            "epub" | "mobi" | "azw" | "azw3" | "kfx" | "fb2" | "lit" | "chm" | "hlp" | "cbz"
-            | "cbr" | "cb7" | "cbt" => IconKind::Ebook,
-            "eml" | "emlx" | "msg" | "oft" | "mbox" | "pst" | "ost" | "vcf" | "ics" => {
-                IconKind::Email
-            }
-            "stl" | "3mf" | "step" | "stp" | "iges" | "igs" | "fbx" | "glb" | "gltf" | "usd"
-            | "usdz" | "blend" | "dae" | "ply" | "3ds" | "3dm" | "skp" | "scad" | "dwg" | "dxf"
-            | "ifc" | "f3d" | "sldprt" | "sldasm" => IconKind::Model3d,
-            "tmp" | "temp" | "bak" | "bk" | "bkp" | "backup" | "old" | "orig" | "rej" | "part"
-            | "partial" | "crdownload" | "download" | "swp" | "swo" | "wbk" | "chk" | "gid"
-            | "dmp" | "$$$" | "~" => IconKind::Temporary,
-            _ => IconKind::File,
-        }
+        let kinds = &tuning::get().kinds;
+        kinds.get(ext).copied().unwrap_or(IconKind::File)
     }
 
     pub fn for_entry(entry: &Entry) -> IconKind {
@@ -336,16 +292,11 @@ mod tests {
     }
 
     #[test]
-    fn reading_matter_shares_a_group_and_programs_can_run() {
-        for ext in ["pdf", "mobi", "epub", "djvu", "pptx", "chm"] {
-            assert_eq!(FileGroup::for_extension(ext), FileGroup::Reader, "{ext}");
-        }
-        for ext in ["exe", "ps1", "bat", "lnk", "vbs", "scr", "msc", "sh"] {
-            assert_eq!(FileGroup::for_extension(ext), FileGroup::Program, "{ext}");
+    fn programs_can_run() {
+        for ext in ["exe", "ps1", "bat", "lnk", "vbs", "scr", "msc", "sh", "msi"] {
             assert!(is_runnable(ext), "{ext}");
         }
-        assert!(is_runnable("msi") && !is_runnable("psm1") && !is_runnable("txt"));
-        assert_eq!(FileGroup::for_extension("dll"), FileGroup::Other);
+        assert!(!is_runnable("psm1") && !is_runnable("txt"));
     }
 
     #[test]

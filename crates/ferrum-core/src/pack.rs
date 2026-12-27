@@ -29,6 +29,7 @@ use crate::job::{Answer, Failure, FileOps, Halt, Job, JobError, Losses, Options,
 use crate::journal::{self, Journal, Record};
 use crate::loader::Waker;
 use crate::plan::{Stamp, Step, Steps, Totals};
+use crate::tuning;
 use crate::zip::{self, Archive, Content, LocalTime, crc32, read_at, u16_at, u32_at};
 
 /// The opposite of [`LocalTime`]: what a clock on the wall shows.
@@ -43,11 +44,6 @@ const FULL: u32 = 0xFFFF_FFFF;
 /// From this size on a file gets 64-bit sizes: data that cannot be
 /// compressed grows a little.
 const LARGE: u64 = 0xFFE0_0000;
-/// Compressed already; trying again costs time and gains nothing.
-const STORED: [&str; 24] = [
-    "zip", "7z", "rar", "gz", "bz2", "xz", "zst", "cab", "jar", "docx", "xlsx", "pptx", "jpg",
-    "jpeg", "png", "gif", "webp", "mp3", "m4a", "ogg", "mp4", "mkv", "mov", "avi",
-];
 
 /// The archive a job writes.
 #[derive(Debug, Clone)]
@@ -259,9 +255,13 @@ impl Header {
             .filter(|c| (1980..=2107).contains(&c[0]));
         let [year, month, day, hour, minute, second] = dos.unwrap_or([1980, 1, 1, 0, 0, 0]);
         let given = entry.attributes();
-        let packed = Path::new(&name)
-            .extension()
-            .is_some_and(|e| STORED.iter().any(|s| e.eq_ignore_ascii_case(s)));
+        let packed = Path::new(&name).extension().is_some_and(|e| {
+            tuning::get()
+                .lists
+                .stored
+                .iter()
+                .any(|s| e.eq_ignore_ascii_case(s))
+        });
         Self {
             method: if entry.is_dir() || size == 0 || packed || packing.level == 0 {
                 0

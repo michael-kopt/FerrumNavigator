@@ -153,7 +153,7 @@ if ($d -ne [IntPtr]::Zero) { [W]::PostMessage([W]::GetDlgItem($d, 6), 0xF5, 0, 0
 Check 'and stops all, also a paused one' ($p.WaitForExit(8000) -and -not (Test-Path "$R\zeta.txt") -and -not (Test-Path "$R\vast.bin") -and (Temps) -eq 0) "exited=$($p.HasExited) temps=$(Temps)"
 } catch { Check 'the script ran to its end' $false "$_ at line $($_.InvocationInfo.ScriptLineNumber)" } finally {
     if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
-    Remove-Item "$($env:FERRUM_SETTINGS)*" -ErrorAction SilentlyContinue
+    Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -ErrorAction SilentlyContinue
     Remove-Item $fx -Recurse -Force -ErrorAction SilentlyContinue
 }
 exit $failures

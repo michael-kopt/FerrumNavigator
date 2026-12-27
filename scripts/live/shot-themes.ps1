@@ -20,6 +20,6 @@ foreach ($theme in $Themes) {
     $b = New-Object Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T); $g = [Drawing.Graphics]::FromImage($b); $dc = $g.GetHdc()
     [void][F]::PrintWindow($main, $dc, 2); $g.ReleaseHdc($dc); $b.Save("$Out\theme-$theme.png"); $g.Dispose(); $b.Dispose()
     Write-Host "$theme $($r.R - $r.L)x$($r.B - $r.T)"
-    Quit; Remove-Item "$env:FERRUM_SETTINGS*" -Force -ErrorAction SilentlyContinue
+    Quit; Remove-Item "$($env:FERRUM_SETTINGS -replace '\.ini$')*" -Force -ErrorAction SilentlyContinue
 }
 Remove-Item $fx -Recurse -Force

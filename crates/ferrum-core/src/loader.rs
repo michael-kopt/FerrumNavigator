@@ -26,22 +26,12 @@ use crate::branch::{self, Listing, Lookup, Scan};
 use crate::entry::{Attributes, Entry, EntryKind};
 use crate::metrics;
 use crate::panel::{RequestId, Update};
+use crate::tuning::{self, ms};
 
-/// Entries in the first batch: small, so the first rows appear quickly.
-const FIRST_BATCH: usize = 256;
-/// Entries in later batches.
-const BATCH: usize = 4096;
-/// A partial batch is sent after this long, so slow locations show progress.
-const FLUSH_AFTER: Duration = Duration::from_millis(50);
 /// Batches the queue holds before workers wait for the UI.
 const QUEUE_DEPTH: usize = 64;
 /// How often an idle watcher checks for cancellation.
 const WATCH_POLL: Duration = Duration::from_millis(200);
-/// Notifications closer together than this are coalesced.
-const QUIET: Duration = Duration::from_millis(50);
-/// Longest a burst is held before it is applied, so a folder that changes
-/// continuously still refreshes a few times a second.
-const MAX_HOLD: Duration = Duration::from_millis(300);
 /// More changed names than this are cheaper to apply as a re-listing.
 const MAX_NAMES: usize = 512;
 
@@ -422,7 +412,7 @@ impl Worker {
         }
         let mut shown = Instant::now();
         enumerator.prepare(path, &mut |percent| {
-            if shown.elapsed() >= Duration::from_millis(250) {
+            if shown.elapsed() >= ms(tuning::numbers().archive_progress_ms) {
                 shown = Instant::now();
                 self.send(LoadEvent::Archive {
                     side: self.side,
@@ -487,8 +477,10 @@ impl Worker {
         &self,
         produce: impl FnOnce(&mut dyn FnMut(Entry) -> ControlFlow<()>) -> io::Result<Option<Scan>>,
     ) -> bool {
-        let mut batch = Vec::with_capacity(FIRST_BATCH);
-        let mut limit = FIRST_BATCH;
+        let numbers = tuning::numbers();
+        let flush_after = ms(numbers.rows_ms);
+        let mut limit = numbers.first_rows as usize;
+        let mut batch = Vec::with_capacity(limit);
         let mut last_flush = Instant::now();
 
         let result = produce(&mut |entry| {
@@ -496,13 +488,13 @@ impl Worker {
                 return ControlFlow::Break(());
             }
             batch.push(entry);
-            if batch.len() >= limit || last_flush.elapsed() >= FLUSH_AFTER {
+            if batch.len() >= limit || last_flush.elapsed() >= flush_after {
                 self.send(LoadEvent::Batch {
                     side: self.side,
                     request: self.request,
-                    entries: std::mem::replace(&mut batch, Vec::with_capacity(BATCH)),
+                    entries: std::mem::take(&mut batch),
                 });
-                limit = BATCH;
+                limit = numbers.more_rows as usize;
                 last_flush = Instant::now();
             }
             ControlFlow::Continue(())
@@ -543,7 +535,7 @@ impl Worker {
             };
 
             // Coalesce a burst: wait for a quiet gap, but never hold longer
-            // than MAX_HOLD.
+            // than `watch_most_ms`.
             let held_since = Instant::now();
             let mut names = HashSet::new();
             let mut rescan = false;
@@ -552,8 +544,8 @@ impl Worker {
                 DirChange::Rescan => rescan = true,
             };
             absorb(first);
-            while held_since.elapsed() < MAX_HOLD {
-                match changes.recv_timeout(QUIET) {
+            while held_since.elapsed() < ms(tuning::numbers().watch_most_ms) {
+                match changes.recv_timeout(ms(tuning::numbers().watch_quiet_ms)) {
                     Ok(change) => absorb(change),
                     Err(_) => break,
                 }
