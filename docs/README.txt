@@ -58,7 +58,7 @@ Beside fn.ini the program keeps
                         synchronization while it runs
 
 Options > Settings has the common settings in a window: themes, font, icons,
-the colors of file names, the editor for F4, the folder of WinRAR and more.
+the colors of file names, the editor for F4, the programs for RAR and more.
 fn.ini is plain text and has everything else as well. Options > Edit fn.ini
 opens it, and Options > Reload fn.ini applies the changes. A few things need
 the program to be started again. The file has [Sections] to find things; they

@@ -27,6 +27,7 @@ mod packed;
 pub mod panel;
 pub mod plan;
 pub mod rar;
+mod rar_key;
 pub mod rename;
 pub mod rename_job;
 pub mod search;

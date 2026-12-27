@@ -67,11 +67,11 @@ const ID_ICONS: u16 = 221;
 const PROGRAMS: u16 = 300;
 const ID_EDITOR: u16 = 302;
 const ID_EDITOR_BROWSE: u16 = 303;
-const ID_WINRAR: u16 = 305;
-const ID_WINRAR_BROWSE: u16 = 306;
-const ID_WINRAR_STATE: u16 = 307;
+/// A folder's field; its button and the line below come next.
+const ID_UNRAR: u16 = 305;
 const ID_ASK_GB: u16 = 309;
 const ID_ASK_FILES: u16 = 311;
+const ID_RAR: u16 = 314;
 
 const GENERAL: u16 = 400;
 const ID_UPDATES: u16 = 401;
@@ -138,7 +138,7 @@ pub fn open(
         let _ = unsafe { SetFocus(Some(item(dialog, ID_PAGES))) };
     };
     let on = |dialog: HWND, event: Event| match event {
-        Event::Tick => show_winrar(dialog),
+        Event::Tick => show_rar(dialog),
         Event::Command(ID_PAGES) => {
             let chosen = send(item(dialog, ID_PAGES), LB_GETCURSEL, 0, 0);
             if let Ok(page) = usize::try_from(chosen)
@@ -153,10 +153,10 @@ pub fn open(
                 set_text(dialog, ID_EDITOR, &format!("\"{}\"", path.display()));
             }
         }
-        Event::Command(ID_WINRAR_BROWSE) => {
-            let from = get_text(item(dialog, ID_WINRAR));
+        Event::Command(id) if [ID_UNRAR + 1, ID_RAR + 1].contains(&id) => {
+            let from = get_text(item(dialog, id - 1));
             if let Some(path) = crate::file_dialog::ask_folder(dialog, Path::new(from.trim())) {
-                set_text(dialog, ID_WINRAR, &path.display().to_string());
+                set_text(dialog, id - 1, &path.display().to_string());
             }
         }
         Event::Command(ID_OK | ID_APPLY) => {
@@ -628,49 +628,50 @@ fn build_programs(dialog: HWND, settings: &Settings) {
         [LEFT + 231, 18, 54, 14],
     );
 
-    label(
-        dialog,
-        ID_WINRAR - 1,
-        "Folder of Win&RAR:",
-        [LEFT, 44, WIDTH, 9],
-    );
-    child(
-        dialog,
-        WC_EDITW,
-        &settings.winrar,
-        edit,
-        ID_WINRAR,
-        [LEFT, 55, 225, 14],
-    );
-    button(
-        dialog,
-        ID_WINRAR_BROWSE,
-        "Bro&wse...",
-        [LEFT + 231, 55, 54, 14],
-    );
-    label(dialog, ID_WINRAR_STATE, "", [LEFT, 73, WIDTH, 18]);
-    show_winrar(dialog);
+    for (id, text, folder, browse, y) in [
+        (
+            ID_UNRAR,
+            "Folder of Un&RAR, which unpacks RAR archives (free):",
+            &settings.unrar,
+            "Bro&wse...",
+            42,
+        ),
+        (
+            ID_RAR,
+            "&Folder of Rar, which packs and changes them (trial version):",
+            &settings.rar,
+            "Brow&se...",
+            88,
+        ),
+    ] {
+        label(dialog, id - 1, text, [LEFT, y, WIDTH, 9]);
+        let place = [LEFT, y + 11, 225, 14];
+        child(dialog, WC_EDITW, folder, edit, id, place);
+        button(dialog, id + 1, browse, [LEFT + 231, y + 11, 54, 14]);
+        label(dialog, id + 2, "", [LEFT, y + 28, WIDTH, 9]);
+    }
+    show_rar(dialog);
 
     label(
         dialog,
         ID_ASK_GB - 1,
         "Ask before &unpacking more than",
-        [LEFT, 103, 112, 9],
+        [LEFT, 138, 112, 9],
     );
     number(
         dialog,
         ID_ASK_GB,
         settings.unpack_ask_gb,
-        [LEFT + 114, 101, 36, 14],
+        [LEFT + 114, 136, 36, 14],
     );
-    label(dialog, ID_ASK_FILES - 1, "GB &or", [LEFT + 155, 103, 22, 9]);
+    label(dialog, ID_ASK_FILES - 1, "GB &or", [LEFT + 155, 138, 22, 9]);
     number(
         dialog,
         ID_ASK_FILES,
         settings.unpack_ask_files,
-        [LEFT + 179, 101, 48, 14],
+        [LEFT + 179, 136, 48, 14],
     );
-    label(dialog, ID_ASK_FILES + 1, "files", [LEFT + 232, 103, 40, 9]);
+    label(dialog, ID_ASK_FILES + 1, "files", [LEFT + 232, 138, 40, 9]);
 }
 
 fn build_general(dialog: HWND, settings: &Settings, place: &Place) {
@@ -726,34 +727,47 @@ fn show_place(dialog: HWND, place: &Place) {
     set_text(dialog, ID_FILE, &place.file.display().to_string());
 }
 
-/// Says what the folder of WinRAR is good for, also while it is typed.
-fn show_winrar(dialog: HWND) {
-    let typed = get_text(item(dialog, ID_WINRAR));
+/// Says what the folders for RAR are good for, also while they are typed.
+fn show_rar(dialog: HWND) {
     thread_local! {
-        static SEEN: RefCell<(isize, String)> = const { RefCell::new((0, String::new())) };
+        static SEEN: RefCell<(isize, [String; 2])> = const {
+            RefCell::new((0, [String::new(), String::new()]))
+        };
     }
     // Looks at the disk only after a change.
+    let typed = [ID_UNRAR, ID_RAR].map(|id| get_text(item(dialog, id)));
     let now = (dialog.0 as isize, typed);
     if SEEN.with_borrow(|seen| *seen == now) {
         return;
     }
-    let text = winrar_state(&now.1);
+    let [unrar, rar] = now.1.clone();
+    let packs = found(&rar, rar::packer);
+    let unpacks = found(&unrar, rar::program);
+    let text = match unpacks {
+        Some(Some(true)) => "Found. RAR archives can be viewed and unpacked.",
+        None if packs == Some(Some(true)) => "Not needed: Rar unpacks as well.",
+        None => "Without it RAR archives are only listed.",
+        Some(Some(false)) => "There is no UnRAR.exe in this folder.",
+        Some(None) => SILENT,
+    };
+    set_text(dialog, ID_UNRAR + 2, text);
+    let text = match packs {
+        Some(Some(true)) => "Found. RAR archives can be packed and changed.",
+        None => "Without it RAR archives are only read.",
+        Some(Some(false)) => "There is no Rar.exe in this folder.",
+        Some(None) => SILENT,
+    };
+    set_text(dialog, ID_RAR + 2, text);
     SEEN.set(now);
-    set_text(dialog, ID_WINRAR_STATE, text);
 }
 
-fn winrar_state(typed: &str) -> &'static str {
-    if typed.trim().is_empty() {
-        return "Needed only for RAR archives. The other formats need no program.";
-    }
-    let folder = typed.to_owned();
-    // It may be on a drive that does not answer.
-    match crate::probe::in_time(move || (rar::program(&folder), rar::packer(&folder))) {
-        Some((_, Some(_))) => "Found. RAR archives can be packed and unpacked.",
-        Some((Some(_), None)) => "Found, but without Rar.exe: RAR archives can only be unpacked.",
-        Some((None, None)) => "There is no Rar.exe or UnRAR.exe in this folder.",
-        None => "This folder does not answer.",
-    }
+const SILENT: &str = "This folder does not answer.";
+
+/// Whether the program is in a typed folder: `None` when nothing is typed,
+/// `Some(None)` when the drive does not answer.
+fn found(typed: &str, look: fn(&str) -> Option<PathBuf>) -> Option<Option<bool>> {
+    let folder = typed.trim().to_owned();
+    (!folder.is_empty()).then(|| crate::probe::in_time(move || look(&folder).is_some()))
 }
 
 fn show_page(dialog: HWND, page: usize) {
@@ -795,7 +809,8 @@ fn read(dialog: HWND, before: &Settings) -> Settings {
         function_keys: is(ID_FUNCTION_KEYS),
         lock_split: is(ID_LOCK_SPLIT),
         editor: text(ID_EDITOR),
-        winrar: text(ID_WINRAR),
+        unrar: text(ID_UNRAR),
+        rar: text(ID_RAR),
         unpack_ask_gb: number(ID_ASK_GB, before.unpack_ask_gb),
         unpack_ask_files: number(ID_ASK_FILES, before.unpack_ask_files),
         update_check: is(ID_UPDATES),

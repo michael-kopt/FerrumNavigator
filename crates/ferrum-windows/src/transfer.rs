@@ -35,6 +35,7 @@ use ferrum_core::plan::{
     self, Choice, Conflict, Destination, Links, NodeKind, Operation, Overwrite, Plan, PlanError,
     Planner, Reason, Refusal, Request, Steps, Unpack,
 };
+use ferrum_core::rar::Locked;
 use ferrum_core::settings::CopySettings;
 use ferrum_core::sync_plan;
 use ferrum_core::text::{group_digits, human_bytes, size_beside, time_left};
@@ -95,7 +96,10 @@ pub const SYNC_DONE: usize = 1;
 /// Something was left out, failed or stopped.
 pub const SYNC_PARTLY: usize = 2;
 /// From a worker: the mailbox has something.
-const ONLY_ZIP: &str = "Files can only be put into ZIP archives, not into others.";
+const ONLY_ZIP: &str = "Files can only be put into ZIP and RAR archives, not into others.";
+/// Why nothing can be changed in a RAR archive.
+pub const NEEDS_RAR: &str =
+    "RAR archives are changed by the program Rar. Set its folder in Options > Settings > Programs.";
 const WM_APP_MAIL: u32 = WM_APP + 41;
 /// From the job thread: a question or the end.
 const WM_APP_JOB: u32 = WM_APP + 42;
@@ -209,6 +213,8 @@ pub struct Finished {
     pub done: Vec<OsString>,
     /// The new name, when a single item was renamed in its folder.
     pub renamed: Option<OsString>,
+    /// Deleting from an archive took `folder` along, up to this one.
+    pub left: Option<PathBuf>,
 }
 
 /// The sources of a transfer.
@@ -313,6 +319,8 @@ thread_local! {
 
 enum Mail {
     Planned(std::result::Result<Plan, PlanError>),
+    /// This archive needs a password first.
+    Locked(PathBuf, Locked),
     /// With a question to ask before starting.
     Ready(std::result::Result<(Steps, Option<String>), String>),
 }
@@ -361,6 +369,10 @@ struct Transfer {
     owner: HWND,
     /// This is a synchronization.
     sync: bool,
+    /// This deletes from an archive.
+    deletes: Cell<bool>,
+    /// The folder that will be left then, once it is known.
+    left: Arc<Mutex<Option<PathBuf>>>,
     /// The owner still has to be told how the synchronization ended.
     untold: Cell<bool>,
     /// Items were left out before it began.
@@ -499,6 +511,46 @@ pub fn ask(
 /// Starts without asking, for a rename.
 pub fn start(main: HWND, separator: &str, sources: Sources, to: Destination) -> Result<()> {
     create(main, main, separator, sources)?.begin(to, Links::Keep, None);
+    Ok(())
+}
+
+/// Deletes `names` in `folder`, which is in an archive, for good. The user
+/// has agreed.
+pub fn delete(
+    main: HWND,
+    separator: &str,
+    folder: PathBuf,
+    names: Vec<OsString>,
+    archives: Arc<Archives>,
+) -> Result<()> {
+    let sources = Sources {
+        operation: Operation::Copy,
+        folder: folder.clone(),
+        names: names.clone(),
+        incomplete: false,
+        unpacking: None,
+        packing: Some(IntoArchive {
+            archives: archives.clone(),
+            name: None,
+        }),
+        count: None,
+        folders: Vec::new(),
+    };
+    let transfer = create(main, main, separator, sources)?;
+    set_text(transfer.hwnd, "Delete");
+    transfer.deletes.set(true);
+    transfer.into.replace(archives.archive_of(&folder));
+    let left = transfer.left.clone();
+    transfer.work(move || {
+        Mail::Ready(match archives.deletion(&folder, &names) {
+            Ok((steps, remains)) => {
+                let gone = (remains != folder).then_some(remains);
+                *left.lock().unwrap_or_else(|e| e.into_inner()) = gone;
+                Ok((steps, None))
+            }
+            Err(error) => Err(error.to_string()),
+        })
+    });
     Ok(())
 }
 
@@ -736,7 +788,7 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
             (ID_PACKER_BOX, WC_BUTTONW, w!("Packer"), BS_GROUPBOX),
             (ID_PACKERS[0], WC_BUTTONW, w!("&ZIP"), radio | WS_GROUP.0),
             (ID_PACKERS[1], WC_BUTTONW, w!("&7z"), radio),
-            (ID_PACKERS[2], WC_BUTTONW, w!("RAR (WinRAR)"), radio),
+            (ID_PACKERS[2], WC_BUTTONW, w!("RAR"), radio),
             (ID_PACKERS[3], WC_BUTTONW, w!("&TAR"), radio),
             (ID_PACKERS[4], WC_BUTTONW, w!("T&GZ"), radio),
             (ID_PACKERS[5], WC_BUTTONW, w!("G&Z (one file)"), radio),
@@ -874,6 +926,8 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
         main,
         owner,
         sync,
+        deletes: Cell::new(false),
+        left: Arc::default(),
         untold: Cell::new(sync),
         left_out: Cell::new(false),
         separator: separator.to_owned(),
@@ -1062,6 +1116,7 @@ impl Transfer {
                     .take();
                 match mail {
                     Some(Mail::Planned(result)) => self.planned(result),
+                    Some(Mail::Locked(archive, why)) => self.unlock(&archive, why),
                     Some(Mail::Ready(result)) => self.ready(result),
                     None => {}
                 }
@@ -1315,17 +1370,18 @@ impl Transfer {
             if !self.can_use(format) {
                 return Some(Err(match format {
                     Format::Rar => {
-                        "RAR archives need WinRAR. Set its folder in Options > Settings > \
+                        "RAR archives are packed by the program Rar. Set its folder in Options > Settings > \
                          Programs, or choose another packer."
                     }
                     _ => "A .gz file holds one file. Choose TGZ for several files or for folders.",
                 }
                 .to_owned()));
             }
-            if format != Format::Zip && !self.separate() && path.exists() {
+            let can_add = matches!(format, Format::Zip | Format::Rar);
+            if !can_add && !self.separate() && path.exists() {
                 return Some(Err(format!(
-                    "{} is there already. Files can only be added to ZIP archives. Choose \
-                     another name, or delete it first.",
+                    "{} is there already. Files can only be added to ZIP and RAR archives. \
+                     Choose another name, or delete it first.",
                     path.display()
                 )));
             }
@@ -1333,8 +1389,16 @@ impl Transfer {
         }
         let (found, inside) = archive::locate(&path)?;
         let onto = inside.as_os_str().is_empty() && !folder && self.sources.names.len() == 1;
-        if !onto && !found.file_name().is_some_and(archive::can_pack) {
-            return Some(Err(ONLY_ZIP.to_owned()));
+        if !onto {
+            let name = found.file_name().unwrap_or_default();
+            if !archive::can_change(name) {
+                return Some(Err(ONLY_ZIP.to_owned()));
+            }
+            let archives = self.sources.packing.as_ref().map(|p| &p.archives);
+            if Format::of(name) == Some(Format::Rar) && archives.is_some_and(|a| a.rar().is_none())
+            {
+                return Some(Err(NEEDS_RAR.to_owned()));
+            }
         }
         if self.sources.names.len() != 1 {
             return Some(
@@ -1408,6 +1472,9 @@ impl Transfer {
         }
         self.send(ID_LEVEL, CB_SETCURSEL, settings.pack_level.into(), 0);
         self.choose_packer(settings.packer);
+        if settings.packer == Format::Rar && !self.can_use(Format::Rar) {
+            self.choose_packer(Format::Zip);
+        }
         enable(self.control(ID_SEPARATE), self.sources.names.len() > 1);
         self.allow_packers();
         self.name_archive();
@@ -1421,13 +1488,12 @@ impl Transfer {
 
     fn allow_packers(&self) {
         for (id, format) in ID_PACKERS.into_iter().zip(Format::ALL) {
-            enable(self.control(id), self.can_use(format));
+            // Without its program RAR says so when it is used.
+            let on = format == Format::Rar || self.can_use(format);
+            enable(self.control(id), on);
         }
-        if !self.can_use(self.packer()) {
-            self.choose_packer(match self.packer() {
-                Format::Gz => Format::TarGz,
-                _ => Format::Zip,
-            });
+        if self.packer() == Format::Gz && !self.can_use(Format::Gz) {
+            self.choose_packer(Format::TarGz);
         }
         enable(self.control(ID_LEVEL), self.packer() != Format::Tar);
     }
@@ -1526,7 +1592,7 @@ impl Transfer {
                  first."
                     .to_owned(),
             ),
-            None => Err("Files can only be copied into an archive, not moved (F5).".to_owned()),
+            None => Err("Use F5 or F6 to put files into an archive.".to_owned()),
         }
     }
 
@@ -1664,7 +1730,26 @@ impl Transfer {
         *self.request.borrow_mut() = Some(request.clone());
         let cancel = self.cancel.clone();
         let ops = self.ops();
+        let unpacking = self.sources.unpacking.clone();
         self.work(move || {
+            if let Some(from) = &unpacking {
+                let archives = match from.archives.archive_of(&request.folder) {
+                    Some(archive) if !from.whole => vec![archive],
+                    _ => request
+                        .names
+                        .iter()
+                        .map(|n| request.folder.join(n))
+                        .collect(),
+                };
+                for archive in archives {
+                    if !cancel.load(Ordering::Relaxed)
+                        && Format::of(archive.file_name().unwrap_or_default()) == Some(Format::Rar)
+                        && let Some(why) = from.archives.locked(&archive)
+                    {
+                        return Mail::Locked(archive, why);
+                    }
+                }
+            }
             let planner = Planner {
                 enumerator: &*ops,
                 same_volume: &same_volume,
@@ -1672,6 +1757,19 @@ impl Transfer {
             };
             Mail::Planned(planner.plan(&request))
         });
+    }
+
+    /// Asks for a password and plans again; without it nothing is done.
+    fn unlock(&self, archive: &Path, why: Locked) {
+        let Some(from) = &self.sources.unpacking else {
+            return;
+        };
+        if !crate::password::unlock(self.hwnd, &from.archives, archive, why) {
+            return self.close();
+        }
+        if let Some(request) = self.request.take() {
+            self.plan(request);
+        }
     }
 
     fn work(&self, call: impl FnOnce() -> Mail + Send + 'static) {
@@ -1977,6 +2075,12 @@ impl Transfer {
                 Vec::new()
             },
             renamed: self.renamed.borrow_mut().take().filter(|_| clean),
+            left: self
+                .left
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .filter(|_| clean),
         });
         self.tell(
             if report.is_clean() && unread.is_empty() && !self.left_out.get() {
@@ -1993,6 +2097,7 @@ impl Transfer {
         } else {
             let words = match self.sources.operation {
                 _ if self.sync => ["change", "changes", "made"],
+                _ if self.deletes.get() => ["item", "items", "deleted"],
                 _ if self.sources.whole() => ["item", "items", "unpacked"],
                 _ if self.sources.packs() => ["item", "items", "packed"],
                 Operation::Copy => ["item", "items", "copied"],
@@ -2399,6 +2504,7 @@ impl Transfer {
     fn verb(&self) -> &'static str {
         match self.sources.operation {
             _ if self.sync => "Synchronize",
+            _ if self.deletes.get() => "Delete",
             _ if self.sources.whole() => "Unpack",
             _ if self.sources.packs() => "Pack",
             Operation::Copy => "Copy",

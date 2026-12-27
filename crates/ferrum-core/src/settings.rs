@@ -62,8 +62,10 @@ pub struct Settings {
     pub extension_colors: Vec<ExtensionColor>,
     /// Command line for F4; empty means Notepad. See [`editor_command`].
     pub editor: String,
-    /// The folder of WinRAR, which unpacks RAR archives.
-    pub winrar: String,
+    /// The folder of UnRAR, which is free and unpacks RAR archives.
+    pub unrar: String,
+    /// The folder of Rar, which packs and changes them.
+    pub rar: String,
     /// Unpacking more than this many GB, or files, asks first.
     pub unpack_ask_gb: u64,
     pub unpack_ask_files: u64,
@@ -281,7 +283,8 @@ impl Default for Settings {
             folder_brackets: true,
             lock_split: false,
             editor: String::new(),
-            winrar: String::new(),
+            unrar: String::new(),
+            rar: String::new(),
             unpack_ask_gb: 10,
             unpack_ask_files: 100_000,
             compare_seconds: 2,
@@ -512,7 +515,16 @@ impl Settings {
             "lock_split" => self.lock_split = value == "1",
             "font" => value.clone_into(&mut self.font),
             "editor" => value.clone_into(&mut self.editor),
-            "winrar" => value.clone_into(&mut self.winrar),
+            "unrar" => value.clone_into(&mut self.unrar),
+            "rar" => value.clone_into(&mut self.rar),
+            // Up to version 1.2 one folder was for both.
+            "winrar" => {
+                for folder in [&mut self.unrar, &mut self.rar] {
+                    if folder.is_empty() {
+                        value.clone_into(folder);
+                    }
+                }
+            }
             "unpack_ask_gb" => {
                 self.unpack_ask_gb = value.parse().unwrap_or(self.unpack_ask_gb);
             }
@@ -625,7 +637,8 @@ impl Settings {
 
         text.push_str("\n[Programs]\n");
         text.push_str(&format!("editor={}\n", self.editor));
-        text.push_str(&format!("winrar={}\n", self.winrar));
+        text.push_str("# Folders of the programs for RAR archives: UnRAR unpacks, Rar packs\n");
+        text.push_str(&format!("unrar={}\nrar={}\n", self.unrar, self.rar));
         text.push_str("# Unpacking more than this many GB, or files, asks first\n");
         text.push_str(&format!("unpack_ask_gb={}\n", self.unpack_ask_gb));
         text.push_str(&format!("unpack_ask_files={}\n", self.unpack_ask_files));
@@ -1171,7 +1184,8 @@ mod tests {
         settings.rename_typed.masks = vec!["[C:3] [N]".to_owned()];
         settings.sync_masks = vec!["*.txt;*.md|x*".to_owned()];
         settings.copy.types = vec!["*.txt;*.md|x*".to_owned()];
-        settings.winrar = r"D:\Some Folder\WinRAR\".into();
+        settings.unrar = r"D:\Some Folder\UnRAR\".into();
+        settings.rar = r"E:\Rar".into();
         settings.unpack_ask_gb = 3;
         settings.unpack_ask_files = 7;
         settings.compare_seconds = 3601;
@@ -1356,6 +1370,19 @@ mod tests {
     fn the_palette_of_1_0_is_the_dark_theme() {
         let settings = Settings::parse("version=1\ntheme=navigator\nend\n", None).unwrap();
         assert_eq!(settings.theme, ThemeChoice::Dark);
+    }
+
+    #[test]
+    fn the_one_folder_of_1_2_is_for_both_programs() {
+        let read = |lines: &str| {
+            let text = format!("version=1\n{lines}\nend\n");
+            let settings = Settings::parse(&text, None).unwrap();
+            (settings.unrar, settings.rar)
+        };
+        let both = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(read(r"winrar=D:\W"), both(r"D:\W", r"D:\W"));
+        assert_eq!(read("unrar=U\nrar=R\nwinrar=W"), both("U", "R"));
+        assert_eq!(read("unrar=U\nrar="), both("U", ""));
     }
 
     #[test]

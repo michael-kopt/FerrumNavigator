@@ -1,5 +1,5 @@
 //! RAR archives. The index is read here, from the headers in the file;
-//! unpacking is left to the `UnRAR.exe` or `Rar.exe` of an installed WinRAR.
+//! unpacking is left to the programs `UnRAR.exe` or `Rar.exe`.
 //!
 //! That program only ever writes to a pipe. It gets no folder to unpack to,
 //! so an archive cannot make it create files anywhere, and what comes
@@ -12,23 +12,28 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::entry::Attributes;
-use crate::packed::{CHUNK, Each, Item, Run, Sink, encrypted, unsupported_kind};
+use crate::packed::{CHUNK, Each, Item, Run, Sink, unsupported_kind};
+pub use crate::rar_key::Locked;
+use crate::rar_key::{BLOCK, Chain, Keys, Lock, Password, Ring, old_headers};
 use crate::zip::{LocalTime, crc32, damaged, decode_name, u16_at, u32_at, u64_at};
 
 const SIGNATURE: &[u8] = b"Rar!\x1a\x07";
 /// The format's own limit for a RAR 5 header.
 const MAX_HEADER: u64 = 2 * 1024 * 1024;
 const MAX_FILES: usize = 4_000_000;
+const MAX_SAMPLE: u64 = 1024 * 1024;
 /// Names on one command line, in UTF-16 units; Windows takes 32,767.
 const MAX_NAMES: usize = 24_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
     Plain,
-    Encrypted,
+    /// With what a RAR 5 archive says about the password.
+    Encrypted(Option<Lock>),
     /// The same contents as another file in the archive.
     SameAs(String),
     Unknown,
@@ -54,19 +59,95 @@ pub(crate) struct Files {
     odd: bool,
     /// Older versions of files, which are not shown.
     pub versions: usize,
+    ring: Ring,
+    /// The names needed the password.
+    hidden: bool,
 }
 
 pub(crate) fn is_rar(start: &[u8]) -> bool {
     start.starts_with(SIGNATURE)
 }
 
+/// How the headers are encrypted.
+enum Cover {
+    None,
+    /// RAR 5, with the key.
+    Five(Arc<Keys>),
+    /// Older ones, with the salt and key used last: they are mostly the same.
+    Four(Password, Option<(Vec<u8>, Box<Chain>)>),
+}
+
 struct Headers {
     file: BufReader<File>,
     at: u64,
     len: u64,
+    cover: Cover,
+    /// A header was read with the password, so that it is right.
+    proven: bool,
+}
+
+/// One header while it is read.
+struct Header<'a> {
+    headers: &'a mut Headers,
+    chain: Option<Chain>,
+    /// Decrypted, but not used yet; in the end what fills the last block.
+    left: Vec<u8>,
+}
+
+impl Header<'_> {
+    fn read(&mut self, count: u64) -> io::Result<Vec<u8>> {
+        let Some(chain) = &mut self.chain else {
+            return self.headers.read(count);
+        };
+        if count > MAX_HEADER {
+            return Err(damaged("a header is too long"));
+        }
+        let missing = (count as usize).saturating_sub(self.left.len());
+        let mut more = self.headers.read(missing.next_multiple_of(BLOCK) as u64)?;
+        chain.decrypt(&mut more);
+        self.left.extend(more);
+        let rest = self.left.split_off(count as usize);
+        Ok(std::mem::replace(&mut self.left, rest))
+    }
 }
 
 impl Headers {
+    /// The next header.
+    fn next(&mut self) -> io::Result<Header<'_>> {
+        let chain = match &self.cover {
+            Cover::None => None,
+            Cover::Five(keys) => {
+                let keys = keys.clone();
+                Some(keys.headers(&self.read(BLOCK as u64)?)?)
+            }
+            Cover::Four(..) => {
+                let salt = self.read(8)?;
+                let Cover::Four(password, last) = &mut self.cover else {
+                    unreachable!("it does not change while reading");
+                };
+                if last.as_ref().is_none_or(|(known, _)| *known != salt) {
+                    let chain = Box::new(old_headers(password, &salt));
+                    *last = Some((salt, chain));
+                }
+                last.as_ref().map(|(_, chain)| Chain::clone(chain))
+            }
+        };
+        Ok(Header {
+            headers: self,
+            chain,
+            left: Vec::new(),
+        })
+    }
+
+    /// Until a header was right, the password is to blame.
+    fn blame(&self, error: io::Error) -> io::Error {
+        if self.proven || matches!(self.cover, Cover::None) {
+            error
+        } else {
+            Locked::error(true, true)
+        }
+    }
+
     fn read(&mut self, count: u64) -> io::Result<Vec<u8>> {
         if count > MAX_HEADER || count > self.len - self.at {
             return Err(damaged("it ends too early"));
@@ -93,24 +174,30 @@ pub(crate) fn read_index(
     file: File,
     len: u64,
     local: LocalTime,
+    password: Option<&Password>,
     each: &mut Each,
 ) -> io::Result<Files> {
     let mut headers = Headers {
         file: BufReader::with_capacity(CHUNK, file),
         at: 0,
         len,
+        cover: Cover::None,
+        proven: false,
     };
     let mut files = Files::default();
     let start = headers.read(7)?;
     if start[6] == 0 {
-        read_4(&mut headers, &mut files, local, each)?;
+        let read = read_4(&mut headers, &mut files, local, password, each);
+        read.map_err(|error| headers.blame(error))?;
     } else if start[6] == 1 && headers.read(1)? == [0] {
-        read_5(&mut headers, &mut files, each)?;
+        let read = read_5(&mut headers, &mut files, password, each);
+        read.map_err(|error| headers.blame(error))?;
     } else {
         return Err(io::Error::other(
             "This RAR archive has a format that is not known here.",
         ));
     }
+    files.hidden = !matches!(headers.cover, Cover::None);
     Ok(files)
 }
 
@@ -118,8 +205,8 @@ fn volume() -> io::Error {
     io::Error::other("This is one part of an archive in several files, which cannot be opened.")
 }
 
-fn locked() -> io::Error {
-    io::Error::other("The names in this archive are protected with a password.")
+fn unsupported_lock() -> io::Error {
+    io::Error::other("The names in this archive are protected in a way that is not known here.")
 }
 
 impl Files {
@@ -128,13 +215,81 @@ impl Files {
         file.crc.filter(|_| file.state == State::Plain)
     }
 
+    /// Whether taking a file out changes how others are stored, so that they
+    /// should be read once more. Those with a password cannot be.
+    pub fn depend_on_each_other(&self) -> bool {
+        (self.solid || self.odd) && !self.any_locked()
+    }
+
+    pub fn are_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    fn any_locked(&self) -> bool {
+        self.locked().next().is_some()
+    }
+
+    fn locked(&self) -> impl Iterator<Item = (u32, &Packed)> {
+        let locked = |(_, f): &(u32, &Packed)| matches!(f.state, State::Encrypted(_));
+        (0..).zip(&self.list).filter(locked)
+    }
+
+    /// Whether this is the password of the files, as far as that can be said
+    /// without unpacking; `None` if it cannot.
+    pub fn opened_by(&self, password: Option<&Password>) -> Option<bool> {
+        let Some((_, file)) = self.locked().next() else {
+            return Some(true);
+        };
+        match password {
+            Some(password) => self.accepts(file, password),
+            None => Some(false),
+        }
+    }
+
+    /// A small file to try a password with.
+    pub fn sample(&self) -> Option<u32> {
+        let mut filled = self.locked().filter(|(_, f)| f.size > 0);
+        // In a solid archive all files before it are unpacked as well.
+        let (order, file) = match self.solid {
+            true => filled.next()?,
+            false => filled.min_by_key(|(_, f)| f.size)?,
+        };
+        let before = match self.solid {
+            true => &self.list[..order as usize],
+            false => &[],
+        };
+        let size = before
+            .iter()
+            .fold(file.size, |sum, f| sum.saturating_add(f.size));
+        (size <= MAX_SAMPLE).then_some(order)
+    }
+
+    fn accepts(&self, file: &Packed, password: &Password) -> Option<bool> {
+        match &file.state {
+            State::Encrypted(Some(lock)) => lock.accepts(&self.ring.keys(password, lock)),
+            State::Encrypted(None) => None,
+            _ => Some(true),
+        }
+    }
+
+    /// Whether the archive has this checksum for the file.
+    fn is_right(&self, file: &Packed, crc: u32, password: Option<&Password>) -> bool {
+        file.crc
+            == Some(match (&file.state, password) {
+                (State::Encrypted(Some(lock)), Some(password)) if lock.sums => {
+                    self.ring.keys(password, lock).sum(crc)
+                }
+                _ => crc,
+            })
+    }
+
     fn add(&mut self, file: Packed) -> io::Result<u32> {
         if self.list.len() >= MAX_FILES {
             return Err(io::Error::other(
                 "The archive holds too many files to be opened.",
             ));
         }
-        self.odd |= file.state != State::Plain;
+        self.odd |= !matches!(file.state, State::Plain | State::Encrypted(_));
         self.list.push(file);
         Ok(self.list.len() as u32 - 1)
     }
@@ -183,22 +338,41 @@ impl<'a> Fields<'a> {
     }
 }
 
-fn read_5(headers: &mut Headers, files: &mut Files, each: &mut Each) -> io::Result<()> {
+/// The rounds and salt, and the check if `flags` have one.
+fn lock_5(fields: &mut Fields, flags: u64, start: usize) -> io::Result<Option<Lock>> {
+    let rounds = fields.bytes(1)?[0];
+    let salt = fields.bytes(16)?;
+    fields.bytes(start as u64)?;
+    let check = match flags & 1 {
+        0 => None,
+        _ => Some(fields.bytes(12)?),
+    };
+    Ok(Lock::new(flags, rounds, salt, check))
+}
+
+fn read_5(
+    headers: &mut Headers,
+    files: &mut Files,
+    password: Option<&Password>,
+    each: &mut Each,
+) -> io::Result<()> {
     while headers.at < headers.len {
-        let sum = u32_at(&headers.read(4)?, 0);
+        let mut header = headers.next()?;
+        let sum = u32_at(&header.read(4)?, 0);
         // The size of the header is a number of up to three bytes.
         let mut raw = Vec::new();
         while raw.last().is_none_or(|b| b & 0x80 != 0) {
             if raw.len() == 3 {
                 return Err(damaged("a header cannot be read"));
             }
-            raw.extend(headers.read(1)?);
+            raw.extend(header.read(1)?);
         }
         let size = Fields(&raw).number()?;
-        raw.extend(headers.read(size)?);
+        raw.extend(header.read(size)?);
         if crc32(0, &raw) != sum {
             return Err(damaged("a header has a wrong checksum"));
         }
+        headers.proven = true;
         let mut fields = Fields(&raw[raw.len() - size as usize..]);
         let kind = fields.number()?;
         let flags = fields.number()?;
@@ -213,7 +387,19 @@ fn read_5(headers: &mut Headers, files: &mut Files, each: &mut Each) -> io::Resu
                 files.solid = flags & 4 != 0;
             }
             2 => file_5(fields, extra, files, each)?,
-            4 => return Err(locked()),
+            4 => {
+                let version = fields.number()?;
+                let flags = fields.number()?;
+                let lock = lock_5(&mut fields, flags, 0)?;
+                let lock = lock.filter(|_| version == 0).ok_or_else(unsupported_lock)?;
+                let password = password.ok_or_else(|| Locked::error(true, false))?;
+                let keys = files.ring.keys(password, &lock);
+                if lock.accepts(&keys) == Some(false) {
+                    return Err(Locked::error(true, true));
+                }
+                headers.proven = lock.accepts(&keys) == Some(true);
+                headers.cover = Cover::Five(keys);
+            }
             5 => return Ok(()),
             _ => {}
         }
@@ -267,7 +453,13 @@ fn file_5(mut fields: Fields, extra: u64, files: &mut Files, each: &mut Each) ->
         let len = fields.number()?;
         let mut record = Fields(fields.bytes(len)?);
         match record.number()? {
-            1 => state = State::Encrypted,
+            1 => {
+                let version = record.number()?;
+                let flags = record.number()?;
+                // One that is not known here may still be known there.
+                let lock = lock_5(&mut record, flags, BLOCK).ok().flatten();
+                state = State::Encrypted(lock.filter(|_| version == 0));
+            }
             3 => {
                 let flags = record.number()?;
                 if flags & 2 != 0 {
@@ -325,20 +517,23 @@ fn read_4(
     headers: &mut Headers,
     files: &mut Files,
     local: LocalTime,
+    password: Option<&Password>,
     each: &mut Each,
 ) -> io::Result<()> {
     // The block for the end is missing in old archives.
     while headers.at < headers.len {
-        let mut raw = headers.read(7)?;
+        let mut header = headers.next()?;
+        let mut raw = header.read(7)?;
         let (kind, flags, size) = (raw[2], u16_at(&raw, 3), u64::from(u16_at(&raw, 5)));
         let rest = size
             .checked_sub(7)
             .ok_or_else(|| damaged("a header is too short"))?;
-        raw.extend(headers.read(rest)?);
+        raw.extend(header.read(rest)?);
         let checked = matches!(kind, 0x74 | 0x7A | 0x7B);
         if checked && crc32(0, &raw[2..]) as u16 != u16_at(&raw, 0) {
             return Err(damaged("a header has a wrong checksum"));
         }
+        headers.proven |= checked;
         let mut data = 0;
         if flags & 0x8000 != 0 || matches!(kind, 0x74 | 0x7A) {
             data = u64::from(u32_at(Fields(&raw[7..]).bytes(4)?, 0));
@@ -349,7 +544,9 @@ fn read_4(
                     return Err(volume());
                 }
                 if flags & 0x80 != 0 {
-                    return Err(locked());
+                    let password = password.ok_or_else(|| Locked::error(true, false))?;
+                    headers.proven = false;
+                    headers.cover = Cover::Four(password.clone(), None);
                 }
                 files.solid = flags & 8 != 0;
             }
@@ -422,7 +619,7 @@ fn file_4(
     let link = unix && bits & 0xF000 == 0xA000;
     attributes.reparse_point |= link;
     let state = match () {
-        () if flags & 4 != 0 => State::Encrypted,
+        () if flags & 4 != 0 => State::Encrypted(None),
         // Parts of other files, though this is no volume.
         () if link || flags & 3 != 0 => State::Unknown,
         () => State::Plain,
@@ -492,7 +689,11 @@ fn wide_name(plain: &[u8], packed: &[u8]) -> Option<String> {
 
 // ----- Unpacking -----------------------------------------------------------
 
-/// The program to unpack with, from what the settings say: WinRAR's folder,
+/// Why nothing in a RAR archive can be unpacked.
+pub const NEEDS_UNRAR: &str = "RAR archives are unpacked by the program UnRAR, which is free. \
+                               Set its folder in Options > Settings > Programs.";
+
+/// The program to unpack with, from what the settings say: a folder,
 /// or one of its programs.
 pub fn program(setting: &str) -> Option<PathBuf> {
     let path = Path::new(setting.trim().trim_matches('"').trim());
@@ -517,12 +718,32 @@ pub fn packer(setting: &str) -> Option<PathBuf> {
     found.is_file().then_some(found)
 }
 
-/// Checks all checksums in an archive.
-pub(crate) fn test(program: &Path, archive: &Path, go_on: &dyn Fn() -> bool) -> io::Result<()> {
+/// Writes names for the program to read, which it does as `@list`.
+pub(crate) fn write_list(
+    list: &Path,
+    names: impl IntoIterator<Item = impl AsRef<str>>,
+) -> io::Result<()> {
+    let mut text = String::from("\u{FEFF}");
+    for name in names {
+        // The quotes keep spaces at the ends.
+        text.push_str(&format!("\"{}\"\r\n", name.as_ref()));
+    }
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(list, bytes)
+}
+
+/// Checks the checksums of the files in `list`, or else of all.
+pub(crate) fn test(
+    program: &Path,
+    archive: &Path,
+    list: Option<&Path>,
+    go_on: &dyn Fn() -> bool,
+) -> io::Result<()> {
     let mut command = Command::new(program);
     command
-        .args(["t", "-cfg-", "-inul", "-p-", "-y", "--"])
+        .args(["t", "-cfg-", "-inul", "-p-", "-y", "-r-", "-scul", "--"])
         .arg(archive)
+        .args(list.map(|list| format!("@{}", list.display())))
         .env_remove("RAR")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -551,15 +772,41 @@ pub(crate) fn test(program: &Path, archive: &Path, go_on: &dyn Fn() -> bool) -> 
 }
 
 /// Prints `names`, or everything when empty, one after another.
-fn start(program: &Path, archive: &Path, names: &[&str]) -> io::Result<Run> {
+fn start(
+    program: &Path,
+    archive: &Path,
+    names: &[&str],
+    password: Option<&Password>,
+) -> io::Result<Run> {
     let mut command = Command::new(program);
-    // Print; no settings of the user's own; no messages; no question for
-    // a password; names that begin with "@" are no lists.
+    // Print; no messages; no settings of the user's own; no question for a
+    // password; names that begin with "@" are no lists.
+    command.args(["p", "-inul"]).env_remove("RAR");
+    match password {
+        None => {
+            command.args(["-cfg-", "-p-"]);
+        }
+        // Everyone can read a command line, so a password goes where the
+        // program looks for switches, which it does not do with -cfg-.
+        Some(password) if password.text().is_ascii() => {
+            command.env("RAR", switch(password));
+        }
+        // Old versions know only the letters of one code page there.
+        Some(password) => {
+            command.arg("-cfg-");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.raw_arg(switch(password));
+            }
+            #[cfg(not(windows))]
+            command.arg(format!("-p{}", password.text()));
+        }
+    }
     command
-        .args(["p", "-cfg-", "-inul", "-p-", "-@", "--"])
+        .args(["-@", "--"])
         .arg(archive)
         .args(names)
-        .env_remove("RAR")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -580,6 +827,11 @@ fn start(program: &Path, archive: &Path, names: &[&str]) -> io::Result<Run> {
     })
 }
 
+/// The switch for a password, with quotes the way the program reads them.
+fn switch(password: &Password) -> String {
+    format!("\"-p{}\"", password.text().replace('"', "\"\""))
+}
+
 /// Unpacks file number `order` alone. Only when this succeeds were all the
 /// pieces right.
 pub(crate) fn unpack(
@@ -587,6 +839,7 @@ pub(crate) fn unpack(
     archive: &Path,
     files: &Files,
     order: u32,
+    password: Option<&Password>,
     each: &mut Sink,
 ) -> io::Result<()> {
     let missing = || damaged("this file is not in it");
@@ -595,36 +848,37 @@ pub(crate) fn unpack(
         let first = |f: &&Packed| f.name == *name && !matches!(f.state, State::SameAs(_));
         file = files.list.iter().find(first).ok_or_else(missing)?;
     }
+    let mut known = Some(true);
     match file.state {
         State::Plain => {}
-        State::Encrypted => {
-            return Err(encrypted());
+        State::Encrypted(_) => {
+            let password = password.ok_or_else(|| Locked::error(false, false))?;
+            known = files.accepts(file, password);
+            if known == Some(false) {
+                return Err(Locked::error(false, true));
+            }
         }
         _ => {
             return Err(unsupported_kind());
         }
     }
-    let program = program.ok_or_else(|| {
-        io::Error::other(
-            "RAR archives are unpacked with WinRAR. Set its folder in Options > Settings > \
-             Programs.",
-        )
-    })?;
+    let program = program.ok_or_else(|| io::Error::other(NEEDS_UNRAR))?;
     if file.size == 0 {
         return Ok(());
     }
-    let mut run = start(program, archive, &[&file.name])?;
+    let mut run = start(program, archive, &[&file.name], password)?;
     let crc = run.take(file.size, each)?;
     let status = run.finish(each)?;
-    let whole = crc.is_some() && file.crc.is_none_or(|right| crc == Some(right));
+    let whole = crc.is_some_and(|crc| file.crc.is_none() || files.is_right(file, crc, password));
     match status {
         Some(status) if whole && status.success() => Ok(()),
+        _ if known.is_none() => Err(Locked::error(false, true)),
         None => Err(damaged("the size of this file is not as recorded")),
         Some(status) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "WinRAR could not unpack this file (code {}). The archive is damaged, or needs \
-                 a newer WinRAR.",
+                "UnRAR could not unpack this file (code {}). The archive is damaged, or needs \
+                 a newer UnRAR.",
                 status.code().unwrap_or(-1)
             ),
         )),
@@ -641,6 +895,7 @@ pub(crate) struct Stream {
     /// What the program still prints.
     coming: VecDeque<u32>,
     run: Option<Run>,
+    pub password: Option<Password>,
 }
 
 impl Stream {
@@ -651,6 +906,7 @@ impl Stream {
             wanted,
             coming: VecDeque::new(),
             run: None,
+            password: None,
         }
     }
 
@@ -663,7 +919,12 @@ impl Stream {
         // The checksum tells whether the pieces were divided right.
         let fits = |n: &u32| {
             file(*n).is_some_and(|f| {
-                f.state == State::Plain && f.crc.is_some() && !f.name.contains(['*', '?'])
+                let opens = match f.state {
+                    State::Plain => true,
+                    State::Encrypted(_) => self.password.is_some(),
+                    _ => false,
+                };
+                opens && f.crc.is_some() && !f.name.contains(['*', '?'])
             })
         };
         let from = self.wanted.partition_point(|&n| n < order);
@@ -680,7 +941,8 @@ impl Stream {
             .iter()
             .fold(0u64, |sum, &n| sum.saturating_add(bytes(n)));
         let mut names = Vec::new();
-        if !files.odd && (files.solid || sum >= all / 2) {
+        let all_come = !files.odd && (self.password.is_some() || !files.any_locked());
+        if all_come && (files.solid || sum >= all / 2) {
             self.coming.extend(0..files.list.len() as u32);
         } else {
             let mut length = 0;
@@ -694,7 +956,12 @@ impl Stream {
                 self.coming.push_back(n);
             }
         }
-        self.run = Some(start(program, &self.archive, &names)?);
+        self.run = Some(start(
+            program,
+            &self.archive,
+            &names,
+            self.password.as_ref(),
+        )?);
         Ok(true)
     }
 
@@ -728,7 +995,7 @@ impl Stream {
             }
             let right = run
                 .take(file.size, each)?
-                .is_some_and(|crc| Some(crc) == file.crc);
+                .is_some_and(|crc| files.is_right(file, crc, self.password.as_ref()));
             if right && !self.coming.is_empty() {
                 self.run = Some(run);
             }
@@ -744,10 +1011,9 @@ mod tests {
     use crate::archive::Archives;
     use crate::job::Answer;
     use crate::loader::StdEnumerator;
-    use crate::packed::tests::{Temp, tree, unpack_all};
+    use crate::packed::tests::{Temp, tree, unpack_all, unpack_with};
     use crate::zip::Archive;
     use std::io::Write;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
@@ -880,7 +1146,7 @@ mod tests {
                 member_5("../evil", false, &[], b"no"),
                 member_5("C:/evil", false, &[], b"no"),
                 member_5("old.txt", false, &record(4, &[0, 1]), b"old"),
-                member_5("secret", false, &record(1, &[0]), b"?"),
+                member_5("secret", false, &record(1, &[0, 0]), b"?"),
                 member_5("copy", false, &record(5, &same), b""),
                 member_5("link", false, &record(5, &[2, 0, 1, b'x']), b""),
             ],
@@ -944,7 +1210,7 @@ mod tests {
         assert!(error(&archive_4(1, &[])).contains("several files"));
         assert!(error(&archive_4(0x80, &[])).contains("password"));
         let mut locked = b"Rar!\x1a\x07\x01\x00".to_vec();
-        locked.extend(block_5(4, &[0, 0, 15], &[], &[]));
+        locked.extend(block_5(4, &[0; 19], &[], &[]));
         assert!(error(&locked).contains("password"));
         let whole = sample_5();
         assert!(error(&whole[..whole.len() - 12]).contains("damaged"));
@@ -998,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn without_winrar_the_contents_say_what_to_do() {
+    fn without_a_program_the_contents_say_what_to_do() {
         let temp = Temp::new("without");
         index(&temp, &sample_5()).unwrap();
         let archives = Archives::new(Arc::new(StdEnumerator), |_| None);
@@ -1007,10 +1273,12 @@ mod tests {
             let content = archives.content(&path, &AtomicBool::new(false));
             content.unwrap_err().to_string()
         };
-        assert!(error("docs/Grüße 中文.txt").contains("WinRAR"));
+        assert!(error("docs/Grüße 中文.txt").contains("UnRAR"));
         assert!(error("secret").contains("password"));
         assert!(error("link").contains("not supported"));
         assert_eq!(program(""), None);
+        assert!(archives.needs_unrar("a.RAR".as_ref()));
+        assert!(!archives.needs_unrar("a.zip".as_ref()));
         assert_eq!(program("UnRAR.exe"), None, "never from the search path");
         assert_eq!(program(&temp.0.display().to_string()), None);
         std::fs::write(temp.0.join("Rar.exe"), "").unwrap();
@@ -1020,6 +1288,14 @@ mod tests {
             program(&temp.0.join("WinRAR.exe").display().to_string()),
             rar
         );
+        // Rar unpacks when there is no UnRAR, but never the other way round.
+        let folder = temp.0.display().to_string();
+        archives.set_rar("", &folder);
+        assert!(!error("docs/Grüße 中文.txt").contains("Set its folder"));
+        assert_eq!(archives.rar(), rar);
+        assert!(!archives.needs_unrar("a.rar".as_ref()));
+        archives.set_rar(&folder, "");
+        assert_eq!(archives.rar(), None);
     }
 
     // ----- With a real WinRAR ----------------------------------------------
@@ -1090,6 +1366,89 @@ mod tests {
 
     #[test]
     #[ignore = "needs WinRAR; run with FERRUM_WINRAR set to its folder"]
+    fn real_archives_open_with_their_password() {
+        let temp = Temp::new("password");
+        let src = temp.0.join("src");
+        std::fs::create_dir_all(src.join("docs")).unwrap();
+        for i in 0..60 {
+            let text = format!("file {i} ").repeat(i * 7);
+            std::fs::write(src.join(format!("docs/number {i}.txt")), text).unwrap();
+        }
+        std::fs::write(src.join("Grüße 中文.txt"), "umlaut").unwrap();
+        let mut expected = Vec::new();
+        tree(&src, &src, &mut expected);
+        let long = "a password of more than 28 characters, and of more than 64 bytes";
+        let cases = [
+            ("-hp", "-ma5", "secret"),
+            ("-hp", "-ma4", "secret"),
+            ("-p", "-ma5", "secret"),
+            ("-p", "-ma4", "secret"),
+            ("-hp", "-ma5", long),
+            ("-hp", "-ma4", long),
+            ("-hp", "-ma5", "two words and a\"quote\\"),
+            ("-hp", "-ma5", "Grüße 中文"),
+            ("-p", "-ma4", "Grüße 中文"),
+        ];
+        std::thread::scope(|scope| {
+            for (n, (switch, version, password)) in cases.into_iter().enumerate() {
+                for solid in [false, true] {
+                    let (temp, expected) = (&temp, &expected);
+                    scope.spawn(move || {
+                        let name = format!("{n}{solid}.rar");
+                        let case = format!("{switch} {version} {password} {solid}");
+                        let how = if solid { "-s" } else { "-s-" };
+                        let mut command = Command::new(Path::new(&winrar()).join("Rar.exe"));
+                        command.args(["a", "-cfg-", "-inul", "-r", version, how]);
+                        #[cfg(windows)]
+                        std::os::windows::process::CommandExt::raw_arg(
+                            &mut command,
+                            format!("\"{switch}{}\"", password.replace('"', "\"\"")),
+                        );
+                        command.arg("--").arg(temp.0.join(&name)).arg("*");
+                        let status = command.current_dir(temp.0.join("src")).status();
+                        assert!(status.unwrap().success());
+
+                        let archives = Archives::new(Arc::new(StdEnumerator), |_| None);
+                        archives.set_rar(&winrar(), "");
+                        let path = temp.0.join(&name);
+                        let hidden = switch == "-hp";
+                        let locked = |wrong| {
+                            let names = hidden;
+                            Some(Locked { names, wrong })
+                        };
+                        assert_eq!(archives.locked(&path), locked(false), "{case}");
+                        assert_eq!(archives.refused(&path).is_some(), hidden, "{case}");
+                        for wrong in ["", "Secret", "secret "] {
+                            let error = archives.unlock(&path, wrong).unwrap_err();
+                            let told = Locked::of(&error).map(|l| l.wrong);
+                            assert_eq!(told, Some(true), "{case}: {error}");
+                        }
+                        archives.unlock(&path, password).unwrap();
+                        assert_eq!(archives.locked(&path), None, "{case}");
+                        let file = path.join("docs/number 9.txt");
+                        let content = archives.content(&file, &AtomicBool::new(false));
+                        assert!(content.is_ok(), "{case}: {content:?}");
+
+                        let changed = archives.deletion(&path, &["docs".into()]);
+                        assert_eq!(changed.is_err(), hidden, "{case}");
+
+                        let to = name.replace(".rar", "");
+                        let unlock = Some((path.as_path(), password));
+                        let started = Instant::now();
+                        let report = unpack_with(temp, &winrar(), &name, &to, unlock, &[]);
+                        println!("{case}: {:?}", started.elapsed());
+                        assert!(report.is_clean(), "{case}: {report:?}");
+                        let mut found = Vec::new();
+                        tree(&temp.0.join(&to), &temp.0.join(&to), &mut found);
+                        assert_eq!(&found, expected, "{case}");
+                    });
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "needs WinRAR; run with FERRUM_WINRAR set to its folder"]
     fn a_real_damaged_archive_loses_only_the_damaged_file() {
         let temp = Temp::new("damaged");
         let src = temp.0.join("src");
@@ -1133,7 +1492,7 @@ mod tests {
         std::fs::write(temp.0.join("src/big"), vec![0; 200_000_000]).unwrap();
         pack(&temp, "a.rar", &["-ma5"], "*");
         let archives = Archives::new(Arc::new(StdEnumerator), |_| None);
-        archives.set_winrar(&winrar());
+        archives.set_rar(&winrar(), "");
         let cancel = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {

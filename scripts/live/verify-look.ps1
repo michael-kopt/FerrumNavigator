@@ -68,10 +68,10 @@ Chord @(0x11) 0x42; Start-Sleep -Milliseconds 300
 function Pack([string[]]$names) { Act 56; Act 18; foreach ($n in $names) { Goto $n; Key @(0x2D) }; Act 39; [void](WaitFor { Shown 101 }) }
 Pack 'alpha'
 Check 'one file starts as ZIP, others can be chosen' ((To) -eq "$R\alpha.zip" -and (On 170) -and [W]::IsWindowEnabled((C 175))) "to='$(To)'"
-Check 'RAR only when WinRAR is there' ([W]::IsWindowEnabled((C 172)) -eq [bool]$WinRar) "enabled=$([W]::IsWindowEnabled((C 172)))"
+Check 'RAR can always be chosen' ([W]::IsWindowEnabled((C 172))) "enabled=$([W]::IsWindowEnabled((C 172)))"
 Picture (Win) 'look-pack-light'
 $seen = foreach ($id in 171..175) { if ([W]::IsWindowEnabled((C $id))) { Click $id; Split-Path (To) -Leaf } }
-Check 'the name follows the packer' (($seen -join ' ') -eq "alpha.7z $(if ($WinRar) { 'alpha.rar ' })alpha.tar alpha.tgz alpha.txt.gz") "names=$($seen -join ' ')"
+Check 'the name follows the packer' (($seen -join ' ') -eq "alpha.7z alpha.rar alpha.tar alpha.tgz alpha.txt.gz") "names=$($seen -join ' ')"
 Click 1; [void](Closed)
 Check 'GZ holds the file' ((WaitFor { Test-Path "$R\alpha.txt.gz" }) -and $(
     $z = [IO.Compression.GZipStream]::new([IO.File]::OpenRead("$R\alpha.txt.gz"), [IO.Compression.CompressionMode]::Decompress); $s = [IO.StreamReader]::new($z); $t = $s.ReadToEnd(); $s.Dispose(); $t -eq 'text of alpha.txt')) "text='$t'"

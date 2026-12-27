@@ -9,7 +9,7 @@
 //! Names are compared as Windows does, without regard to case. When several
 //! members have one name the last one counts, as in other programs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
@@ -23,7 +23,8 @@ use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
 use crate::entry::{Attributes, Entry, EntryKind};
 use crate::packed::{Files, GoOn, Item};
-use crate::plan::Stamp;
+use crate::plan::{Inside, NodeKind, Stamp, Step};
+use crate::rar_key::Password;
 use crate::unzip::Compression;
 use crate::viewer::Source;
 use crate::{rar, seven, tar};
@@ -370,11 +371,17 @@ fn read_entry(head: &[u8; 46], text: &[u8], end: &End, local: LocalTime) -> (Str
 /// a file its name as [`key`] makes it.
 pub(crate) fn place_and_key(head: &[u8; 46], text: &[u8], end: &End) -> (u64, Option<String>) {
     let (name, is_folder, member) = read_entry(head, text, end, |_| None);
-    let parts = safe_parts(&name).filter(|_| !is_folder);
-    (member.offset, parts.map(|parts| key(&parts)))
+    let mut key = safe_parts(&name).map(|parts| key(&parts));
+    if is_folder && let Some(key) = &mut key {
+        key.push('/');
+    }
+    (member.offset, key)
 }
 
-/// How names are compared.
+/// Size and checksum of a file in an archive, as far as known.
+pub(crate) type Known = (u64, Option<u32>);
+
+/// How names are compared. That of a folder gets a "/" at the end.
 pub(crate) fn key(parts: &[&str]) -> String {
     parts.join("/").to_lowercase()
 }
@@ -382,7 +389,7 @@ pub(crate) fn key(parts: &[&str]) -> String {
 impl Archive {
     /// Reads the index of the archive at `path`.
     pub fn open(path: &Path, local: LocalTime) -> io::Result<Archive> {
-        Self::open_slowly(path, local, &mut |_| true)
+        Self::open_slowly(path, local, None, &mut |_| true)
     }
 
     /// The same for one that may take long: a compressed TAR archive has to
@@ -390,13 +397,15 @@ impl Archive {
     pub(crate) fn open_slowly(
         path: &Path,
         local: LocalTime,
+        password: Option<&Password>,
         go_on: &mut GoOn,
     ) -> io::Result<Archive> {
         // "notes.txt.gz" holds "notes.txt"; a name with ".tar" says TAR.
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let inside = crate::archive::stem(&name);
         let single = inside.len() + 3 == name.len() && name.to_lowercase().ends_with(".gz");
-        Self::open_as(path, local, go_on, single.then_some(Path::new(inside)))
+        let single = single.then_some(Path::new(inside));
+        Self::open_as(path, local, password, go_on, single)
     }
 
     /// Opens it whatever its name is; `single` is what to call a compressed
@@ -406,12 +415,13 @@ impl Archive {
         local: LocalTime,
         single: Option<&Path>,
     ) -> io::Result<Archive> {
-        Self::open_as(path, local, &mut |_| true, single)
+        Self::open_as(path, local, None, &mut |_| true, single)
     }
 
     fn open_as(
         path: &Path,
         local: LocalTime,
+        password: Option<&Password>,
         go_on: &mut GoOn,
         single: Option<&Path>,
     ) -> io::Result<Archive> {
@@ -430,7 +440,7 @@ impl Archive {
             duplicates: 0,
             packed: None,
         };
-        if archive.open_packed(&mut file, local, go_on, single)? {
+        if archive.open_packed(&mut file, local, password, go_on, single)? {
             return Ok(archive);
         }
         read_index(&mut file, stamp.size, &mut |head, text, end| {
@@ -453,6 +463,7 @@ impl Archive {
         &mut self,
         file: &mut File,
         local: LocalTime,
+        password: Option<&Password>,
         go_on: &mut GoOn,
         single: Option<&Path>,
     ) -> io::Result<bool> {
@@ -487,7 +498,7 @@ impl Archive {
             Ok(())
         };
         let files = if rar::is_rar(&start) {
-            let files = rar::read_index(own, len, local, &mut each)?;
+            let files = rar::read_index(own, len, local, password, &mut each)?;
             self.duplicates += files.versions;
             Files::Rar(files)
         } else if seven::is_7z(&start) {
@@ -634,6 +645,72 @@ impl Archive {
     /// One file or folder in the archive.
     pub fn entry(&self, inside: &Path) -> Option<Entry> {
         self.find(inside).map(entry)
+    }
+
+    /// The step that deletes what is at `inside` in this archive, which is
+    /// at `path`.
+    pub(crate) fn deletion(&self, path: &Path, inside: &Path) -> Option<Step> {
+        fn add(archive: &Archive, node: &Node, below: &Path, out: &mut Vec<Inside>) {
+            for &child in node.children.iter().flatten() {
+                let child = &archive.nodes[child as usize];
+                let path = below.join(&*child.name);
+                let entry = entry(child);
+                out.push(Inside {
+                    path: path.clone(),
+                    kind: kind(&entry),
+                    stamp: Stamp::of(&entry),
+                });
+                add(archive, child, &path, out);
+            }
+        }
+        fn kind(entry: &Entry) -> NodeKind {
+            if entry.is_dir() {
+                NodeKind::Folder
+            } else {
+                NodeKind::File
+            }
+        }
+        let node = self.find(inside).filter(|_| inside != Path::new(""))?;
+        let mut contents = Vec::new();
+        add(self, node, Path::new(""), &mut contents);
+        let entry = entry(node);
+        Some(Step::Recycle {
+            target: path.join(inside),
+            kind: kind(&entry),
+            stamp: Stamp::of(&entry),
+            inside: contents,
+        })
+    }
+
+    /// Everything that has an entry of its own, by its key.
+    pub(crate) fn everything(&self) -> BTreeMap<String, Known> {
+        let mut out = BTreeMap::new();
+        let mut open = vec![(0, String::new())];
+        while let Some((at, above)) = open.pop() {
+            let node = &self.nodes[at as usize];
+            for &child in node.children.iter().flatten() {
+                let node = &self.nodes[child as usize];
+                let mut key = format!("{above}{}", node.name.to_lowercase());
+                if node.children.is_some() {
+                    key.push('/');
+                    open.push((child, key.clone()));
+                }
+                if let Some(member) = &node.member {
+                    let crc = match (&self.packed, &node.children) {
+                        (_, Some(_)) => None,
+                        (Some(_), None) => self.crc_of(member),
+                        (None, None) => Some(member.crc),
+                    };
+                    let size = if node.children.is_some() {
+                        0
+                    } else {
+                        member.size
+                    };
+                    out.insert(key, (size, crc));
+                }
+            }
+        }
+        out
     }
 
     /// The checksum the archive has for a file, when there is one.

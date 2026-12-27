@@ -37,6 +37,8 @@ mod multi_rename;
 mod new_folder;
 #[cfg(windows)]
 mod panel_view;
+#[cfg(windows)]
+mod password;
 mod probe;
 #[cfg(windows)]
 mod settings_window;

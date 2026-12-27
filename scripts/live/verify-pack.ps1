@@ -83,9 +83,19 @@ Check 'or the old one replaced' (WaitFor { (Inside "$fx\right\old.zip") -match '
 Goto 'two'; Ask $COPY; SetTo "$fx\right\old.zip\sub\new\"; Click 1; [void](Closed)
 Check 'also into a new folder in it' (WaitFor { (Inside "$fx\right\old.zip") -match 'sub/new/two\.txt=two' }) (Inside "$fx\right\old.zip")
 Check 'the archive keeps its mark of a download' ((Get-Content -LiteralPath "$fx\right\old.zip" -Stream Zone.Identifier -ErrorAction SilentlyContinue) -contains 'ZoneId=3') 'lost'
-Goto 'two'; Ask $MOVE; $to = To; SetTo "$fx\right\old.zip\"; Click 1; $t = BoxText (Dialog)
-Check 'moving into it is refused' ($to -notmatch 'old\.zip' -and $t -match 'only be copied' -and (Test-Path "$fx\left\two.txt")) "to='$to' text='$t'"
-Press 2; [W]::PostMessage((Win), 0x10, 0, 0) | Out-Null; [void](Closed)
+[IO.File]::WriteAllText("$fx\left\gone.txt", 'gone'); $null = New-Item -ItemType Directory "$fx\left\away"; [IO.File]::WriteAllText("$fx\left\away\in.txt", 'in'); [void](WaitFor { (Names) -contains 'gone' -and (Names) -contains 'away' })
+Goto 'gone'; Key @(0x2D); Goto 'away'; Key @(0x2D); Ask $MOVE; $to = To; Click 1; [void](Closed)
+Check 'F6 moves files and folders into it' ($to -eq "$fx\right\old.zip\" -and (WaitFor { -not (Test-Path "$fx\left\gone.txt") -and -not (Test-Path "$fx\left\away") }) -and (Inside "$fx\right\old.zip") -match 'away/in\.txt=in,gone\.txt=gone') "to='$to' $(Inside "$fx\right\old.zip")"
+# Deleting in it
+Go "$fx\right\old.zip"; Goto 'gone'; $before = Hash "$fx\right\old.zip"; Later 30; $t = BoxText (Dialog); Shot 'pack-delete'; Press 7
+Check 'F8 asks, and No changes nothing' ($t -match 'Delete from the archive old\.zip\?.*cannot be undone' -and (Hash "$fx\right\old.zip") -eq $before) "text='$t'"
+Key @(0x2D); Goto 'away'; Key @(0x2D); Later 30; [void](Dialog); Press 6
+Check 'Yes deletes a file and a folder' (WaitFor { (Inside "$fx\right\old.zip") -notmatch 'gone|away' }) (Inside "$fx\right\old.zip")
+Check 'both panels show that' (WaitFor { (Names) -notcontains 'gone' -and (RightNames) -notcontains 'gone' -and (Names) -contains 'one' -and (RightNames) -contains 'one' }) "$((Names) -join ',') | $((RightNames) -join ',')"
+Go "$fx\right\old.zip\sub\new"; Goto 'two'; Later 33; [void](Dialog); Press 6
+Check 'the last file takes its folder along, and the panel goes up' ((WaitFor { [W]::Text($script:pathL) -match 'old\.zip\\sub$' }) -and (WaitFor { (Names) -contains 'keep' }) -and (Inside "$fx\right\old.zip") -notmatch 'sub/new') "path='$([W]::Text($script:pathL))' $(Inside "$fx\right\old.zip")"
+Check 'deleting keeps the mark of a download' ((Get-Content -LiteralPath "$fx\right\old.zip" -Stream Zone.Identifier -ErrorAction SilentlyContinue) -contains 'ZoneId=3' -and (Temps) -eq 0) 'lost'
+Go "$fx\left"
 
 # Failures leave it as it was
 $before = Hash "$fx\right\old.zip"

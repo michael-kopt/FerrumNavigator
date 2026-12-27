@@ -26,6 +26,7 @@ use ferrum_core::fileops::{self, NewFolder};
 use ferrum_core::journal::Interrupted;
 use ferrum_core::keymap::{Action, Chord, Keymap};
 use ferrum_core::plan::{self, Destination, Operation};
+use ferrum_core::rar::Locked;
 use ferrum_core::rename::{self, Preset, Typed};
 use ferrum_core::rename_job::{self, Renamed, Work};
 use ferrum_core::settings::{
@@ -532,7 +533,8 @@ struct Prefs {
     extension_colors: Vec<ExtensionColor>,
     tuning: Tuning,
     editor: String,
-    winrar: String,
+    unrar: String,
+    rar: String,
     unpack_ask_gb: u64,
     unpack_ask_files: u64,
     compare_seconds: u64,
@@ -704,7 +706,7 @@ impl App {
         }
         let settings = loaded.settings;
         *self.prefs.borrow_mut() = Prefs::from(&settings);
-        self.archives.set_winrar(&settings.winrar);
+        self.archives.set_rar(&settings.unrar, &settings.rar);
         *self.on_disk.borrow_mut() = Prefs::from(&settings);
         self.apply_preferences();
         self.split.set(settings.split);
@@ -813,7 +815,8 @@ impl App {
             extension_colors: prefs.extension_colors,
             tuning: prefs.tuning,
             editor: prefs.editor,
-            winrar: prefs.winrar,
+            unrar: prefs.unrar,
+            rar: prefs.rar,
             unpack_ask_gb: prefs.unpack_ask_gb,
             unpack_ask_files: prefs.unpack_ask_files,
             compare_seconds: prefs.compare_seconds,
@@ -1291,7 +1294,51 @@ impl App {
         };
         let effects = nav.drain_results();
         drop(nav);
+        let failed = effects.failed;
         self.apply(effects);
+        for side in [Side::Left, Side::Right] {
+            if failed[side.index()] {
+                self.unlock_panel(side);
+            }
+        }
+    }
+
+    /// Asks for the password if the panel is in an archive that needs one to
+    /// show its names. Without it the panel goes back to the archive.
+    fn unlock_panel(&self, side: Side) {
+        // SAFETY: asks about the live main window. It is disabled while
+        // another window asks something.
+        if !unsafe { IsWindowEnabled(self.hwnd) }.as_bool() {
+            return;
+        }
+        let place = |nav: &Navigator| nav.panel(side).location().map(Path::to_path_buf);
+        let Some(shown) = self.nav.try_borrow().ok().and_then(|nav| place(&nav)) else {
+            return;
+        };
+        let Some(archive) = self.archives.archive_of(&shown) else {
+            return;
+        };
+        let Some(locked) = self.archives.refused(&archive) else {
+            return;
+        };
+        let opened = crate::password::unlock(self.hwnd, &self.archives, &archive, locked);
+        // Both panels may have waited for the same password.
+        for side in [side, side.other()] {
+            let shown = self.nav.try_borrow().ok().and_then(|nav| {
+                let panel = nav.panel(side);
+                let failed = matches!(panel.state(), ferrum_core::panel::LoadState::Failed(_));
+                panel.location().filter(|_| failed).map(Path::to_path_buf)
+            });
+            let Some(shown) = shown else { continue };
+            if self.archives.archive_of(&shown).as_ref() != Some(&archive) {
+                continue;
+            }
+            let (to, focus) = match (opened, archive.parent(), archive.file_name()) {
+                (false, Some(folder), Some(name)) => (folder.to_path_buf(), Some(name.to_owned())),
+                _ => (shown, None),
+            };
+            self.edit_model(|nav| nav.navigate(side, to, focus));
+        }
     }
 
     fn branch_options(&self) -> BranchOptions {
@@ -1820,8 +1867,19 @@ impl App {
         if !current {
             return;
         }
-        if let Some(unpacking) = self.unpacking.take() {
-            self.restore_status(unpacking.side);
+        let side = self.unpacking.take().map(|unpacking| unpacking.side);
+        if let Some(side) = side {
+            self.restore_status(side);
+        }
+        if let Err(error) = &content
+            && let Some(locked) = Locked::of(error)
+            && let Some(archive) = path.parent().and_then(|at| self.archives.archive_of(at))
+            && let Some(side) = side
+        {
+            if crate::password::unlock(self.hwnd, &self.archives, &archive, locked) {
+                self.unpack(side, path);
+            }
+            return;
         }
         match content {
             Ok(content) => self.show_viewer(Subject::Member(path, Arc::new(content))),
@@ -1932,14 +1990,9 @@ impl App {
     fn refused_in_archive(&self, side: Side, action: Action) -> bool {
         use Action as A;
         let what = match action {
-            A::Edit
-            | A::Move
-            | A::Rename
-            | A::MultiRename
-            | A::NewFolder
-            | A::Delete
-            | A::Pack
-            | A::DeletePermanently => "Files in an archive cannot be changed. F5 copies them out.",
+            A::Edit | A::Move | A::Rename | A::MultiRename | A::NewFolder | A::Pack => {
+                "Files in an archive can only be copied to a folder (F5) or deleted (F8)."
+            }
             A::ContextMenu => "Explorer's menu does not work inside an archive.",
             A::FindFiles => "Searching inside archives is not supported.",
             _ => return false,
@@ -2155,8 +2208,7 @@ impl App {
     fn transfer(&self, side: Side, operation: Operation) {
         let Some((sources, other)) = self.nav.try_borrow().ok().and_then(|nav| {
             let panel = nav.panel(side);
-            // Files can be copied into an archive, not moved.
-            let packs = operation == Operation::Copy && !panel.in_archive();
+            let packs = !panel.in_archive();
             let sources = Sources {
                 operation,
                 folder: panel.location()?.to_path_buf(),
@@ -2169,7 +2221,9 @@ impl App {
                 }),
                 count: Some(panel.target_count()),
                 folders: match nav.panel(side.other()) {
-                    other if packs && !other.in_archive() => other.marked_folders(),
+                    other if operation == Operation::Copy && packs && !other.in_archive() => {
+                        other.marked_folders()
+                    }
                     _ => Vec::new(),
                 },
             };
@@ -2181,7 +2235,7 @@ impl App {
                         packs
                             && archive
                                 .file_name()
-                                .is_some_and(ferrum_core::archive::can_pack)
+                                .is_some_and(ferrum_core::archive::can_change)
                     }
                     None => !other.in_archive(),
                 })
@@ -2196,6 +2250,17 @@ impl App {
     }
 
     fn ask_transfer(&self, sources: Sources, suggested: &str) {
+        if let Some(unpacking) = &sources.unpacking {
+            let inside = self.archives.archive_of(&sources.folder);
+            let mut names = sources.names.iter().map(OsString::as_os_str);
+            let missing = match inside.as_ref().and_then(|archive| archive.file_name()) {
+                Some(name) if !unpacking.whole => self.archives.needs_unrar(name),
+                _ => names.any(|name| self.archives.needs_unrar(name)),
+            };
+            if missing {
+                return self.warn(ferrum_core::rar::NEEDS_UNRAR);
+            }
+        }
         let settings = self.prefs.borrow().copy.clone();
         if let Err(error) = transfer::ask(self.hwnd, &self.separator, sources, suggested, &settings)
         {
@@ -2218,7 +2283,10 @@ impl App {
             folder,
             incomplete: false,
             unpacking: None,
-            packing: None,
+            packing: Some(IntoArchive {
+                archives: self.archives.clone(),
+                name: None,
+            }),
             count: None,
             folders: Vec::new(),
         };
@@ -2234,10 +2302,16 @@ impl App {
         let row = view.hit_row(at.x, at.y);
         let nav = self.nav.try_borrow().ok()?;
         let panel = nav.panel(side);
-        if panel.in_archive() {
-            return None;
-        }
         let folder = panel.location()?;
+        if panel.in_archive() {
+            let (archive, _) = ferrum_core::archive::locate(folder)?;
+            if !archive
+                .file_name()
+                .is_some_and(ferrum_core::archive::can_change)
+            {
+                return None;
+            }
+        }
         match row.and_then(|row| panel.row(row)) {
             Some(Row::Entry { entry, .. }) if entry.is_dir() => Some(folder.join(entry.path())),
             Some(Row::Parent) if panel.branch().is_none() => folder.parent().map(Path::to_path_buf),
@@ -2303,6 +2377,16 @@ impl App {
                 let _ = unsafe { DestroyWindow(self.hwnd) };
             }
             return;
+        }
+        if let Some(left) = &finished.left {
+            for side in [Side::Left, Side::Right] {
+                self.edit_model(|nav| match nav.panel(side).location() {
+                    Some(place) if place == finished.folder => {
+                        nav.navigate(side, left.clone(), None)
+                    }
+                    _ => Effects::default(),
+                });
+            }
         }
         let focus = finished.renamed.as_deref();
         self.edit_model(|nav| nav.refresh_folder(&finished.folder, &finished.done, focus));
@@ -2418,6 +2502,9 @@ impl App {
         if incomplete {
             what.push_str(transfer::INCOMPLETE);
         }
+        if let Some((archive, _)) = ferrum_core::archive::locate(&folder) {
+            return self.delete_in_archive(&archive, folder, names, &what);
+        }
         let asked = match mode {
             DeleteMode::Recycle => self.confirm(
                 &format!("Move to the Recycle Bin?\n\n{what}"),
@@ -2447,6 +2534,35 @@ impl App {
                 post_error(target, message);
             }
         });
+    }
+
+    /// The same in an archive, where the Recycle Bin is no help.
+    fn delete_in_archive(&self, archive: &Path, folder: PathBuf, names: Vec<OsString>, what: &str) {
+        let name = archive.file_name().unwrap_or_default();
+        use ferrum_core::archive::Format;
+        match Format::of(name) {
+            Some(Format::Zip) => {}
+            Some(Format::Rar) if self.archives.rar().is_some() => {}
+            Some(Format::Rar) => return self.warn(transfer::NEEDS_RAR),
+            _ => return self.warn("Files can only be deleted from ZIP and RAR archives."),
+        }
+        let question = format!(
+            "Delete from the archive {}? This cannot be undone.\n\n{what}",
+            name.to_string_lossy()
+        );
+        if !self.confirm(&question, Weight::Final) {
+            return;
+        }
+        let started = transfer::delete(
+            self.hwnd,
+            &self.separator,
+            folder,
+            names,
+            self.archives.clone(),
+        );
+        if let Err(error) = started {
+            self.warn(&format!("Cannot delete:\n{}", error.message()));
+        }
     }
 
     /// Opens `path` in the configured editor.
@@ -3608,7 +3724,7 @@ impl App {
     fn change_prefs(&self, before: &Prefs, after: &Prefs) {
         let mut prefs = self.prefs.borrow_mut();
         prefs.take_changes(before, after);
-        self.archives.set_winrar(&prefs.winrar);
+        self.archives.set_rar(&prefs.unrar, &prefs.rar);
         tuning::set(&prefs.tuning);
         drop(prefs);
         self.apply_preferences();
@@ -4793,7 +4909,7 @@ impl Prefs {
             )*};
         }
         take!(theme font function_keys programs_first full_names fit_columns folder_brackets);
-        take!(icons tuning keys extension_colors editor winrar unpack_ask_gb unpack_ask_files);
+        take!(icons tuning keys extension_colors editor unrar rar unpack_ask_gb unpack_ask_files);
         take!(compare_seconds update_check lock_split);
     }
 }
@@ -4814,7 +4930,8 @@ impl From<&Settings> for Prefs {
             extension_colors: settings.extension_colors.clone(),
             tuning: settings.tuning.clone(),
             editor: settings.editor.clone(),
-            winrar: settings.winrar.clone(),
+            unrar: settings.unrar.clone(),
+            rar: settings.rar.clone(),
             unpack_ask_gb: settings.unpack_ask_gb,
             unpack_ask_files: settings.unpack_ask_files,
             compare_seconds: settings.compare_seconds,

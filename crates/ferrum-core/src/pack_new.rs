@@ -1,14 +1,17 @@
 //! New archives in the formats besides ZIP: 7z, TAR, TAR with gzip, a single
-//! file with gzip, and RAR, which WinRAR's `Rar.exe` writes.
+//! file with gzip, and RAR, which the program `Rar.exe` writes.
 //!
-//! Files can only be put into these when they are made, never later. As with
-//! ZIP the archive is written under a temporary name, read back and checked,
-//! and only then gets its own. When a file fails half-way, what was written
-//! of it cannot be taken back, so the archive is begun again, without that
-//! file if it is to be skipped.
+//! Files can only be put into these when they are made, never later, but for
+//! RAR. As with ZIP the archive is written under a temporary name, read back
+//! and checked, and only then gets its own. When a file fails half-way, what
+//! was written of it cannot be taken back, so the archive is begun again,
+//! without that file if it is to be skipped.
+//!
+//! `Rar.exe` works on a copy of an existing archive, and keeps its own
+//! temporary files in a folder beside it.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -27,11 +30,11 @@ use sevenz_rust2::{
 use crate::archive::Format;
 use crate::entry::Entry;
 use crate::job::{Answer, Failure, Halt, JobError};
-use crate::journal;
 use crate::pack::Packer;
-use crate::packed::Session;
-use crate::plan::{Stamp, Step};
-use crate::zip::{Archive, crc32};
+use crate::packed::{Files, Session};
+use crate::plan::{Stamp, Step, Totals};
+use crate::rar;
+use crate::zip::{self, Archive, crc32};
 
 const CHUNK: usize = 64 * 1024;
 /// Files are compressed together up to this size: it helps with many small
@@ -50,6 +53,64 @@ struct Item<'a> {
     name: String,
     /// `None` for a folder.
     stamp: Option<Stamp>,
+    /// The file in the archive that it replaces.
+    replace: Option<Stamp>,
+}
+
+/// Files whose names in the archive are paths below `prefix` that they also
+/// have below `folder`.
+struct Group<'a> {
+    folder: PathBuf,
+    prefix: PathBuf,
+    items: Vec<(&'a Item<'a>, PathBuf)>,
+}
+
+/// `path` as `Rar.exe` writes it.
+fn rar_name(path: &Path) -> String {
+    let parts: Vec<_> = path.iter().map(|p| p.to_string_lossy()).collect();
+    parts.join("\\")
+}
+
+fn key_of(path: &Path, folder: bool) -> String {
+    let parts: Vec<_> = path.iter().filter_map(|p| p.to_str()).collect();
+    zip::key(&parts) + if folder { "/" } else { "" }
+}
+
+/// Sorts the items by what one start of `Rar.exe` can add. The second list
+/// has those that need another name, or too many starts.
+fn groups<'a>(items: &'a [Item<'a>]) -> (Option<Group<'a>>, Vec<&'a Item<'a>>) {
+    let mut groups: Vec<Group> = Vec::new();
+    let mut known: HashMap<(PathBuf, PathBuf), usize> = HashMap::new();
+    let mut others = Vec::new();
+    for item in items {
+        let pairs = item.source.iter().rev().zip(item.inside.iter().rev());
+        let common = pairs.take_while(|(a, b)| a == b).count();
+        let folder = item.source.ancestors().nth(common);
+        let (Some(folder), true) = (folder, common > 0) else {
+            others.push(item);
+            continue;
+        };
+        let depth = item.inside.iter().count() - common;
+        let prefix: PathBuf = item.inside.iter().take(depth).collect();
+        let below = item.inside.iter().skip(depth).collect();
+        let at = *known
+            .entry((folder.to_path_buf(), prefix.clone()))
+            .or_insert_with(|| {
+                groups.push(Group {
+                    folder: folder.to_path_buf(),
+                    prefix,
+                    items: Vec::new(),
+                });
+                groups.len() - 1
+            });
+        groups[at].items.push((item, below));
+    }
+    groups.sort_by_key(|group| group.items.len());
+    let largest = groups.pop();
+    for group in groups {
+        others.extend(group.items.iter().map(|(item, _)| *item));
+    }
+    (largest, others)
 }
 
 /// What went in, to compare with what comes out.
@@ -149,14 +210,17 @@ impl Packer<'_> {
 
     /// Writes a new archive of a format other than ZIP.
     pub(crate) fn run_new(&mut self, steps: &[Step], format: Format) {
-        let path = self.packing.archive.clone();
-        let staged = path.with_file_name(journal::staged_name(&self.runner.tag, 0));
+        let staged = self.staged(0);
         let mut skipped = HashSet::new();
         let placed = loop {
             let done = self.attempt(steps, format, &staged, &skipped);
             match done {
-                Ok(done) => {
+                Ok((done, lost)) => {
                     self.runner.report.done = done;
+                    if !lost.is_empty() {
+                        let path = self.packing.archive.clone();
+                        self.runner.report.lost.push((path, lost));
+                    }
                     break true;
                 }
                 Err(Break::Whole(error)) => {
@@ -210,25 +274,30 @@ impl Packer<'_> {
         format: Format,
         staged: &Path,
         skipped: &HashSet<usize>,
-    ) -> Result<crate::plan::Totals, Break> {
+    ) -> Result<(Totals, Vec<String>), Break> {
         let path = &self.packing.archive;
-        if std::fs::symlink_metadata(path).is_ok() {
-            return Err(Break::Whole(JobError::TargetExists.into()));
-        }
+        let old = match std::fs::symlink_metadata(path) {
+            Err(_) => None,
+            Ok(_) if format == Format::Rar => Some(Archive::open(path, self.packing.local)?),
+            Ok(_) => return Err(Break::Whole(JobError::TargetExists.into())),
+        };
         let mut items = Vec::new();
         for (index, step) in steps.iter().enumerate() {
-            let (source, target, stamp) = match step {
-                Step::MakeFolder { source: None, .. } | Step::FinishFolder { .. } => continue,
+            let (source, target, stamp, replace) = match step {
+                Step::MakeFolder { source: None, .. }
+                | Step::FinishFolder { .. }
+                | Step::RemoveFolder { .. } => continue,
                 Step::MakeFolder {
                     source: Some(source),
                     target,
-                } => (source, target, None),
+                } => (source, target, None, None),
                 Step::CopyFile {
                     source,
                     target,
                     stamp,
+                    replace,
                     ..
-                } => (source, target, Some(*stamp)),
+                } => (source, target, Some(*stamp), *replace),
                 _ => return Err(io::Error::from(io::ErrorKind::Unsupported).into()),
             };
             if skipped.contains(&index) {
@@ -236,12 +305,22 @@ impl Packer<'_> {
             }
             let named = self.name(target);
             let (inside, name) = named.map_err(|e| Break::Item(index, e.into()))?;
+            let there = old.as_ref().and_then(|old| old.entry(&inside));
+            let problem = match (there.as_ref().map(Stamp::of), replace) {
+                (Some(_), None) => Some(JobError::TargetExists),
+                (Some(now), Some(then)) if now != then => Some(JobError::TargetChanged),
+                _ => None,
+            };
+            if let Some(problem) = problem {
+                return Err(Break::Item(index, problem.into()));
+            }
             items.push(Item {
                 index,
                 source,
                 inside,
                 name,
                 stamp,
+                replace,
             });
         }
         // An archive without anything is no use; what failed was said.
@@ -250,7 +329,7 @@ impl Packer<'_> {
         }
         let written = match format {
             Format::Seven => self.write_7z(&items, staged)?,
-            Format::Rar => self.write_rar(&items, staged)?,
+            Format::Rar => self.write_rar(&items, staged, old.as_ref())?,
             Format::Tar => {
                 let mut out = File::options().write(true).create_new(true).open(staged)?;
                 let written = self.write_tar(&items, &mut out)?;
@@ -274,22 +353,16 @@ impl Packer<'_> {
             state.progress.current = PathBuf::from("Checking the archive");
         }
         self.check(&written, staged, format)?;
-        if self.runner.shared.cancelled() {
-            return Err(Break::Whole(Halt::Cancelled));
-        }
-        let renamed = self.runner.ops.rename(staged, path, false);
-        renamed.map_err(|error| {
-            Break::Whole(match error.kind() {
-                io::ErrorKind::AlreadyExists => JobError::TargetExists.into(),
-                _ => error.into(),
-            })
-        })?;
-        Ok(crate::plan::Totals {
+        let lost = self
+            .place(staged, old.map(|old| old.stamp()))
+            .map_err(Break::Whole)?;
+        let done = Totals {
             files: written.len() as u64,
             folders: items.iter().filter(|i| i.stamp.is_none()).count() as u64,
             bytes: written.iter().map(|w| w.size).sum(),
             ..Default::default()
-        })
+        };
+        Ok((done, lost))
     }
 
     /// Looks the item up again just before it goes in.
@@ -477,17 +550,15 @@ impl Packer<'_> {
         Ok(new)
     }
 
-    /// Has `Rar.exe` write it, which reads the files by itself.
-    fn write_rar(&self, items: &[Item], staged: &Path) -> Result<Vec<Written>, Break> {
-        let shared = self.runner.shared;
-        let Some(program) = &self.packing.rar else {
-            return Err(io::Error::other(
-                "RAR archives need WinRAR. Set its folder in Options > Settings > Programs.",
-            )
-            .into());
-        };
+    /// Has `Rar.exe` write it, which reads the files by itself. What is in
+    /// the `old` archive stays, but for what is replaced.
+    fn write_rar(
+        &self,
+        items: &[Item],
+        staged: &Path,
+        old: Option<&Archive>,
+    ) -> Result<Vec<Written>, Break> {
         // Those it cannot read are asked about before, not lost silently.
-        let mut root: Option<PathBuf> = None;
         for item in items {
             if let Some(stamp) = item.stamp {
                 let opened = self.runner.check_source(item.source, stamp);
@@ -495,104 +566,49 @@ impl Packer<'_> {
                 let opened = opened.and_then(|_| File::open(item.source).map_err(Halt::from));
                 opened.map_err(|halt| Break::Item(item.index, halt))?;
             }
-            // The names inside are paths from one folder.
-            let depth = item.inside.components().count();
-            let from = item.source.ancestors().nth(depth);
-            let same = root.is_none() || root.as_deref() == from;
-            if !same || !item.source.ends_with(&item.inside) {
-                return Err(io::Error::other(
-                    "RAR archives can only hold files with the names and folders they have.",
-                )
-                .into());
-            }
-            root = from.map(Path::to_path_buf);
         }
-        let list = staged.with_extension("lst");
-        let mut names = String::from("\u{FEFF}");
-        for item in items {
-            names.push_str(&item.inside.to_string_lossy());
-            names.push_str("\r\n");
+        if let Some(first) = items.first() {
+            self.show(first, 0, 0);
+            self.runner.shared.lock().progress.current = self.packing.archive.clone();
         }
-        let bytes: Vec<u8> = names.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        std::fs::write(&list, bytes)?;
-        let total: u64 = items.iter().filter_map(|i| i.stamp).map(|s| s.size).sum();
-        let result = (|| -> Result<(), Break> {
-            let level = self.packing.level.div_ceil(2).min(5);
-            let mut command = Command::new(program);
-            // Add; no settings of the user's own; only what is listed; names
-            // in UTF-16; no question, whatever happens; no comment or banner.
-            command
-                .args(["a", "-cfg-", "-r-", "-scul", "-y", "-idcd", "-ol-"])
-                .arg(format!("-m{level}"))
-                .arg("--")
-                .arg(staged)
-                .arg(format!("@{}", list.display()))
-                .current_dir(root.unwrap_or_default())
-                .env_remove("RAR")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                command.creation_flags(CREATE_NO_WINDOW);
+        let rar = Rar::new(self, staged, old)?;
+        let size = |items: &mut dyn Iterator<Item = &Item>| -> u64 {
+            items.filter_map(|i| i.stamp).map(|s| s.size).sum()
+        };
+        let (largest, others) = groups(items);
+        if let Some(group) = &largest {
+            let names = group.items.iter().map(|(_, below)| rar_name(below));
+            let total = size(&mut group.items.iter().map(|(item, _)| *item));
+            rar.add(&group.folder, &rar_name(&group.prefix), names, total)?;
+        }
+        if !others.is_empty() {
+            // Into a folder in the archive first, then to their places.
+            let mut folder = others[0].source.parent().unwrap_or(Path::new(""));
+            while !others.iter().all(|i| i.source.starts_with(folder)) {
+                folder = folder.parent().ok_or_else(|| {
+                    io::Error::other("These files are on different drives. Pack them one by one.")
+                })?;
             }
-            let mut child = command.spawn()?;
-            let errors = child.stderr.take().map(|mut from| {
-                std::thread::spawn(move || {
-                    let mut text = Vec::new();
-                    let _ = from.read_to_end(&mut text);
-                    String::from_utf8_lossy(&text).into_owned()
-                })
-            });
-            if let Some(first) = items.first() {
-                self.show(first, 0, 0);
-                shared.lock().progress.current = self.packing.archive.clone();
-            }
-            // It prints how far it is, as " 42%".
-            let percent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let reader = child.stdout.take().map(|from| {
-                let percent = percent.clone();
-                std::thread::spawn(move || {
-                    let mut number = 0;
-                    for byte in BufReader::new(from).bytes().map_while(Result::ok) {
-                        match byte {
-                            b'0'..=b'9' => number = (number * 10 + u64::from(byte - b'0')) % 1000,
-                            b'%' => percent.store(number.min(100), Ordering::Relaxed),
-                            _ => number = 0,
-                        }
-                    }
-                })
-            });
-            let status = loop {
-                if let Some(status) = child.try_wait()? {
-                    break Some(status);
-                }
-                if shared.cancelled() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                shared.lock().progress.bytes = total / 100 * percent.load(Ordering::Relaxed);
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            let below = |item: &Item| {
+                let below = item.source.strip_prefix(folder).unwrap_or(item.source);
+                rar_name(below)
             };
-            if let Some(reader) = reader {
-                let _ = reader.join();
+            let total = size(&mut others.iter().copied());
+            let own = &self.runner.tag;
+            rar.add(folder, own, others.iter().map(|i| below(i)), total)?;
+            let replaced = others.iter().filter(|i| i.replace.is_some());
+            let replaced: Vec<_> = replaced.map(|i| rar_name(&i.inside)).collect();
+            if !replaced.is_empty() {
+                rar.run(&["d"], &replaced, None, 0)?;
             }
-            let errors = errors.and_then(|e| e.join().ok()).unwrap_or_default();
-            match status {
-                None => Err(Break::Whole(Halt::Cancelled)),
-                Some(status) if status.success() => Ok(()),
-                Some(status) => {
-                    let code = status.code().unwrap_or(-1);
-                    let text = errors.trim();
-                    Err(io::Error::other(format!("Rar.exe failed ({code}). {text}")).into())
-                }
-            }
-        })();
-        let _ = std::fs::remove_file(&list);
-        result?;
+            // Renaming a folder would take along what is in it.
+            let (files, mut folders): (Vec<&Item>, Vec<&Item>) =
+                others.iter().partition(|i| i.stamp.is_some());
+            folders.sort_by_key(|i| std::cmp::Reverse(i.inside.iter().count()));
+            let pairs = files.into_iter().chain(folders);
+            let pairs = pairs.flat_map(|i| [format!("{own}\\{}", below(i)), rar_name(&i.inside)]);
+            rar.run(&["rn"], &pairs.collect::<Vec<_>>(), None, 0)?;
+        }
         // It took the files as they are now.
         let mut written = Vec::new();
         for item in items {
@@ -607,7 +623,50 @@ impl Packer<'_> {
                 size: stamp.size,
             });
         }
+        self.runner.shared.lock().progress.current = PathBuf::from("Checking the archive");
+        let mut names = written.iter().filter(|w| w.size > 0).peekable();
+        if names.peek().is_some() {
+            rar.test(Some(names.map(|w| rar_name(&w.inside)).collect()))?;
+        }
+        if let Some(old) = old {
+            let mut wanted = old.everything();
+            for item in items {
+                let key = key_of(&item.inside, item.stamp.is_none());
+                wanted.insert(key, (item.stamp.map_or(0, |s| s.size), None));
+            }
+            let found = Archive::open(staged, self.packing.local)?;
+            crate::pack::same_as(&wanted, &found.everything())?;
+        }
         Ok(written)
+    }
+
+    /// Has `Rar.exe` write the `old` archive to `staged` without `names`.
+    pub(crate) fn delete_from_rar(
+        &self,
+        old: &Archive,
+        names: &[String],
+        staged: &Path,
+    ) -> Result<(), Halt> {
+        let work = || -> Result<(), Break> {
+            if names.iter().any(|name| name.contains(['*', '?', '"'])) {
+                return Err(io::Error::other(
+                    "Rar cannot delete files with *, ? or \" in their names.",
+                )
+                .into());
+            }
+            let rar = Rar::new(self, staged, Some(old))?;
+            rar.run(&["d"], names, None, 0)?;
+            self.runner.shared.lock().progress.current = PathBuf::from("Checking the archive");
+            if let Some(Files::Rar(files)) = &old.packed
+                && files.depend_on_each_other()
+            {
+                rar.test(None)?;
+            }
+            Ok(())
+        };
+        work().map_err(|error| match error {
+            Break::Item(_, halt) | Break::Whole(halt) => halt,
+        })
     }
 
     /// Reads the archive back as anyone would.
@@ -632,7 +691,7 @@ impl Packer<'_> {
                 continue;
             };
             let mut found = 0;
-            let read = files.unpack(None, staged, &mut session, order, &mut |piece| {
+            let read = files.unpack(None, staged, None, &mut session, order, &mut |piece| {
                 found = crc32(found, piece);
                 go_on(piece)
             });
@@ -644,19 +703,21 @@ impl Packer<'_> {
                 return Err(wrong().into());
             }
         }
-        if let (Format::Rar, Some(program)) = (format, &self.packing.rar) {
-            crate::rar::test(program, staged, &|| !shared.cancelled())?;
-        }
         Ok(())
     }
 
-    /// After packing: deletes what is in the archive now, if asked to.
+    /// After packing: deletes what is in the archive now, if asked to. When
+    /// moving, the steps say which.
     pub(crate) fn remove_sources(&mut self, steps: &[Step], skipped: &HashSet<usize>) {
-        if !self.packing.remove_sources {
-            return;
-        }
+        let all = self.packing.remove_sources;
         for (index, step) in steps.iter().enumerate() {
-            if let Step::CopyFile { source, stamp, .. } = step
+            if let Step::CopyFile {
+                source,
+                stamp,
+                remove_source,
+                ..
+            } = step
+                && (all || *remove_source)
                 && !skipped.contains(&index)
             {
                 let same = self.runner.check_source(source, *stamp);
@@ -665,18 +726,194 @@ impl Packer<'_> {
             }
         }
         // Those in others come later, so go back; one that is not empty stays.
-        for (index, step) in steps.iter().enumerate().rev() {
-            if let Step::MakeFolder {
-                source: Some(source),
-                ..
-            } = step
-                && !skipped.contains(&index)
-            {
-                let removed = self.runner.ops.remove_folder(source);
-                self.runner
-                    .keep_on_error(source, removed.map_err(JobError::from));
+        let packed = steps.iter().enumerate().rev().filter(|_| all);
+        let packed = packed.filter_map(|(index, step)| match step {
+            Step::MakeFolder { source, .. } if !skipped.contains(&index) => source.as_ref(),
+            _ => None,
+        });
+        let moved = steps.iter().filter_map(|step| match step {
+            Step::RemoveFolder { source } => Some(source),
+            _ => None,
+        });
+        for source in packed.chain(moved) {
+            let removed = self.runner.ops.remove_folder(source);
+            self.runner
+                .keep_on_error(source, removed.map_err(JobError::from));
+        }
+    }
+}
+
+/// `Rar.exe` at work on one archive, with a folder for its temporary files.
+struct Rar<'a> {
+    packer: &'a Packer<'a>,
+    program: &'a Path,
+    staged: &'a Path,
+    folder: PathBuf,
+}
+
+impl Drop for Rar<'_> {
+    fn drop(&mut self) {
+        // The name is ours alone.
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+impl<'a> Rar<'a> {
+    /// Begins with a copy of the `old` archive.
+    fn new(packer: &'a Packer, staged: &'a Path, old: Option<&Archive>) -> Result<Self, Break> {
+        let program = packer.packing.rar.as_deref().ok_or_else(|| {
+            io::Error::other(
+                "RAR archives are written by the program Rar. Set its folder in Options > \
+                 Settings > Programs.",
+            )
+        })?;
+        let folder = packer.staged(1);
+        std::fs::create_dir(&folder)?;
+        let rar = Self {
+            packer,
+            program,
+            staged,
+            folder,
+        };
+        if let Some(old) = old {
+            let mut from = zip::open_unchanged(old.path(), old.stamp())?;
+            let mut to = File::options().write(true).create_new(true).open(staged)?;
+            let mut buffer = vec![0; 1 << 20];
+            loop {
+                let count = from.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                to.write_all(&buffer[..count])?;
+                let shared = packer.runner.shared;
+                if shared.cancelled() {
+                    return Err(Break::Whole(Halt::Cancelled));
+                }
+                shared.lock().progress.bytes += count as u64;
             }
         }
+        Ok(rar)
+    }
+
+    /// Adds files by their `names` below `folder`, to `prefix` in the archive.
+    fn add(
+        &self,
+        folder: &Path,
+        prefix: &str,
+        names: impl Iterator<Item = String>,
+        total: u64,
+    ) -> Result<(), Break> {
+        let level = format!("-m{}", self.packer.packing.level.div_ceil(2).min(5));
+        let prefix = format!("-ap{prefix}");
+        let mut command = vec!["a", "-ol-", &level];
+        if prefix.len() > 3 {
+            command.push(&prefix);
+        }
+        self.run(&command, &names.collect::<Vec<_>>(), Some(folder), total)
+    }
+
+    /// Checks the files with these names, or all.
+    fn test(&self, names: Option<Vec<String>>) -> io::Result<()> {
+        let list = self.folder.join("names.lst");
+        if let Some(names) = &names {
+            rar::write_list(&list, names)?;
+        }
+        let shared = self.packer.runner.shared;
+        rar::test(self.program, self.staged, names.map(|_| &*list), &|| {
+            !shared.cancelled()
+        })
+    }
+
+    /// Runs one command with its switches for `names`. `total` is what it
+    /// adds to the progress.
+    fn run(
+        &self,
+        what: &[&str],
+        names: &[String],
+        folder: Option<&Path>,
+        total: u64,
+    ) -> Result<(), Break> {
+        let shared = self.packer.runner.shared;
+        let list = self.folder.join("names.lst");
+        rar::write_list(&list, names)?;
+        let mut command = Command::new(self.program);
+        // No settings of the user's own; only what is listed; names in
+        // UTF-16; no question, whatever happens; no comment or banner; the
+        // temporary files not in the folder it works in, which is the
+        // default.
+        command
+            .args(what)
+            .args(["-cfg-", "-r-", "-scul", "-y", "-idcd"])
+            .arg(format!("-w{}", self.folder.display()))
+            .arg("--")
+            .arg(self.staged)
+            .arg(format!("@{}", list.display()))
+            .current_dir(folder.unwrap_or(&self.folder))
+            .env_remove("RAR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn()?;
+        let errors = child.stderr.take().map(|mut from| {
+            std::thread::spawn(move || {
+                let mut text = Vec::new();
+                let _ = from.read_to_end(&mut text);
+                String::from_utf8_lossy(&text).into_owned()
+            })
+        });
+        // It prints how far it is, as " 42%".
+        let percent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let reader = child.stdout.take().map(|from| {
+            let percent = percent.clone();
+            std::thread::spawn(move || {
+                let mut number = 0;
+                for byte in BufReader::new(from).bytes().map_while(Result::ok) {
+                    match byte {
+                        b'0'..=b'9' => number = (number * 10 + u64::from(byte - b'0')) % 1000,
+                        b'%' => percent.store(number.min(100), Ordering::Relaxed),
+                        _ => number = 0,
+                    }
+                }
+            })
+        });
+        let before = shared.lock().progress.bytes;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            if shared.cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            shared.lock().progress.bytes = before + total / 100 * percent.load(Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        if let Some(reader) = reader {
+            let _ = reader.join();
+        }
+        let errors = errors.and_then(|e| e.join().ok()).unwrap_or_default();
+        let Some(status) = status else {
+            return Err(Break::Whole(Halt::Cancelled));
+        };
+        shared.lock().progress.bytes = before + total;
+        let code = status.code().unwrap_or(-1);
+        let text = match code {
+            0 => return Ok(()),
+            4 => "The archive is locked against changes.".to_owned(),
+            3 | 11 => format!(
+                "Rar cannot change this archive ({code}). It is damaged, or its files are \
+                 packed as one and protected with a password."
+            ),
+            _ => format!("Rar.exe failed ({code}). {}", errors.trim()),
+        };
+        Err(io::Error::other(text).into())
     }
 }
 

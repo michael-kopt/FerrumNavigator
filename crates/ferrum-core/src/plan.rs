@@ -801,6 +801,7 @@ impl Planner<'_> {
                 into: request.into.as_deref(),
                 only: request.only.as_ref(),
                 rename: request.operation == Operation::Move
+                    && request.into.is_none()
                     && *renames.entry(from.to_path_buf()).or_insert_with(|| {
                         (self.same_volume)(&request.folder.join(from), &existing_part)
                     }),

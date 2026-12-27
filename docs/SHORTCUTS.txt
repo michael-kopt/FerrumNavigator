@@ -163,8 +163,18 @@ In messages and questions
 
 In the window for packing
   The name of the archive decides the format: .zip, .7z, .rar, .tar, .tgz
-  or .gz. Files can be added later only to ZIP archives. RAR needs WinRAR
-  (Options > Settings > Programs); .gz holds a single file.
+  or .gz. .gz holds a single file. RAR needs the program Rar.exe
+  in a folder set in Options > Settings > Programs.
+
+In a panel that shows an archive
+  F5, F6 in the other panel
+                  Copy or move files into the archive (ZIP and RAR)
+  F5              Copy files out of it
+  F8              Delete files in it, for good (ZIP and RAR)
+
+  A RAR archive with a password asks for it when it is opened, viewed or
+  unpacked, once until the program ends. If its names are protected as well, it
+  cannot be changed.
 
 In the windows for finding, renaming and synchronizing
   Alt+letter      The field or button with that letter underlined

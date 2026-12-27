@@ -83,7 +83,7 @@ CloseViewer
 
 # Refused, with a reason
 $dir = PathText
-foreach ($a in @(@(28, 'Move'), @(26, 'Edit'), @(29, 'New folder'), @(30, 'Delete'), @(33, 'Delete perm'), @(34, 'Rename'), @(37, 'Multi-rename'), @(31, 'menu'), @(32, 'Find'))) {
+foreach ($a in @(@(28, 'Move'), @(26, 'Edit'), @(29, 'New folder'), @(34, 'Rename'), @(37, 'Multi-rename'), @(31, 'menu'), @(32, 'Find'))) {
     Later $a[0]; $d = Dialog; $t = if ($d -ne [IntPtr]::Zero) { BoxText $d } else { '' }
     Check "$($a[1]) says why not" ($t -match 'not available here') "text='$t'"
     Dismiss

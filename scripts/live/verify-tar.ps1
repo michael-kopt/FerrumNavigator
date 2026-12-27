@@ -31,6 +31,8 @@ function Names { @(0..((Count) - 1) | ForEach-Object { [F]::Item($listL, $_, 0) 
 function Enter { Key @(0x0D); Wait }
 function Up { Key @(0x08); Wait }
 function Later([int]$a) { [W]::PostMessage($script:main, 0x111, [IntPtr](3000 + $a), [IntPtr]::Zero) | Out-Null }
+function BoxText($d) { if ($d -ne [IntPtr]::Zero) { [W]::Text([W]::GetDlgItem($d, 0xFFFF)) } }
+function Dismiss { $d = [W]::FindWindow('#32770', 'Ferrum Navigator'); if ($d -ne [IntPtr]::Zero) { [W]::PostMessage([W]::GetDlgItem($d, 2), 0x00F5, 0, 0) | Out-Null }; [void](WaitFor { [W]::FindWindow('#32770', 'Ferrum Navigator') -eq [IntPtr]::Zero }) }
 function Viewer { [V]::FindWindowW('FerrumViewer', [IntPtr]::Zero) }
 function CloseViewer { $v = Viewer; if ($v -ne [IntPtr]::Zero) { [W]::SendMessage($v, 0x100, [IntPtr]0x1B, [IntPtr]1) | Out-Null; [void](WaitFor { (Viewer) -eq [IntPtr]::Zero }) } }
 function Ask([int]$a) { Later $a; [void](WaitFor { Shown 101 }) }
@@ -58,7 +60,9 @@ foreach ($k in $kinds) {
     Write-Host "INFO $k`: $took ms"
 }
 # One folder out of a compressed one, with F5
-Goto 'targz'; Enter; Goto 'many'; Ask $COPY; $to = To; Click 1; [void](Closed)
+Goto 'targz'; Enter; Goto 'many'; Later 30; $t = BoxText (Dialog); Dismiss
+Check 'deleting in it is refused, with the reason' ($t -match 'only be deleted from ZIP and RAR') "text='$t'"
+Ask $COPY; $to = To; Click 1; [void](Closed)
 Check 'F5 copies a folder out of it' ($to -eq "$fx\right\" -and (WaitFor { @(Get-ChildItem "$fx\right\many" -ErrorAction SilentlyContinue).Count -eq 400 })) "to='$to'"
 Up
 # The folder is named without either ending

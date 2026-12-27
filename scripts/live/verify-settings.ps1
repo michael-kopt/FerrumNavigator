@@ -68,13 +68,15 @@ Page 3
 Page 3
 Check 'a page replaces the one before' ((Visible (Field 302)) -and -not (Visible (Field 211)) -and -not (Visible (Field 401))) 'visible'
 Start-Sleep -Milliseconds 300; $none = [W]::Text((Field 307)); Fill 305 "$fx\files"; Start-Sleep -Milliseconds 400; $wrong = [W]::Text((Field 307))
-Check 'it says when WinRAR is not there' ($none -match 'Needed only' -and $wrong -match 'no Rar\.exe') "none='$none' wrong='$wrong'"
-if ($WinRar) { Fill 305 $WinRar; Start-Sleep -Milliseconds 400; Check 'and when it is' ([W]::Text((Field 307)) -match '^Found') "text='$([W]::Text((Field 307)))'" }
+Check 'it says when UnRAR is not there' ($none -match 'only listed' -and $wrong -match 'no UnRAR\.exe') "none='$none' wrong='$wrong'"
+Fill 305 ''; Fill 314 "$fx\files"; Start-Sleep -Milliseconds 400; $wrong = [W]::Text((Field 316)); Check 'and that Rar is not' ($wrong -match 'no Rar\.exe') "wrong='$wrong'"
+if ($WinRar) { Fill 314 $WinRar; Start-Sleep -Milliseconds 400; Check 'Rar alone does for both' ([W]::Text((Field 316)) -match '^Found' -and [W]::Text((Field 307)) -match 'Not needed') "unrar='$([W]::Text((Field 307)))' rar='$([W]::Text((Field 316)))'"
+    Fill 305 $WinRar; Start-Sleep -Milliseconds 400; Check 'UnRAR is found' ([W]::Text((Field 307)) -match '^Found') "text='$([W]::Text((Field 307)))'" } else { Fill 314 '' }
 Fill 302 'my editor.exe'; Fill 309 '7'; Fill 311 ''; Picture (Settings) 'programs-dark'
 Page 0; Fill 403 '5'; Picture (Settings) 'general-dark'
 Check 'the place of the file is shown' ((Is 406) -and -not (Is 407) -and [W]::Text((Field 408)) -eq $ini) "file='$([W]::Text((Field 408)))'"
 Push 1
-Check 'OK closes and saves' ((Settings) -eq [IntPtr]::Zero -and (Ini) -match 'editor=my editor\.exe' -and (Ini) -match 'unpack_ask_gb=7' -and (Ini) -match 'compare_seconds=5' -and ((Ini) -match "(?m)^winrar=$([regex]::Escape($WinRar))\r?$")) (Ini)
+Check 'OK closes and saves' ((Settings) -eq [IntPtr]::Zero -and (Ini) -match 'editor=my editor\.exe' -and (Ini) -match 'unpack_ask_gb=7' -and (Ini) -match 'compare_seconds=5' -and ((Ini) -match "(?m)^unrar=$([regex]::Escape($WinRar))\r?\nrar=$([regex]::Escape($WinRar))\r?$")) (Ini)
 Check 'an empty number changes nothing' ((Ini) -match 'unpack_ask_files=100000') (Ini)
 Check 'the panel has the focus again' ([W]::Focus($main) -eq $listL) "focus=$([W]::Focus($main))"
 $dark = BarLight

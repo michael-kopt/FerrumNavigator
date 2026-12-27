@@ -1,5 +1,22 @@
 FERRUM NAVIGATOR - RELEASE NOTES
 
+VERSION 1.3
+
+Archives
+  - Files can be copied into an open RAR archive (F5), as into a ZIP archive.
+  - Files can be moved into ZIP and RAR archives (F6), or dropped on them.
+  - F8 deletes files and folders in ZIP and RAR archives, for good.
+  - RAR archives with a password can be opened and unpacked. If the names are
+    protected as well, the password is asked for when the archive is opened,
+    otherwise when a file in it is viewed or unpacked. It is kept until the
+    program ends, and never written to disk.
+  - Two folders in Options > Settings > Programs instead of the one of WinRAR:
+    UnRAR.exe, which is free, views and unpacks RAR archives; Rar.exe, a trial
+    version, packs and changes them, and unpacks if there is no UnRAR. Both are
+    command-line programs from rarlab.com and not included. WinRAR itself is not
+    needed. A folder set before is used for both.
+
+
 VERSION 1.2
 
 Settings
@@ -101,8 +118,9 @@ The first release.
 WHAT IS NOT SUPPORTED
 
 Archives
-  - Passwords, in any format.
-  - Changing or deleting files in an archive. Adding works for ZIP only.
+  - Passwords of ZIP and 7z archives; packing with a password.
+  - Renaming and editing files in an archive. Adding and deleting work for ZIP
+    and RAR only.
   - Making self-extracting archives, or archives in several parts.
   - ZIP files packed by methods other than Deflate, such as LZMA or AES.
   - PPMd in 7z. RAR archives in several parts, and self-extracting ones.

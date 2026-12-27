@@ -66,6 +66,8 @@ pub struct Effects {
     pub active_changed: bool,
     /// The tab strip of a panel changed: tabs added, removed or switched.
     pub tabs: [bool; 2],
+    /// The folder of a panel could not be read.
+    pub failed: [bool; 2],
     /// A file for the shell to open.
     pub launch: Option<PathBuf>,
     /// A file in an archive for the viewer.
@@ -1178,10 +1180,12 @@ impl Navigator {
                     request,
                     error,
                     scan,
-                } => (
-                    side,
-                    self.panels[side.index()].finish_load(request, error, scan),
-                ),
+                } => {
+                    let failed = error.is_some();
+                    let change = self.panels[side.index()].finish_load(request, error, scan);
+                    effects.failed[side.index()] |= failed && change.is_some();
+                    (side, change)
+                }
                 LoadEvent::Update {
                     side,
                     request,

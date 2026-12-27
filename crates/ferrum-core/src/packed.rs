@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, SystemTime};
 
 use crate::entry::Attributes;
+use crate::rar_key::Password;
 use crate::zip::crc32;
 use crate::{rar, seven, tar};
 
@@ -66,18 +67,24 @@ impl Files {
         }
     }
 
+    /// Whether the names needed a password.
+    pub fn are_hidden(&self) -> bool {
+        matches!(self, Files::Rar(files) if files.are_hidden())
+    }
+
     /// Unpacks a file from start to end. Only when this succeeds were all
     /// the pieces right. `session` keeps the place for the files that follow.
     pub fn unpack(
         &self,
-        winrar: Option<&Path>,
+        unrar: Option<&Path>,
         archive: &Path,
+        password: Option<&Password>,
         session: &mut Session,
         order: u32,
         each: &mut Sink,
     ) -> io::Result<()> {
         match self {
-            Files::Rar(files) => rar::unpack(winrar, archive, files, order, each),
+            Files::Rar(files) => rar::unpack(unrar, archive, files, order, password, each),
             Files::Tar(files) => files.unpack(archive, session, order, each),
             Files::Seven(files) => files.unpack(archive, session, order, each),
         }
@@ -269,8 +276,23 @@ pub(crate) mod tests {
         to: &str,
         answers: &[Answer],
     ) -> Report {
+        unpack_with(temp, winrar, archive, to, None, answers)
+    }
+
+    /// The same with the password of an archive.
+    pub fn unpack_with(
+        temp: &Temp,
+        winrar: &str,
+        archive: &str,
+        to: &str,
+        password: Option<(&Path, &str)>,
+        answers: &[Answer],
+    ) -> Report {
         let archives = Arc::new(Archives::new(Arc::new(StdEnumerator), |_| None));
-        archives.set_winrar(winrar);
+        archives.set_rar(winrar, winrar);
+        if let Some((path, password)) = password {
+            archives.unlock(path, password).unwrap();
+        }
         let extracting = || Extracting::new(ops(|_, _| Ok(())), archives.clone());
         std::fs::create_dir_all(temp.0.join(to)).unwrap();
         let request = Request {

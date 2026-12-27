@@ -252,7 +252,7 @@ fn read(path: PathBuf) -> io::Result<Interrupted> {
         for folder in folders {
             for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
                 if is_staged(&entry.file_name().to_string_lossy(), tag)
-                    && entry.file_type().is_ok_and(|t| t.is_file())
+                    && (header.task == Task::Pack || entry.file_type().is_ok_and(|t| t.is_file()))
                 {
                     temporary.push(entry.path());
                 }
@@ -323,7 +323,7 @@ impl Interrupted {
             Task::Sync => "Synchronizing",
             Task::Pack => {
                 return format!(
-                    "Packing was interrupted.\n\nFrom: {}\nTo a ZIP archive in: {}\nStarted: {}\n\n\
+                    "Packing was interrupted.\n\nFrom: {}\nTo an archive in: {}\nStarted: {}\n\n\
                      An archive that was there before is unharmed: a new one takes its place only \
                      when it is complete. Nothing will be continued by itself.",
                     header.from.display(),
@@ -474,7 +474,12 @@ impl Interrupted {
 
 /// Also removes a read-only file: the copy already has its attributes.
 fn remove(path: &Path) -> io::Result<()> {
-    let mut permissions = fs::symlink_metadata(path)?.permissions();
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        // Where WinRAR worked: only files of its own are in it.
+        return fs::remove_dir_all(path);
+    }
+    let mut permissions = metadata.permissions();
     if permissions.readonly() {
         #[expect(clippy::permissions_set_readonly_false, reason = "deleted next")]
         permissions.set_readonly(false);
@@ -566,6 +571,28 @@ mod tests {
         ] {
             assert!(text.contains(part), "{text}");
         }
+    }
+
+    #[test]
+    fn the_folder_winrar_worked_in_goes_as_well() {
+        let t = Temp::new("winrar");
+        let mut record = t.record();
+        let ours = t.0.join("dst").join(staged_name("ab-1", 1));
+        let other = t.0.join("dst").join(staged_name("ab-2", 1));
+        for folder in [&ours, &other] {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("__rar_0.123"), "half").unwrap();
+        }
+        // Only packing makes one.
+        drop(Journal::create(&record, "ab-1", 1).unwrap());
+        assert!(interrupted(&record.dir)[0].temporary.is_empty());
+        fs::remove_file(record.dir.join("ab-1.job")).unwrap();
+        record.task = Task::Pack;
+        drop(Journal::create(&record, "ab-1", 1).unwrap());
+        let job = interrupted(&record.dir).remove(0);
+        assert_eq!(job.temporary, std::slice::from_ref(&ours));
+        assert!(job.dismiss(true).is_empty());
+        assert!(!ours.exists() && other.exists());
     }
 
     #[test]

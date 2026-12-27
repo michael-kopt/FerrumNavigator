@@ -5,7 +5,8 @@
 //! one (`Panel::in_archive`), and the frontend offers no file operation
 //! there that would take it for one.
 
-use std::ffi::OsStr;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::ops::ControlFlow;
@@ -18,10 +19,11 @@ use crate::entry::Entry;
 use crate::job::{FileId, FileOps, Keep, Losses};
 use crate::loader::Enumerator;
 use crate::packed::{Files, GoOn, Session, Sink};
-use crate::plan::{Stamp, Step};
-use crate::rar;
+use crate::plan::{Stamp, Step, Steps};
+use crate::rar::{self, Locked};
+use crate::rar_key::Password;
 use crate::tuning;
-use crate::zip::{Archive, Content, LocalTime, Member, crc32, open_unchanged};
+use crate::zip::{self, Archive, Content, LocalTime, Member, crc32, open_unchanged};
 
 /// Whether a file of this name opens like a folder.
 pub fn is_archive_name(name: &OsStr) -> bool {
@@ -57,7 +59,7 @@ fn name_parts(lower: &str) -> Option<(&str, &str)> {
 pub enum Format {
     Zip,
     Seven,
-    /// By WinRAR.
+    /// By the program Rar.
     Rar,
     Tar,
     TarGz,
@@ -98,9 +100,10 @@ impl Format {
     }
 }
 
-/// Whether files can be put into an archive of this name.
-pub fn can_pack(name: &OsStr) -> bool {
-    is_archive_name(name) && name.to_string_lossy().to_lowercase().ends_with(".zip")
+/// Whether files can be put into an existing archive of this name, and
+/// deleted from it. For RAR that takes the program Rar.
+pub fn can_change(name: &OsStr) -> bool {
+    matches!(Format::of(name), Some(Format::Zip | Format::Rar))
 }
 
 /// The places where `path` may enter an archive, with the rest of the path.
@@ -139,6 +142,11 @@ pub struct Inside {
     pub reading: Option<u8>,
 }
 
+/// Names of files do not differ by case.
+fn lower(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
 fn missing() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "It is not in the archive.")
 }
@@ -149,8 +157,12 @@ pub struct Archives {
     local: LocalTime,
     /// The latest is last.
     open: Mutex<Vec<Arc<Archive>>>,
-    /// Where WinRAR is, as the settings have it.
-    winrar: Mutex<String>,
+    /// Where UnRAR and Rar are, as the settings have it.
+    programs: Mutex<[String; 2]>,
+    /// By archive, until the program ends. They are never written down.
+    passwords: Mutex<HashMap<String, Password>>,
+    /// The archives that did not open for want of the right password.
+    refused: Mutex<HashMap<String, Locked>>,
     /// Of the files in TAR archives, which have none themselves. The latest
     /// is last.
     sums: Mutex<Vec<Sums>>,
@@ -174,24 +186,91 @@ impl Archives {
             inner,
             local,
             open: Mutex::default(),
-            winrar: Mutex::default(),
+            programs: Mutex::default(),
+            passwords: Mutex::default(),
+            refused: Mutex::default(),
             sums: Mutex::default(),
         }
     }
 
-    /// Sets the folder of WinRAR, which unpacks RAR archives.
-    pub fn set_winrar(&self, setting: &str) {
-        let mut winrar = self.winrar.lock().unwrap_or_else(|e| e.into_inner());
-        setting.clone_into(&mut winrar);
+    /// Sets the folders of the programs UnRAR and Rar.
+    pub fn set_rar(&self, unrar: &str, rar: &str) {
+        let mut programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+        *programs = [unrar.to_owned(), rar.to_owned()];
     }
 
-    /// The program that writes RAR archives, if WinRAR is there.
+    /// The program that packs and changes RAR archives, if it is there.
     pub fn rar(&self) -> Option<PathBuf> {
-        rar::packer(&self.winrar.lock().unwrap_or_else(|e| e.into_inner()))
+        rar::packer(&self.programs.lock().unwrap_or_else(|e| e.into_inner())[1])
     }
 
-    fn unrar(&self) -> Option<PathBuf> {
-        rar::program(&self.winrar.lock().unwrap_or_else(|e| e.into_inner()))
+    /// The program that unpacks them. Rar can do that as well.
+    pub fn unrar(&self) -> Option<PathBuf> {
+        let programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+        programs.iter().find_map(|folder| rar::program(folder))
+    }
+
+    /// Whether an archive of this name cannot be unpacked for want of a
+    /// program.
+    pub fn needs_unrar(&self, name: &OsStr) -> bool {
+        Format::of(name) == Some(Format::Rar) && self.unrar().is_none()
+    }
+
+    fn password(&self, archive: &Path) -> Option<Password> {
+        let known = self.passwords.lock().unwrap_or_else(|e| e.into_inner());
+        known.get(&lower(archive)).cloned()
+    }
+
+    /// Why the archive did not open the last time, if that was for want of
+    /// the right password.
+    pub fn refused(&self, archive: &Path) -> Option<Locked> {
+        let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        refused.get(&lower(archive)).copied()
+    }
+
+    /// Whether unpacking the archive needs a password that is not known yet.
+    /// Reads its index, which may take a while.
+    pub fn locked(&self, archive: &Path) -> Option<Locked> {
+        let index = match self.index(archive) {
+            Ok(index) => index,
+            Err(error) => return Locked::of(&error),
+        };
+        let Some(Files::Rar(files)) = &index.packed else {
+            return None;
+        };
+        let password = self.password(archive);
+        (files.opened_by(password.as_ref()) == Some(false)).then_some(Locked {
+            names: false,
+            wrong: password.is_some(),
+        })
+    }
+
+    /// Keeps the password of an archive, unless it is wrong.
+    pub fn unlock(&self, archive: &Path, password: &str) -> io::Result<()> {
+        let password = Password::new(password);
+        let index = Archive::open_slowly(archive, self.local, Some(&password), &mut |_| true)?;
+        if let Some(Files::Rar(files)) = &index.packed {
+            let wrong = || Locked::error(false, true);
+            match files.opened_by(Some(&password)) {
+                Some(true) => {}
+                Some(false) => return Err(wrong()),
+                None => {
+                    if let Some((program, order)) = self.unrar().zip(files.sample()) {
+                        let program = Some(program.as_path());
+                        let each = &mut |_: &[u8]| Ok(());
+                        rar::unpack(program, archive, files, order, Some(&password), each)?;
+                    }
+                }
+            }
+        }
+        let lock = |e: std::sync::PoisonError<_>| e.into_inner();
+        let key = lower(archive);
+        self.passwords
+            .lock()
+            .unwrap_or_else(lock)
+            .insert(key, password);
+        self.keep(Arc::new(index));
+        Ok(())
     }
 
     /// Unpacks a file from start to end. Only when this succeeds were all
@@ -215,8 +294,27 @@ impl Archives {
         match (&archive.packed, member.order) {
             (Some(files), Some(order)) => {
                 let _unchanged = open_unchanged(archive.path(), archive.stamp())?;
-                let winrar = self.unrar();
-                files.unpack(winrar.as_deref(), archive.path(), session, order, each)
+                let unrar = self.unrar();
+                let password = self.password(archive.path());
+                let done = files.unpack(
+                    unrar.as_deref(),
+                    archive.path(),
+                    password.as_ref(),
+                    session,
+                    order,
+                    each,
+                );
+                if let Err(error) = &done
+                    && Locked::of(error).is_some_and(|locked| locked.wrong)
+                {
+                    // So that it is asked for again. One that opens the names
+                    // is still needed for them.
+                    let mut known = self.passwords.lock().unwrap_or_else(|e| e.into_inner());
+                    if !files.are_hidden() {
+                        known.remove(&lower(archive.path()));
+                    }
+                }
+                done
             }
             _ => Content::unpack(archive, member, false, each).map(|_| ()),
         }
@@ -242,13 +340,26 @@ impl Archives {
             }
         }
         drop(open);
-        let archive = Arc::new(Archive::open_slowly(path, self.local, go_on)?);
+        let password = self.password(path);
+        let opened = Archive::open_slowly(path, self.local, password.as_ref(), go_on);
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        match opened.as_ref().err().and_then(Locked::of) {
+            Some(locked) => refused.insert(lower(path), locked),
+            None => refused.remove(&lower(path)),
+        };
+        drop(refused);
+        let archive = Arc::new(opened?);
+        self.keep(archive.clone());
+        Ok(archive)
+    }
+
+    fn keep(&self, archive: Arc<Archive>) {
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|a| a.path() != archive.path());
         if open.len() >= tuning::numbers().archives_open as usize {
             open.remove(0);
         }
-        open.push(archive.clone());
-        Ok(archive)
+        open.push(archive);
     }
 
     /// The checksums of all files in a TAR archive, kept for the next one.
@@ -288,6 +399,55 @@ impl Archives {
         let found = archive.member(inside).zip(archive.entry(inside));
         let (member, entry) = found.ok_or_else(missing)?;
         Ok((archive, member, entry))
+    }
+
+    /// The steps that delete `names` in `folder`, which is an archive or in
+    /// one. Also the folder that will be left of `folder`: archives need not
+    /// list a folder, and then it ends with the last file in it.
+    pub fn deletion(&self, folder: &Path, names: &[OsString]) -> io::Result<(Steps, PathBuf)> {
+        let (path, inside) = locate(folder).ok_or_else(missing)?;
+        let archive = self.index(&path)?;
+        if archive.packed.as_ref().is_some_and(Files::are_hidden) {
+            return Err(Locked::error(true, false));
+        }
+        let mut steps = Steps::default();
+        let places: HashSet<PathBuf> = names.iter().map(|name| inside.join(name)).collect();
+        for name in names {
+            let place = inside.join(name);
+            // What is in a folder of the list goes with it.
+            if place
+                .ancestors()
+                .skip(1)
+                .any(|above| places.contains(above))
+            {
+                continue;
+            }
+            let step = archive.deletion(&path, &place).ok_or_else(missing)?;
+            steps.totals.recycled += step.items();
+            steps.steps.push(step);
+        }
+        let below = |path: &Path| {
+            let parts: Vec<_> = path.iter().filter_map(|p| p.to_str()).collect();
+            zip::key(&parts) + "/"
+        };
+        let gone: Vec<String> = places.iter().map(|place| below(place)).collect();
+        let stays: Vec<String> = archive
+            .everything()
+            .into_keys()
+            .filter(|key| {
+                let key = format!("{key}/");
+                !gone.iter().any(|gone| key.starts_with(gone.as_str()))
+            })
+            .collect();
+        let left = inside.ancestors().find(|above| {
+            let start = below(above);
+            above.as_os_str().is_empty() || stays.iter().any(|key| key.starts_with(&start))
+        });
+        let left = match left {
+            Some(left) if !left.as_os_str().is_empty() => path.join(left),
+            _ => path,
+        };
+        Ok((steps, left))
     }
 
     /// Prepares reading the file at `path` inside an archive; see
@@ -444,6 +604,7 @@ impl<O> Extracting<O> {
             return Ok(false);
         };
         let _unchanged = open_unchanged(archive.path(), archive.stamp())?;
+        stream.rar.password = self.archives.password(archive.path());
         stream.rar.next(&program, files, order, each)
     }
 }
@@ -781,7 +942,7 @@ mod tests {
         ] {
             assert_eq!(stem(name), folder);
         }
-        assert!(can_pack("a.zip".as_ref()) && !can_pack("a.tar".as_ref()));
+        assert!(can_change("a.zip".as_ref()) && !can_change("a.tar".as_ref()));
     }
 
     fn settle(nav: &mut Navigator, wake: &Receiver<()>, side: Side) {

@@ -1,5 +1,5 @@
-//! Putting files into ZIP archives, new or existing. The other formats are
-//! written by `pack_new.rs`.
+//! Putting files into ZIP archives, new or existing, and deleting from
+//! archives. The other formats are written by `pack_new.rs`.
 //!
 //! An archive is never changed in place. The new one is written beside it
 //! under a temporary name: first the new files, then everything the old one
@@ -28,9 +28,9 @@ use crate::entry::Entry;
 use crate::job::{Answer, Failure, FileOps, Halt, Job, JobError, Losses, Options, Runner};
 use crate::journal::{self, Journal, Record};
 use crate::loader::Waker;
-use crate::plan::{Stamp, Step, Steps, Totals};
+use crate::plan::{NodeKind, Stamp, Step, Steps, Totals};
 use crate::tuning;
-use crate::zip::{self, Archive, Content, LocalTime, crc32, read_at, u16_at, u32_at};
+use crate::zip::{self, Archive, Content, Known, LocalTime, crc32, read_at, u16_at, u32_at};
 
 /// The opposite of [`LocalTime`]: what a clock on the wall shows.
 pub type ClockTime = fn(SystemTime) -> Option<[u16; 6]>;
@@ -84,7 +84,11 @@ pub fn start(
             let _ = journal.begin_archive(&job.packing.archive);
         }
         let started = std::time::Instant::now();
-        match Format::of(job.packing.archive.file_name().unwrap_or_default()) {
+        let format = Format::of(job.packing.archive.file_name().unwrap_or_default());
+        match format {
+            _ if steps.iter().any(|s| matches!(s, Step::Recycle { .. })) => {
+                job.run_deletion(steps, format);
+            }
             None | Some(Format::Zip) => job.run(steps),
             Some(format) => job.run_new(steps, format),
         }
@@ -165,7 +169,7 @@ struct New {
     index: Vec<u8>,
     count: u64,
     added: Vec<Added>,
-    /// Old files that new ones replace.
+    /// Old entries that go: new ones replace them, or they are deleted.
     dropped: HashSet<String>,
     compressor: Box<CompressorOxide>,
 }
@@ -670,7 +674,7 @@ impl Packer<'_> {
                 }
             }
         };
-        let staged = path.with_file_name(journal::staged_name(&self.runner.tag, 0));
+        let staged = self.staged(0);
         let mut new = loop {
             match New::create(&staged, old.as_ref(), self.packing.level) {
                 Ok(new) => break new,
@@ -782,7 +786,10 @@ impl Packer<'_> {
     fn execute(&mut self, step: &Step, old: Option<&Old>, new: &mut New) -> Result<(), Halt> {
         match step {
             // The names of what goes into it imply a missing folder.
-            Step::MakeFolder { source: None, .. } | Step::FinishFolder { .. } => Ok(()),
+            // Moved folders are removed at the end.
+            Step::MakeFolder { source: None, .. }
+            | Step::FinishFolder { .. }
+            | Step::RemoveFolder { .. } => Ok(()),
             Step::MakeFolder {
                 source: Some(source),
                 target,
@@ -802,7 +809,7 @@ impl Packer<'_> {
                 target,
                 stamp,
                 replace,
-                remove_source: false,
+                ..
             } => {
                 let (inside, name) = self.name(target)?;
                 let there = old.and_then(|old| old.index.entry(&inside));
@@ -880,7 +887,6 @@ impl Packer<'_> {
         new: &mut New,
     ) -> Result<Vec<String>, Halt> {
         let shared = self.runner.shared;
-        let path = &self.packing.archive;
         let copied = |done| {
             shared.lock().progress.current_bytes = done;
             !shared.cancelled()
@@ -888,13 +894,20 @@ impl Packer<'_> {
         new.complete(old, &copied)?;
         shared.lock().progress.current = PathBuf::from("Checking the archive");
         new.check(self.packing.local, &|_| !shared.cancelled())?;
+        self.place(staged, old.map(|old| old.stamp))
+    }
+
+    /// Gives the finished archive its name, in place of the `old` one if
+    /// there was one. Returns what could not be kept of that.
+    pub(crate) fn place(&self, staged: &Path, old: Option<Stamp>) -> Result<Vec<String>, Halt> {
+        let path = &self.packing.archive;
         let mut losses = Losses::default();
-        if let Some(old) = old {
+        if let Some(stamp) = old {
             losses = self.runner.ops.take_after(path, staged)?;
             // As late as possible.
-            old.open().map_err(|_| JobError::TargetChanged)?;
+            zip::open_unchanged(path, stamp).map_err(|_| JobError::TargetChanged)?;
         }
-        if shared.cancelled() {
+        if self.runner.shared.cancelled() {
             return Err(Halt::Cancelled);
         }
         let renamed = self.runner.ops.rename(staged, path, old.is_some());
@@ -903,6 +916,136 @@ impl Packer<'_> {
             _ => error.into(),
         })?;
         Ok(losses.data.into_iter().chain(losses.details).collect())
+    }
+
+    /// Deletes files and folders from the archive.
+    fn run_deletion(&mut self, steps: &[Step], format: Option<Format>) {
+        let staged = self.staged(0);
+        loop {
+            match self.delete(steps, format, &staged) {
+                Ok((done, lost)) => {
+                    self.runner.report.done.recycled = done;
+                    if !lost.is_empty() {
+                        let path = self.packing.archive.clone();
+                        self.runner.report.lost.push((path, lost));
+                    }
+                    return;
+                }
+                Err(error) => {
+                    // A name this unique is ours.
+                    if self.runner.ops.remove_file(&staged).is_err() && staged.exists() {
+                        self.runner.report.leftovers.push(staged);
+                        self.give_up(true);
+                        return;
+                    }
+                    if !self.again(error) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes the archive without them, checks it and puts it in place.
+    fn delete(
+        &self,
+        steps: &[Step],
+        format: Option<Format>,
+        staged: &Path,
+    ) -> Result<(u64, Vec<String>), Halt> {
+        let path = &self.packing.archive;
+        let local = self.packing.local;
+        let shared = self.runner.shared;
+        let zip = match format {
+            Some(Format::Zip) => Some(open_old(path, local)?),
+            Some(Format::Rar) => None,
+            _ => {
+                return Err(io::Error::other(
+                    "Files can only be deleted from ZIP and RAR archives.",
+                )
+                .into());
+            }
+        };
+        let own;
+        let old = match &zip {
+            Some(old) => &old.index,
+            None => {
+                own = Archive::open(path, local)?;
+                &own
+            }
+        };
+        let (mut dropped, mut names, mut count) = (HashSet::new(), Vec::new(), 0);
+        for step in steps {
+            let Step::Recycle {
+                target,
+                kind,
+                inside,
+                ..
+            } = step
+            else {
+                return Err(io::Error::from(io::ErrorKind::Unsupported).into());
+            };
+            let (place, _) = self.name(target)?;
+            // Only what the user agreed to.
+            if old.deletion(path, &place).as_ref() != Some(step) {
+                return Err(io::Error::other("The archive changed meanwhile.").into());
+            }
+            let below = inside.iter().map(|i| (place.join(&i.path), i.kind));
+            for (place, kind) in std::iter::once((place.clone(), *kind)).chain(below) {
+                let parts: Vec<_> = place.iter().filter_map(|p| p.to_str()).collect();
+                let end = if kind == NodeKind::Folder { "/" } else { "" };
+                dropped.insert(zip::key(&parts) + end);
+                names.push(parts.join("\\"));
+            }
+            count += step.items();
+        }
+        let mut stays = old.everything();
+        stays.retain(|key, _| !dropped.contains(key));
+        if let Some(old) = &zip {
+            let mut new = New::create(staged, Some(old), self.packing.level)?;
+            new.dropped = dropped;
+            let copied = |done| {
+                shared.lock().progress.bytes = done;
+                !shared.cancelled()
+            };
+            new.complete(Some(old), &copied)?;
+            shared.lock().progress.current = PathBuf::from("Checking the archive");
+            new.check(local, &|_| !shared.cancelled())?;
+        } else {
+            if stays.is_empty() {
+                return Err(io::Error::other(
+                    "A RAR archive cannot be empty. Delete the archive itself instead.",
+                )
+                .into());
+            }
+            self.delete_from_rar(old, &names, staged)?;
+        }
+        same_as(&stays, &Archive::open(staged, local)?.everything())?;
+        Ok((count, self.place(staged, Some(old.stamp()))?))
+    }
+
+    /// A temporary name beside the archive.
+    pub(crate) fn staged(&self, index: usize) -> PathBuf {
+        let name = journal::staged_name(&self.runner.tag, index);
+        self.packing.archive.with_file_name(name)
+    }
+}
+
+/// Whether an archive holds what it should, as far as the index tells.
+pub(crate) fn same_as(
+    wanted: &BTreeMap<String, Known>,
+    found: &BTreeMap<String, Known>,
+) -> io::Result<()> {
+    let same = wanted.len() == found.len()
+        && wanted.iter().zip(found).all(|((key, a), (other, b))| {
+            // A checksum can be unknown in one of them.
+            let sums = a.1.zip(b.1).is_none_or(|(a, b)| a == b);
+            key == other && a.0 == b.0 && sums
+        });
+    if same {
+        Ok(())
+    } else {
+        Err(io::Error::other("The new archive is not as it should be."))
     }
 }
 
@@ -928,7 +1071,8 @@ mod tests {
     /// With the WinRAR of the tests, if one is set.
     fn archives() -> Archives {
         let archives = Archives::new(Arc::new(StdEnumerator), |_| None);
-        archives.set_winrar(&std::env::var("FERRUM_WINRAR").unwrap_or_default());
+        let folder = std::env::var("FERRUM_WINRAR").unwrap_or_default();
+        archives.set_rar(&folder, &folder);
         archives
     }
 
@@ -965,13 +1109,17 @@ mod tests {
         }
 
         fn plan(&self, names: &[&str], to: &str) -> Plan {
+            self.plan_as(Operation::Copy, names, to)
+        }
+
+        fn plan_as(&self, operation: Operation, names: &[&str], to: &str) -> Plan {
             let ending = [".zip", ".7z", ".rar", ".tar", ".tgz", ".gz"]
                 .into_iter()
                 .find(|e| to.contains(e))
                 .unwrap();
             let archive = self.at(to.split_inclusive(ending).next().unwrap());
             let request = Request {
-                operation: Operation::Copy,
+                operation,
                 folder: self.at("src"),
                 names: names.iter().map(OsString::from).collect(),
                 keep_paths: false,
@@ -989,9 +1137,49 @@ mod tests {
             planner.plan(&request).unwrap()
         }
 
+        /// One item to a full path in the archive, with another name.
+        fn plan_to(&self, names: &[&str], archive: &str, to: &str) -> Plan {
+            let request = Request {
+                operation: Operation::Copy,
+                folder: self.at("src"),
+                names: names.iter().map(OsString::from).collect(),
+                keep_paths: false,
+                destination: Destination::As(self.at(to)),
+                links: Links::Keep,
+                unpack: Unpack::No,
+                into: Some(self.at(archive)),
+                only: None,
+            };
+            let planner = Planner {
+                enumerator: &self.ops(|_, _| Ok(())),
+                same_volume: &|_, _| true,
+                cancel: &AtomicBool::new(false),
+            };
+            planner.plan(&request).unwrap()
+        }
+
         fn run_with(
             &self,
             plan: &Plan,
+            archive: &str,
+            ops: Extracting<Ops>,
+            answers: &[Answer],
+        ) -> Report {
+            let steps = plan.steps(&ops).unwrap();
+            self.run_steps(steps, archive, ops, answers)
+        }
+
+        /// Deletes `names` in `folder` of an archive.
+        fn delete(&self, folder: &str, names: &[&str], answers: &[Answer]) -> Report {
+            let archive = folder.split('/').next().unwrap();
+            let names: Vec<_> = names.iter().map(OsString::from).collect();
+            let steps = archives().deletion(&self.at(folder), &names).unwrap().0;
+            self.run_steps(steps, archive, self.ops(|_, _| Ok(())), answers)
+        }
+
+        fn run_steps(
+            &self,
+            steps: Steps,
             archive: &str,
             ops: Extracting<Ops>,
             answers: &[Answer],
@@ -1006,7 +1194,6 @@ mod tests {
                     .ok()
                     .and_then(|folder| crate::rar::packer(&folder)),
             };
-            let steps = plan.steps(&ops).unwrap();
             let job = start(
                 steps,
                 Arc::new(ops),
@@ -1142,6 +1329,220 @@ mod tests {
         assert!(report.is_clean(), "{}", report.details());
         assert_eq!(found, expected);
         assert!(!p.files().iter().any(|f| f.contains(".lst")));
+    }
+
+    /// Moves, new places, new names, replacing and deleting, step by step.
+    fn change_all(name: &str) {
+        let p = Place::new(&format!("change-{}", &name[2..]));
+        for (file, text) in [
+            ("src/docs/deep/b.txt", "b"),
+            ("src/docs/Grüße 中文.txt", "g"),
+            ("src/docs/none.txt", ""),
+            ("src/one.txt", "one"),
+            ("src/ lead.txt", "lead"),
+            ("src/other/one.txt", "other one"),
+            ("src/more/two.txt", "two"),
+        ] {
+            p.file(file, text);
+        }
+        std::fs::create_dir(p.at("src/docs/empty")).unwrap();
+        let start = p.plan(&["docs", "one.txt"], name);
+        assert!(p.run(&start, name).is_clean());
+        // Into a new folder, a whole folder, and a file with a space first.
+        let to = format!("{name}/Käse 中/in");
+        let plan = p.plan_as(Operation::Move, &["docs", " lead.txt"], &to);
+        let report = p.run(&plan, name);
+        assert!(report.is_clean(), "{}", report.details());
+        assert_eq!((report.done.files, report.done.folders), (4, 3));
+        assert!(!p.at("src/docs").exists() && !p.at("src/ lead.txt").exists());
+        let old = [
+            "docs/Grüße 中文.txt=g",
+            "docs/deep/b.txt=b",
+            "docs/empty/",
+            "docs/none.txt=",
+            "one.txt=one",
+        ];
+        let new = [
+            "Käse 中/in/ lead.txt=lead",
+            "Käse 中/in/docs/Grüße 中文.txt=g",
+            "Käse 中/in/docs/deep/b.txt=b",
+            "Käse 中/in/docs/empty/",
+            "Käse 中/in/docs/none.txt=",
+        ];
+        assert_eq!(p.contents(name), [&new[..], &old[..]].concat());
+        // Beside the old one, and in place of it, from several folders.
+        p.file("src/one.txt", "newer one");
+        let mut plan = p.plan(&["one.txt", "more/two.txt"], name);
+        plan.decide_all(Choice::KeepBoth);
+        let report = p.run(&plan, name);
+        assert!(report.is_clean(), "{}", report.details());
+        let mut plan = p.plan(&["other/one.txt"], name);
+        plan.decide_all(Choice::Overwrite);
+        assert!(p.run(&plan, name).is_clean());
+        let found = p.contents(name);
+        assert_eq!(found.len(), 12);
+        for file in ["one (2).txt=newer one", "one.txt=other one", "two.txt=two"] {
+            assert!(found.iter().any(|f| f == file), "{found:?}");
+        }
+        // A folder with another name, over a file that is there.
+        p.file("src/docs/deep/b.txt", "new b");
+        p.file("src/docs/c.txt", "c");
+        let mut request_name = p.plan_to(&["docs"], name, &format!("{name}/papers"));
+        assert!(p.run(&request_name, name).is_clean());
+        request_name = p.plan_to(&["one.txt"], name, &format!("{name}/two.txt"));
+        request_name.decide_all(Choice::Overwrite);
+        assert!(p.run(&request_name, name).is_clean());
+        let found = p.contents(name);
+        for file in [
+            "papers/c.txt=c",
+            "papers/deep/b.txt=new b",
+            "two.txt=newer one",
+        ] {
+            assert!(found.iter().any(|f| f == file), "{found:?}");
+        }
+        assert_eq!(found.len(), 14);
+        // Deleting: a file only where it is, and folders with all in them.
+        let report = p.delete(name, &["one.txt", "DOCS", "Käse 中", "papers"], &[]);
+        assert!(report.is_clean(), "{}", report.details());
+        assert_eq!(report.done.recycled, 6 + 1 + 9 + 4);
+        assert_eq!(
+            p.contents(name),
+            ["one (2).txt=newer one", "two.txt=newer one"]
+        );
+        assert_eq!(p.files(), [name, "src"]);
+        let sources = std::fs::read_dir(p.at("src")).unwrap();
+        let sources = sources.map(|e| e.unwrap().file_name().into_string().unwrap());
+        assert!(!sources.into_iter().any(|n| n.starts_with("__rar")));
+        // What is there twice, or was changed, is not touched.
+        let before = std::fs::read(p.at(name)).unwrap();
+        let steps = archives()
+            .deletion(&p.at(name), &["two.txt".into()])
+            .unwrap()
+            .0;
+        p.file("src/two.txt", "a longer two");
+        let mut plan = p.plan(&["two.txt"], name);
+        plan.decide_all(Choice::Overwrite);
+        assert!(p.run(&plan, name).is_clean());
+        let now = std::fs::read(p.at(name)).unwrap();
+        assert_ne!(before, now);
+        let report = p.run_steps(steps, name, p.ops(|_, _| Ok(())), &[Answer::Skip]);
+        assert_eq!((report.failed.len(), report.done.recycled), (1, 0));
+        assert_eq!(std::fs::read(p.at(name)).unwrap(), now);
+        assert_eq!(p.files(), [name, "src"]);
+    }
+
+    #[test]
+    fn a_zip_archive_can_be_changed() {
+        change_all("n.zip");
+    }
+
+    #[test]
+    #[ignore = "needs WinRAR; run with FERRUM_WINRAR set to its folder"]
+    fn a_rar_archive_can_be_changed() {
+        change_all("n.rar");
+    }
+
+    /// `Rar.exe` of the tests with `args`, in folder `src`.
+    fn rar(p: &Place, args: &[&str]) {
+        let folder = std::env::var("FERRUM_WINRAR").expect("the folder of WinRAR");
+        let status = std::process::Command::new(Path::new(&folder).join("Rar.exe"))
+            .args(args)
+            .current_dir(p.at("src"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    }
+
+    #[test]
+    #[ignore = "needs WinRAR; run with FERRUM_WINRAR set to its folder"]
+    fn special_rar_archives_are_changed_or_left_alone() {
+        let p = Place::new("special-rar");
+        for file in ["a.txt", "b.txt", "c.txt", "new.txt"] {
+            p.file(&format!("src/{file}"), file.repeat(5000));
+        }
+        let all = ["a.txt", "b.txt", "c.txt"];
+        let make = |name: &str, switches: &[&str]| {
+            let start = ["a", "-cfg-", "-inul"].iter().chain(switches);
+            let archive = format!("../{name}");
+            let args: Vec<_> = start.copied().chain(["--", &archive]).chain(all).collect();
+            rar(&p, &args);
+        };
+        make("solid.rar", &["-s", "-ma5"]);
+        make("four.rar", &["-s", "-ma4"]);
+        make("secret.rar", &["-psecret"]);
+        make("both.rar", &["-psecret", "-s"]);
+        make("locked.rar", &["-k"]);
+        for name in ["solid.rar", "four.rar", "secret.rar"] {
+            let report = p.run(&p.plan(&["new.txt"], name), name);
+            assert!(report.is_clean(), "{name}: {}", report.details());
+            let report = p.delete(name, &["a.txt"], &[]);
+            assert!(report.is_clean(), "{name}: {}", report.details());
+            let index = Archive::open(&p.at(name), |_| None).unwrap();
+            let left: Vec<_> = index.everything().into_keys().collect();
+            assert_eq!(left, ["b.txt", "c.txt", "new.txt"], "{name}");
+        }
+        assert_eq!(p.contents("solid.rar").len(), 3);
+        for (name, reason) in [("both.rar", "password"), ("locked.rar", "locked")] {
+            let before = std::fs::read(p.at(name)).unwrap();
+            let report = p.delete(name, &["a.txt"], &[Answer::Retry, Answer::Skip]);
+            assert!(
+                report.failed[0].error.to_string().contains(reason),
+                "{name}"
+            );
+            assert_eq!(std::fs::read(p.at(name)).unwrap(), before);
+        }
+        // A RAR archive without files does not exist.
+        let report = p.delete("solid.rar", &["b.txt", "c.txt", "new.txt"], &[Answer::Skip]);
+        assert!(
+            report.failed[0]
+                .error
+                .to_string()
+                .contains("cannot be empty")
+        );
+        assert_eq!(p.contents("solid.rar").len(), 3);
+        // A file that is skipped stays, and so does what it would replace.
+        p.file("src/b.txt", "newer");
+        let mut plan = p.plan_as(Operation::Move, &["b.txt", "a.txt"], "solid.rar");
+        plan.decide_all(Choice::Overwrite);
+        std::fs::write(p.at("src/b.txt"), "changed since").unwrap();
+        let ops = p.ops(|_, _| Ok(()));
+        let report = p.run_with(&plan, "solid.rar", ops, &[Answer::Skip]);
+        assert_eq!((report.failed.len(), report.done.files), (1, 1));
+        assert!(p.at("src/b.txt").exists() && !p.at("src/a.txt").exists());
+        assert!(p.contents("solid.rar")[1].starts_with("b.txt=b.txtb.txt"));
+        assert_eq!(p.contents("solid.rar").len(), 4);
+        assert!(!p.files().iter().any(|f| f.starts_with('~')));
+    }
+
+    #[test]
+    fn everything_in_a_zip_archive_can_be_deleted() {
+        let p = Place::new("empty-zip");
+        strange(&p);
+        // These folders are not in the index themselves.
+        let left = |names: &[&str]| {
+            let names: Vec<_> = names.iter().map(OsString::from).collect();
+            archives().deletion(&p.at("a.zip/docs"), &names).unwrap().1
+        };
+        assert_eq!(left(&["old.txt"]), p.at("a.zip").join("docs"));
+        assert_eq!(left(&["old.txt", "keep.txt"]), p.at("a.zip"));
+        let report = p.delete("a.zip/docs", &["old.txt"], &[]);
+        assert!(report.is_clean(), "{}", report.details());
+        assert_eq!(unlocked(&p), ["docs/keep.txt=keep", "last.txt=last"]);
+        assert!(secret_is_there(&p));
+        let report = p.delete("a.zip", &["docs", "last.txt", "secret.txt"], &[]);
+        assert!(report.is_clean(), "{}", report.details());
+        assert_eq!(report.done.recycled, 4);
+        let index = Archive::open(&p.at("a.zip"), |_| None).unwrap();
+        assert!(index.everything().is_empty());
+        p.file("src/new.txt", "new");
+        assert!(p.run(&p.plan(&["new.txt"], "a.zip"), "a.zip").is_clean());
+        assert_eq!(p.contents("a.zip"), ["new.txt=new"]);
+        // The others are only read.
+        assert!(p.run(&p.plan(&["new.txt"], "t.tar"), "t.tar").is_clean());
+        let before = std::fs::read(p.at("t.tar")).unwrap();
+        let report = p.delete("t.tar", &["new.txt"], &[Answer::Skip]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(std::fs::read(p.at("t.tar")).unwrap(), before);
     }
 
     #[test]

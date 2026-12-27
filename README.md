@@ -7,7 +7,7 @@ A keyboard-driven file manager with two panels for Windows 11 (x64), written in 
 ![Two panels side by side, with the function keys below](docs/screenshot.png)
 
 - Copy, move and rename with a preview of conflicts before anything is written
-- ZIP, TAR and 7z archives as folders; packs ZIP, 7z, TAR, TGZ and GZ; RAR with an installed WinRAR
+- ZIP, TAR and 7z archives as folders; packs ZIP, 7z, TAR, TGZ and GZ; RAR with the command-line programs `UnRAR.exe` (free, unpacks) and `Rar.exe` (trial, packs), which are not included, also for archives with a password
 - Multi-rename with undo, branch view, tabs, quick filter and file search
 - Compare panels, and synchronize folders one way or both ways
 - Quick with 100,000 files in a folder
@@ -21,7 +21,7 @@ The program is not signed, so Windows may warn at the first start, and Smart App
 From version 1.1.0 on, the [GitHub CLI](https://cli.github.com) can also show that a ZIP was built by this repository's pipeline:
 
 ```powershell
-gh attestation verify fn-1.2.0-windows-x64.zip --repo michael-kopt/FerrumNavigator
+gh attestation verify fn-1.3.0-windows-x64.zip --repo michael-kopt/FerrumNavigator
 ```
 
 ## Main keys

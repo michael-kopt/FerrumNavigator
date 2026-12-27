@@ -41,6 +41,7 @@ $sw = [Diagnostics.Stopwatch]::StartNew(); $sum = "$local\summary.txt"
 while ($sw.Elapsed.TotalMinutes -lt 30) { Start-Sleep 10; [void](Guest 20 copyFileFromGuestToHost "$fn\out\$id\summary.txt" $sum); if ((Test-Path $sum) -and (Get-Content $sum -Tail 1) -eq 'done') { break } }
 if ('tabs' -in $Names) { foreach ($n in 'tabs-menu', 'tabs-split', 'tabs-fit', 'tabs-dark', 'tabs-moved') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
 if ('queue' -in $Names) { foreach ($n in 'queue-ask', 'queue-ask-all', 'queue-bar', 'queue-marked', 'queue-progress', 'queue-list', 'queue-light', 'queue-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
+if ('rar' -in $Names) { [void](Guest 30 copyFileFromGuestToHost "$fn\out\rar-password.png" "$local\rar-password.png") }
 if ('scale' -in $Names) { foreach ($n in 1..4) { [void](Guest 30 copyFileFromGuestToHost "$fn\out\scale-$n.png" "$local\scale-$n.png") } }
 if ('sync' -in $Names) { foreach ($n in 'sync-like-tc', 'sync-asymmetric', 'sync-both') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
 if ('syncrun' -in $Names) { foreach ($n in ,'copy-stopped') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
