@@ -14,6 +14,8 @@ pub enum SortKey {
     Modified,
     /// By folder, in a branch view.
     Folder,
+    /// As they were read, folders first.
+    Unsorted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,20 +63,37 @@ impl Sort {
         self.compare(a, b)
     }
 
-    /// Total order: directories first, then the chosen key, then name, then
-    /// the raw OS name so that entries differing only in case are stable.
+    /// The order of the entries `a` and `b` of a listing.
+    pub(crate) fn compare_in(
+        &self,
+        programs_first: bool,
+        entries: &[Entry],
+        a: u32,
+        b: u32,
+    ) -> Ordering {
+        let order = self.compare_with(programs_first, &entries[a as usize], &entries[b as usize]);
+        order.then_with(|| match self.key == SortKey::Unsorted && self.descending {
+            true => b.cmp(&a),
+            false => a.cmp(&b),
+        })
+    }
+
+    /// Total order, but for unsorted: directories first, then the chosen key,
+    /// then name, then the raw OS name so that entries differing only in case
+    /// are stable.
     /// Directories are always ordered by name, since their size is unknown.
     pub fn compare(&self, a: &Entry, b: &Entry) -> Ordering {
         match (a.is_dir(), b.is_dir()) {
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
+            _ if self.key == SortKey::Unsorted => return Ordering::Equal,
             _ => {}
         }
         let by_key = if a.is_dir() {
             Ordering::Equal
         } else {
             match self.key {
-                SortKey::Name => Ordering::Equal,
+                SortKey::Name | SortKey::Unsorted => Ordering::Equal,
                 SortKey::Extension => a.sort_ext().cmp(b.sort_ext()),
                 SortKey::Size => a.size().cmp(&b.size()),
                 SortKey::Modified => a.modified().cmp(&b.modified()),

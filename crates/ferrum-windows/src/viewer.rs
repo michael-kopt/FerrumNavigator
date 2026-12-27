@@ -2,6 +2,9 @@
 //! `ferrum_core::viewer`, which reads only what is visible. Each viewer runs
 //! on the UI thread; a search runs on its own thread with its own handle and
 //! posts the result back.
+//!
+//! The quick view is the same window as a child of the main window, which
+//! gives it one file after the other.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -25,21 +28,22 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_SETSEL, SetScrollInfo, ShowScrollBar, WC_EDITW, WC_STATICW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F3, VK_F7, VK_HOME, VK_LEFT,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F3, VK_F7, VK_HOME,
+    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL,
-    GWLP_USERDATA, GetClientRect, GetScrollInfo, GetWindowLongPtrW, GetWindowPlacement,
+    GWLP_USERDATA, GetClientRect, GetParent, GetScrollInfo, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, LoadCursorW,
     MB_ICONWARNING, MoveWindow, PostMessageW, RegisterClassExW, SB_HORZ, SB_VERT, SCROLLINFO,
     SIF_DISABLENOSCROLL, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SW_HIDE, SW_SHOW,
     SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_BORDER,
-    WS_CHILD, WS_CLIPCHILDREN, WS_HSCROLL, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_DPICHANGED_AFTERPARENT, WM_ERASEBKGND, WM_HSCROLL,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS,
+    WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_HSCROLL, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -56,6 +60,13 @@ const WM_APP_FIND_CANCEL: u32 = WM_APP + 22;
 /// Scroll bar range; positions map to fractions of the file.
 const SCROLL_MAX: i32 = 10_000;
 const MARGIN: i32 = 4;
+/// A key the quick view has no use for, in wParam. Sent with lParam 0, the
+/// main window answers whether it means something there; posted with 1, it
+/// does it.
+pub const WM_APP_QUICK_KEY: u32 = WM_APP + 23;
+const QUICK_ID: usize = 190;
+
+type AnySource = Box<dyn Source + Send>;
 
 /// What a viewer shows. Kept to open it once more for searching.
 #[derive(Debug, Clone)]
@@ -63,19 +74,38 @@ pub enum Subject {
     File(PathBuf),
     /// A file in an archive, and what to call it.
     Member(PathBuf, Arc<Content>),
+    /// Words in place of a file, for the quick view.
+    Note(Arc<str>),
+}
+
+struct NoteSource(Arc<str>);
+
+impl Source for NoteSource {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rest = self.0.as_bytes().get(offset as usize..).unwrap_or_default();
+        let count = rest.len().min(buf.len());
+        buf[..count].copy_from_slice(&rest[..count]);
+        Ok(count)
+    }
 }
 
 impl Subject {
     fn path(&self) -> &Path {
         match self {
             Subject::File(path) | Subject::Member(path, _) => path,
+            Subject::Note(_) => Path::new(""),
         }
     }
 
-    fn open(&self) -> std::io::Result<Box<dyn Source>> {
+    fn open(&self) -> std::io::Result<AnySource> {
         Ok(match self {
             Subject::File(path) => Box::new(FileSource::open(path)?),
             Subject::Member(_, content) => Box::new(content.open()?),
+            Subject::Note(text) => Box::new(NoteSource(text.clone())),
         })
     }
 }
@@ -100,8 +130,10 @@ struct Search {
 
 struct Window {
     hwnd: HWND,
-    subject: Subject,
-    viewer: RefCell<Viewer<Box<dyn Source>>>,
+    subject: RefCell<Subject>,
+    /// It is a quick view.
+    quick: bool,
+    viewer: RefCell<Viewer<AnySource>>,
     font: Cell<HFONT>,
     char_width: Cell<i32>,
     line_height: Cell<i32>,
@@ -144,8 +176,44 @@ pub fn open(subject: Subject, near: HWND) -> std::result::Result<(), String> {
         .open()
         .map_err(|error| format!("Cannot view {}:\n{error}", subject.path().display()))?;
     let viewer = Viewer::new(source);
-    create(subject, viewer, near)
+    create(subject, viewer, near, false)
+        .map(drop)
         .map_err(|error| format!("Cannot open a viewer window:\n{}", error.message()))
+}
+
+/// A subject opened and read as far as it is seen first, which may take a
+/// while and is done on a thread.
+pub struct Opened {
+    subject: Subject,
+    viewer: Viewer<AnySource>,
+}
+
+impl Opened {
+    pub fn new(subject: Subject) -> std::io::Result<Self> {
+        let mut viewer = Viewer::new(subject.open()?);
+        viewer.rows(100);
+        Ok(Self { subject, viewer })
+    }
+
+    pub fn note(text: &str) -> Self {
+        let subject = Subject::Note(text.into());
+        let viewer = Viewer::new(Box::new(NoteSource(text.into())) as AnySource);
+        Self { subject, viewer }
+    }
+}
+
+/// Makes an empty quick view in the main window, which places it.
+pub fn create_quick(main: HWND) -> Result<HWND> {
+    let Opened { subject, viewer } = Opened::note("");
+    create(subject, viewer, main, true)
+}
+
+/// Gives a quick view something else to show. The same file, which changed,
+/// stays where it was.
+pub fn show(hwnd: HWND, loaded: Opened) {
+    if let Some(window) = window_of(hwnd) {
+        window.show(loaded);
+    }
 }
 
 /// Closes every viewer; called when the main window goes away.
@@ -158,7 +226,7 @@ pub fn close_all() {
     }
 }
 
-fn create(subject: Subject, viewer: Viewer<Box<dyn Source>>, near: HWND) -> Result<()> {
+fn create(subject: Subject, viewer: Viewer<AnySource>, near: HWND, quick: bool) -> Result<HWND> {
     // SAFETY: a null module name returns the running executable's handle.
     let instance = unsafe { GetModuleHandleW(None)? };
     let title = HSTRING::from(format!("{} - Viewer", subject.path().display()));
@@ -183,19 +251,26 @@ fn create(subject: Subject, viewer: Viewer<Box<dyn Source>>, near: HWND) -> Resu
     } else {
         (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT)
     };
+    let bars = WS_VSCROLL | WS_HSCROLL | WS_CLIPCHILDREN;
+    let (style, parent, id, grip) = if quick {
+        let id = HMENU(QUICK_ID as *mut _);
+        (WS_CHILD | bars, Some(near), Some(id), 0)
+    } else {
+        (WS_OVERLAPPEDWINDOW | bars, None, None, SBARS_SIZEGRIP)
+    };
     // SAFETY: the class is registered; strings outlive the calls.
     let (hwnd, status, find_label, find_edit) = unsafe {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             CLASS,
             &title,
-            WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_HSCROLL | WS_CLIPCHILDREN,
+            style,
             x,
             y,
             width,
             height,
-            None,
-            None,
+            parent,
+            id,
             Some(instance.into()),
             None,
         )?;
@@ -215,7 +290,7 @@ fn create(subject: Subject, viewer: Viewer<Box<dyn Source>>, near: HWND) -> Resu
                 None,
             )
         };
-        let status = child(STATUS_CLASS, 0x1000_0000 | SBARS_SIZEGRIP, 1)?;
+        let status = child(STATUS_CLASS, 0x1000_0000 | grip, 1)?;
         let label = child(WC_STATICW, 0, 2)?;
         let _ = SetWindowTextW(label, w!("Find:"));
         let edit = child(WC_EDITW, WS_BORDER.0 | ES_AUTOHSCROLL as u32, 3)?;
@@ -224,7 +299,8 @@ fn create(subject: Subject, viewer: Viewer<Box<dyn Source>>, near: HWND) -> Resu
     };
     let window = Box::new(Window {
         hwnd,
-        subject,
+        subject: RefCell::new(subject),
+        quick,
         viewer: RefCell::new(viewer),
         font: Cell::new(HFONT::default()),
         char_width: Cell::new(8),
@@ -247,6 +323,9 @@ fn create(subject: Subject, viewer: Viewer<Box<dyn Source>>, near: HWND) -> Resu
         window.layout();
     }
     crate::skin::dress(hwnd);
+    if quick {
+        return Ok(hwnd);
+    }
     // SAFETY: shows and focuses the new window of this thread.
     unsafe {
         let _ = ShowWindow(
@@ -259,7 +338,7 @@ fn create(subject: Subject, viewer: Viewer<Box<dyn Source>>, near: HWND) -> Resu
         );
         let _ = SetFocus(Some(hwnd));
     }
-    Ok(())
+    Ok(hwnd)
 }
 
 fn window_of<'a>(hwnd: HWND) -> Option<&'a Window> {
@@ -334,7 +413,23 @@ impl Window {
                 self.paint();
                 Some(LRESULT(0))
             }
-            WM_KEYDOWN => self.on_key(wparam.0 as u16).then_some(LRESULT(0)),
+            WM_KEYDOWN => {
+                (self.on_key(wparam.0 as u16) || self.pass_on(wparam)).then_some(LRESULT(0))
+            }
+            WM_SYSKEYDOWN => self.pass_on(wparam).then_some(LRESULT(0)),
+            WM_LBUTTONDOWN if self.quick => {
+                // SAFETY: focuses this live window.
+                let _ = unsafe { SetFocus(Some(self.hwnd)) };
+                Some(LRESULT(0))
+            }
+            WM_SETFOCUS | WM_KILLFOCUS if self.quick && !self.finding.get() => {
+                self.update_status();
+                None
+            }
+            WM_DPICHANGED_AFTERPARENT => {
+                self.update_font();
+                Some(LRESULT(0))
+            }
             WM_MOUSEWHEEL => {
                 let delta = i32::from((wparam.0 >> 16) as u16 as i16);
                 let rows = (delta.unsigned_abs() as usize * 3).div_ceil(120);
@@ -397,6 +492,53 @@ impl Window {
                 Some(LRESULT(0))
             }
             _ => None,
+        }
+    }
+
+    fn show(&self, loaded: Opened) {
+        let Opened {
+            subject,
+            mut viewer,
+        } = loaded;
+        if let Some(search) = self.search.borrow_mut().take() {
+            search.cancel.store(true, Ordering::Relaxed);
+        }
+        let visible = self.visible();
+        let old = self.subject.replace(subject);
+        let same = !self.is_note() && old.path() == self.subject.borrow().path();
+        let mut now = self.viewer.borrow_mut();
+        viewer.set_wrap(now.wrap());
+        if same {
+            viewer.set_mode(now.mode());
+            viewer.set_encoding(now.encoding());
+            viewer.set_columns(self.columns());
+            viewer.go_to(now.top(), visible);
+        } else {
+            self.hscroll.set(0);
+        }
+        *now = viewer;
+        drop(now);
+        self.set_message("");
+        self.layout();
+    }
+
+    fn is_note(&self) -> bool {
+        matches!(*self.subject.borrow(), Subject::Note(_))
+    }
+
+    /// Gives a key the quick view has no use for to the main window, if it
+    /// means something there. Posted, because it may close this window.
+    fn pass_on(&self, key: WPARAM) -> bool {
+        if !self.quick {
+            return false;
+        }
+        // SAFETY: messages with plain values to the live main window.
+        unsafe {
+            let Ok(main) = GetParent(self.hwnd) else {
+                return false;
+            };
+            let wanted = SendMessageW(main, WM_APP_QUICK_KEY, Some(key), Some(LPARAM(0))).0 != 0;
+            wanted && PostMessageW(Some(main), WM_APP_QUICK_KEY, key, LPARAM(1)).is_ok()
         }
     }
 
@@ -481,6 +623,12 @@ impl Window {
         (self.text_area().1 / self.line_height.get()).max(1) as usize
     }
 
+    /// How many characters stand side by side.
+    fn columns(&self) -> usize {
+        let width = self.text_area().0 - 2 * self.scale(MARGIN);
+        (width / self.char_width.get()).max(8) as usize
+    }
+
     fn layout(&self) {
         let client = self.client();
         // SAFETY: positions child windows of this live window.
@@ -515,16 +663,15 @@ impl Window {
                 true,
             );
         }
-        let columns =
-            ((self.text_area().0 - 2 * self.scale(MARGIN)) / self.char_width.get()).max(8);
+        let columns = self.columns();
         if let Ok(mut viewer) = self.viewer.try_borrow_mut() {
-            viewer.set_columns(columns as usize);
+            viewer.set_columns(columns);
         }
         self.changed();
     }
 
     /// Applies a movement, then refreshes the scroll bars, status and text.
-    fn scroll(&self, change: impl FnOnce(&mut Viewer<Box<dyn Source>>, usize)) {
+    fn scroll(&self, change: impl FnOnce(&mut Viewer<AnySource>, usize)) {
         let visible = self.visible();
         if let Ok(mut viewer) = self.viewer.try_borrow_mut() {
             change(&mut viewer, visible);
@@ -608,13 +755,21 @@ impl Window {
         let info = match (viewer.error(), message.is_empty()) {
             (Some(error), _) => format!("Read error: {error}"),
             (None, false) => message.clone(),
+            (None, true) if self.quick && !self.has_focus() => format!(
+                "{} bytes · Tab to scroll and search here",
+                text::group_digits(viewer.len(), ",")
+            ),
             (None, true) => format!(
                 "{} bytes · H hex · W wrap · E encoding · F7 find",
                 text::group_digits(viewer.len(), ",")
             ),
         };
         drop(viewer);
-        for (part, text) in [(0usize, info), (1, mode), (2, percent)] {
+        let mut parts = [info, mode, percent];
+        if self.is_note() {
+            parts = Default::default();
+        }
+        for (part, text) in parts.into_iter().enumerate() {
             let text = HSTRING::from(text);
             // SAFETY: the status bar copies the text during the call.
             unsafe {
@@ -626,6 +781,11 @@ impl Window {
                 );
             }
         }
+    }
+
+    fn has_focus(&self) -> bool {
+        // SAFETY: asks for the focus of this thread.
+        unsafe { GetFocus() == self.hwnd }
     }
 
     fn set_message(&self, text: impl Into<String>) {
@@ -709,6 +869,11 @@ impl Window {
                 let searching = self.search.borrow().as_ref().map(|s| s.cancel.clone());
                 match searching {
                     Some(cancel) => cancel.store(true, Ordering::Relaxed),
+                    None if self.quick => {
+                        // SAFETY: the main window hands the focus on to the
+                        // active panel.
+                        let _ = unsafe { SetFocus(GetParent(self.hwnd).ok()) };
+                    }
                     None => {
                         // SAFETY: closing is posted, so this window's state
                         // outlives the current message.
@@ -889,7 +1054,7 @@ impl Window {
         });
         self.set_message(format!("Searching for “{text}”… (Esc stops)"));
         self.changed();
-        let subject = self.subject.clone();
+        let subject = self.subject.borrow().clone();
         let target = self.hwnd.0 as usize;
         let spawned = thread::Builder::new()
             .name("viewer-find".into())

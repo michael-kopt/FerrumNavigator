@@ -549,6 +549,10 @@ impl<O: FileOps> FileOps for Extracting<O> {
         self.ops.finish_unpacked(&path, staged, &entry)
     }
 
+    fn flush(&self, path: &Path) -> io::Result<()> {
+        self.ops.flush(path)
+    }
+
     fn archived(&self, path: &Path) -> io::Result<Option<Stamp>> {
         let Some((archive, inside)) = within(path) else {
             return Ok(None);
@@ -1007,7 +1011,7 @@ mod tests {
         assert_eq!(plan.conflicts().count(), 1);
         plan.decide_all(Choice::KeepBoth);
         let report = p.run(&plan, &[]);
-        assert!(report.is_clean(), "{}", report.text());
+        assert!(report.is_clean(), "{}", report.details());
         assert_eq!(
             p.tree("out"),
             "d/in/y.txt= d/none/ d/x (2).txt=x d/x.txt=old top.txt=top"
@@ -1134,7 +1138,11 @@ mod tests {
         let names = ["bad.txt", "good.txt"];
         let plan = p.plan("a.zip", &names, "out", Unpack::No);
         let report = p.run(&plan, &[Answer::Retry, Answer::Skip]);
-        assert!(report.text().contains("checksum"), "{}", report.text());
+        assert!(
+            report.details().contains("checksum"),
+            "{}",
+            report.details()
+        );
         assert!(report.leftovers.is_empty());
         assert_eq!(p.tree("out"), "good.txt=good");
 

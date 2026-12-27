@@ -482,7 +482,7 @@ impl Packer<'_> {
         let shared = self.runner.shared;
         let Some(program) = &self.packing.rar else {
             return Err(io::Error::other(
-                "RAR archives need WinRAR. Set its folder with winrar= in the settings file.",
+                "RAR archives need WinRAR. Set its folder in Options > Settings > Programs.",
             )
             .into());
         };

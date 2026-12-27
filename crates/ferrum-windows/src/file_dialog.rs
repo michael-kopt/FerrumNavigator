@@ -9,7 +9,7 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem,
     SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
-use windows::core::{HSTRING, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 /// Runs the dialog and returns the chosen path.
 ///
@@ -68,16 +68,43 @@ pub fn ask_text_file(owner: HWND, title: &str) -> Option<PathBuf> {
     }
 }
 
-/// `None` when the user cancels. Runs a modal loop: hold no borrows.
-pub fn ask_tab_file(owner: HWND, save: bool) -> Option<PathBuf> {
-    ask(owner, save).ok()
+/// A program to run. `None` when the user cancels, as above.
+pub fn ask_program(owner: HWND, title: &str) -> Option<PathBuf> {
+    let kinds = [COMDLG_FILTERSPEC {
+        pszName: w!("Programs (*.exe)"),
+        pszSpec: w!("*.exe"),
+    }];
+    // SAFETY: as above.
+    unsafe {
+        let dialog: IFileDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM;
+        dialog.SetOptions(options).ok()?;
+        dialog.SetFileTypes(&kinds).ok()?;
+        dialog.SetTitle(&HSTRING::from(title)).ok()?;
+        show(&dialog, owner).ok()
+    }
 }
 
-fn ask(owner: HWND, save: bool) -> Result<PathBuf> {
+/// `None` when the user cancels. Runs a modal loop: hold no borrows.
+pub fn ask_tab_file(owner: HWND, save: bool) -> Option<PathBuf> {
+    let title = if save { "Save tabs" } else { "Load tabs" };
+    ask(owner, save, title, ("Saved tabs", "tabs")).ok()
+}
+
+/// A text file with the names of marked items, as above.
+pub fn ask_marks_file(owner: HWND, save: bool) -> Option<PathBuf> {
+    let title = if save { "Save marks" } else { "Load marks" };
+    ask(owner, save, title, ("Text files", "txt")).ok()
+}
+
+fn ask(owner: HWND, save: bool, title: &str, (kind, ending): (&str, &str)) -> Result<PathBuf> {
+    let name = HSTRING::from(format!("{kind} (*.{ending})"));
+    let pattern = HSTRING::from(format!("*.{ending}"));
     let kinds = [
         COMDLG_FILTERSPEC {
-            pszName: w!("Saved tabs (*.tabs)"),
-            pszSpec: w!("*.tabs"),
+            pszName: PCWSTR(name.as_ptr()),
+            pszSpec: PCWSTR(pattern.as_ptr()),
         },
         COMDLG_FILTERSPEC {
             pszName: w!("All files"),
@@ -94,12 +121,8 @@ fn ask(owner: HWND, save: bool) -> Result<PathBuf> {
         let dialog: IFileDialog = CoCreateInstance(class, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM)?;
         dialog.SetFileTypes(&kinds)?;
-        dialog.SetDefaultExtension(w!("tabs"))?;
-        dialog.SetTitle(if save {
-            w!("Save tabs")
-        } else {
-            w!("Load tabs")
-        })?;
+        dialog.SetDefaultExtension(&HSTRING::from(ending))?;
+        dialog.SetTitle(&HSTRING::from(title))?;
         show(&dialog, owner)
     }
 }

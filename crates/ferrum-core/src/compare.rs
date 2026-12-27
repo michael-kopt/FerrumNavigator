@@ -97,6 +97,8 @@ pub struct Comparison {
     /// What to mark on each side: files that are only there, newer there or
     /// different, and folders that are only there.
     pub marks: [HashSet<PathBuf>; 2],
+    /// The files that are the same on both sides.
+    pub same_paths: [HashSet<PathBuf>; 2],
     pub files_only: [usize; 2],
     pub folders_only: [usize; 2],
     pub newer: [usize; 2],
@@ -289,7 +291,7 @@ pub fn compare(
         } else if options.contents && item.size == other.size && item.size > 0 {
             to_read.push((item, other));
         } else if options.contents && item.size == other.size {
-            result.same += 1;
+            result.count(item, other, Verdict::Same);
         } else {
             result.count(item, other, item.judge(other, options.tolerance));
         }
@@ -321,7 +323,7 @@ pub fn compare(
             return Err(stopped());
         }
         match same {
-            Ok(true) => result.same += 1,
+            Ok(true) => result.count(item, other, Verdict::Same),
             Ok(false) => {
                 let verdict = match item.judge(other, options.tolerance) {
                     Verdict::Same => Verdict::Different,
@@ -349,6 +351,9 @@ impl Comparison {
         let marked: &[usize] = match verdict {
             Verdict::Same => {
                 self.same += 1;
+                for (paths, item) in self.same_paths.iter_mut().zip([left, right]) {
+                    paths.insert(item.path.clone());
+                }
                 &[]
             }
             Verdict::Newer(side) => {

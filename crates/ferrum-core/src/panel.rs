@@ -26,7 +26,7 @@ pub struct TabState {
     pub location: Option<PathBuf>,
     pub focus: Option<OsString>,
     pub marks: HashSet<String>,
-    pub filter: Option<String>,
+    pub filter: Option<Filter>,
     pub sort: Sort,
     /// Set while the panel shows a branch view or search results.
     pub branch: Option<Branch>,
@@ -241,8 +241,8 @@ impl Panel {
         self.cursor
     }
 
-    pub fn filter(&self) -> Option<&str> {
-        self.filter.as_ref().map(Filter::text)
+    pub fn filter(&self) -> Option<&Filter> {
+        self.filter.as_ref()
     }
 
     /// Whether the entries are in an archive and not files that programs
@@ -322,6 +322,14 @@ impl Panel {
         }) = &mut self.branch
         {
             std::sync::Arc::make_mut(found).rename(new_path);
+        }
+        if let Some(filter) = &mut self.filter {
+            let renamed = |key: &String| new_path(Path::new(key));
+            filter.also_show(|keys| {
+                let new = keys.iter().filter_map(renamed);
+                new.map(|path| path.to_string_lossy().to_lowercase())
+                    .collect()
+            });
         }
     }
 
@@ -424,7 +432,7 @@ impl Panel {
     }
 
     /// Sort keys of every marked entry, including those the filter hides.
-    fn marked_keys(&self) -> HashSet<String> {
+    pub fn marked_keys(&self) -> HashSet<String> {
         self.entries
             .iter()
             .zip(&self.marked)
@@ -439,7 +447,7 @@ impl Panel {
             location: self.location.clone(),
             focus: self.cursor_name(),
             marks: self.marked_keys(),
-            filter: self.filter().map(str::to_owned),
+            filter: self.filter.clone(),
             sort: self.sort,
             branch: self.branch.clone(),
         }
@@ -515,7 +523,7 @@ impl Panel {
     pub fn restore(&mut self, state: TabState) -> Option<(RequestId, ViewChange)> {
         let location = state.location?;
         self.sort = state.sort;
-        self.filter = state.filter.as_deref().and_then(Filter::new);
+        self.filter = state.filter;
         self.branch = state.branch;
         Some(self.start_load(location, state.focus, state.marks))
     }
@@ -729,6 +737,9 @@ impl Panel {
                     if old.is_dir() && old.has_size() && self.entries[i].is_dir() {
                         self.entries[i].set_folder_size(old.size());
                     }
+                    if old.is_counting() && self.entries[i].is_dir() {
+                        self.entries[i].set_counting();
+                    }
                     changed += 1;
                 }
                 None => {
@@ -792,9 +803,7 @@ impl Panel {
             .map(|i| i as u32)
             .collect();
         let entries = &self.entries;
-        order.sort_by(|&a, &b| {
-            sort.compare_with(programs, &entries[a as usize], &entries[b as usize])
-        });
+        order.sort_by(|&a, &b| sort.compare_in(programs, entries, a, b));
         self.order = order;
         self.recount();
     }
@@ -818,18 +827,13 @@ impl Panel {
             .filter(|&i| self.visible(i))
             .map(|i| i as u32)
             .collect();
-        fresh.sort_by(|&a, &b| {
-            sort.compare_with(programs, &entries[a as usize], &entries[b as usize])
-        });
+        fresh.sort_by(|&a, &b| sort.compare_in(programs, entries, a, b));
 
         let mut merged = Vec::with_capacity(self.order.len() + fresh.len());
         let (mut i, mut j) = (0, 0);
         while i < self.order.len() && j < fresh.len() {
             let (a, b) = (self.order[i], fresh[j]);
-            if sort
-                .compare_with(programs, &entries[a as usize], &entries[b as usize])
-                .is_le()
-            {
+            if sort.compare_in(programs, entries, a, b).is_le() {
                 merged.push(a);
                 i += 1;
             } else {
@@ -915,14 +919,19 @@ impl Panel {
         self.resort()
     }
 
+    /// The same order the other way round.
+    pub fn reverse_sort(&mut self) -> ViewChange {
+        self.sort.descending = !self.sort.descending;
+        self.resort()
+    }
+
     fn resort(&mut self) -> ViewChange {
         let started = Instant::now();
         let cursor_entry = self.entry_index_at(self.cursor);
         let (sort, programs) = (self.sort, self.programs_first);
         let entries = &self.entries;
-        self.order.sort_by(|&a, &b| {
-            sort.compare_with(programs, &entries[a as usize], &entries[b as usize])
-        });
+        self.order
+            .sort_by(|&a, &b| sort.compare_in(programs, entries, a, b));
         let before = self.cursor;
         if let Some(index) = cursor_entry {
             self.cursor = self.row_of_entry(index).unwrap_or(0);
@@ -944,7 +953,11 @@ impl Panel {
     /// shows everything. The cursor stays on its entry while it is visible,
     /// otherwise it moves to the first entry.
     pub fn set_filter(&mut self, text: &str) -> ViewChange {
-        let filter = Filter::new(text);
+        self.show_only(Filter::new(text))
+    }
+
+    /// As [`Panel::set_filter`], with any filter.
+    pub fn show_only(&mut self, filter: Option<Filter>) -> ViewChange {
         if filter == self.filter {
             return ViewChange::default();
         }
@@ -968,16 +981,58 @@ impl Panel {
 
     /// Marks (or unmarks) every visible entry the mask selects.
     pub fn mark_by_mask(&mut self, mask: &Mask, mark: bool) -> ViewChange {
+        self.mark_where(|entry, marked| {
+            if marked != mark && mask.matches(entry) {
+                mark
+            } else {
+                marked
+            }
+        })
+    }
+
+    /// Marks the files with the extension of the one under the cursor. `None`
+    /// when there is no file.
+    pub fn mark_same_extension(&mut self) -> Option<ViewChange> {
+        let index = self.entry_index_at(self.cursor)?;
+        if self.entries[index].is_dir() {
+            return None;
+        }
+        let extension = self.entries[index].sort_ext().to_owned();
+        Some(self.mark_where(|entry, marked| {
+            marked || (!entry.is_dir() && entry.sort_ext() == extension)
+        }))
+    }
+
+    pub fn unmark_all(&mut self) -> ViewChange {
+        self.mark_where(|_, _| false)
+    }
+
+    /// Marks exactly the visible entries with these keys, see
+    /// [`Panel::marked_keys`].
+    pub fn mark_keys(&mut self, keys: &HashSet<String>) -> ViewChange {
+        self.mark_where(|entry, _| keys.contains(&*entry.key()))
+    }
+
+    /// Sets the mark of every visible entry to what `wanted` makes of it.
+    fn mark_where(&mut self, wanted: impl Fn(&Entry, bool) -> bool) -> ViewChange {
         let mut changed = false;
         for &i in &self.order {
             let i = i as usize;
-            if self.marked[i] != mark && mask.matches(&self.entries[i]) {
+            let mark = wanted(&self.entries[i], self.marked[i]);
+            if self.marked[i] != mark {
                 self.marked[i] = mark;
                 adjust_mark_totals(&mut self.totals, &self.entries[i], mark);
                 changed = true;
             }
         }
         self.bulk_mark_change(changed)
+    }
+
+    /// Has a fixed list of items show this one, too.
+    pub(crate) fn also_show(&mut self, name: &std::ffi::OsStr) {
+        if let Some(filter) = &mut self.filter {
+            filter.also_show(|_| vec![name.to_string_lossy().to_lowercase()]);
+        }
     }
 
     /// Every entry, also those the filter hides.
@@ -1020,35 +1075,12 @@ impl Panel {
     /// Inverts the marks of visible files, and of folders too when
     /// `include_folders` is set (unmarking folders otherwise left marked).
     pub fn invert_marks(&mut self, include_folders: bool) -> ViewChange {
-        let mut changed = false;
-        for &i in &self.order {
-            let i = i as usize;
-            let entry = &self.entries[i];
-            let mark = if entry.is_dir() && !include_folders {
-                false
-            } else {
-                !self.marked[i]
-            };
-            if self.marked[i] != mark {
-                self.marked[i] = mark;
-                adjust_mark_totals(&mut self.totals, entry, mark);
-                changed = true;
-            }
-        }
-        self.bulk_mark_change(changed)
+        self.mark_where(|entry, marked| !marked && (include_folders || !entry.is_dir()))
     }
 
     /// Marks everything shown, folders too.
     pub fn mark_all(&mut self) -> ViewChange {
-        let mut changed = false;
-        for &i in &self.order {
-            let i = i as usize;
-            if !std::mem::replace(&mut self.marked[i], true) {
-                adjust_mark_totals(&mut self.totals, &self.entries[i], true);
-                changed = true;
-            }
-        }
-        self.bulk_mark_change(changed)
+        self.mark_where(|_, _| true)
     }
 
     /// The folder under the cursor, if its size should be added up now that
@@ -1064,6 +1096,15 @@ impl Panel {
             )),
             _ => None,
         }
+    }
+
+    /// The size of a folder is being added up.
+    pub fn count_folder(&mut self, key: &str) -> ViewChange {
+        let found = self.entries.iter().position(|e| e.key() == key);
+        if let Some(index) = found {
+            self.entries[index].set_counting();
+        }
+        self.bulk_mark_change(found.is_some())
     }
 
     /// The size of what is in a folder of the listing `request`.
@@ -1145,7 +1186,8 @@ impl Panel {
         entries.map(|e| location.join(e.path())).collect()
     }
 
-    fn target_entries(&self) -> Vec<&Entry> {
+    /// The entries behind [`Panel::target_names`].
+    pub fn target_entries(&self) -> Vec<&Entry> {
         let mut targets = self.targets();
         let folders: HashSet<PathBuf> = match self.branch {
             Some(_) => targets
@@ -1371,7 +1413,7 @@ mod tests {
         let change = panel.set_filter(".rs");
         assert!(change.layout && change.status);
         assert_eq!(names(&panel), ["..", "lib.rs", "main.rs"]);
-        assert_eq!(panel.filter(), Some(".rs"));
+        assert_eq!(panel.filter().map(Filter::text), Some(".rs"));
         let totals = panel.totals();
         assert_eq!((totals.files, totals.dirs, totals.bytes), (2, 0, 30));
         assert_eq!((totals.marked_files, totals.marked_bytes), (1, 20));
@@ -1467,7 +1509,10 @@ mod tests {
                 .set_folder_size(panel.request() + 1, "docs", 5)
                 .is_empty()
         );
+        let counting = |panel: &Panel| panel.entries.iter().any(Entry::is_counting);
+        assert!(!panel.count_folder("docs").is_empty() && counting(&panel));
         panel.set_folder_size(panel.request(), "docs", 5000);
+        assert!(!counting(&panel));
         assert_eq!(panel.totals().marked_bytes, 5000);
         panel.set_cursor(1);
         assert!(panel.folder_to_size().is_none(), "it loses its mark");
@@ -1597,6 +1642,49 @@ mod tests {
         panel.cursor_home();
         panel.toggle_mark_and_advance(); // on "..": moves only
         assert_eq!(panel.totals().marked_files, 1);
+    }
+
+    #[test]
+    fn marks_by_extension_and_from_a_list() {
+        let entries = vec![
+            dir("d.txt"),
+            file("A.txt", 1),
+            file("b.TXT", 2),
+            file("c", 3),
+        ];
+        let mut panel = loaded("/data", entries);
+        panel.cursor_down(1); // the folder
+        assert!(panel.mark_same_extension().is_none());
+        panel.cursor_down(1);
+        assert!(panel.mark_same_extension().is_some());
+        assert_eq!(
+            panel.marked_keys(),
+            HashSet::from(["a.txt".into(), "b.txt".into()])
+        );
+        let saved = panel.marked_keys();
+        assert!(panel.unmark_all().layout && !panel.unmark_all().layout);
+        panel.mark_all();
+        panel.mark_keys(&saved);
+        assert_eq!(
+            (panel.totals().marked_files, panel.totals().marked_dirs),
+            (2, 0)
+        );
+        panel.show_only(Some(Filter::only(saved)));
+        assert_eq!(names(&panel), ["..", "A.txt", "b.TXT"]);
+        assert_eq!(panel.totals().marked_files, 2);
+    }
+
+    #[test]
+    fn unsorted_keeps_the_order_read_and_reverses() {
+        let entries = vec![file("b", 1), dir("z"), file("a", 2), dir("y")];
+        let mut panel = loaded("/data", entries);
+        panel.set_sort(SortKey::Unsorted);
+        assert_eq!(names(&panel), ["..", "z", "y", "b", "a"]);
+        panel.reverse_sort();
+        assert_eq!(names(&panel), ["..", "y", "z", "a", "b"]);
+        panel.set_sort(SortKey::Name);
+        panel.reverse_sort();
+        assert_eq!(names(&panel), ["..", "z", "y", "b", "a"]);
     }
 
     #[test]

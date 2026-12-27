@@ -10,7 +10,7 @@ use crate::branch::{BranchOptions, Found, Listing, after_rename, relative_to};
 use crate::compare::{Comparison, Listed};
 use crate::loader::{Enumerator, LoadEvent, Loader, Side, Waker, Watcher};
 use crate::location;
-use crate::mask::Mask;
+use crate::mask::{Filter, Mask};
 use crate::panel::{LoadState, OpenAction, Panel, TabState, ViewChange};
 use crate::sort::SortKey;
 
@@ -43,6 +43,12 @@ pub enum Command {
         include_folders: bool,
     },
     MarkAll,
+    UnmarkAll,
+    /// Keeps the marks of the active panel to have them back later, in
+    /// either panel.
+    SaveMarks,
+    RestoreMarks,
+    ReverseSort,
     /// Opens a copy of the active tab next to it.
     NewTab,
     /// Closes the active tab, unless it is the last one.
@@ -167,6 +173,8 @@ pub struct Navigator {
     drive_places: [HashMap<char, PathBuf>; 2],
     active: Side,
     loader: Loader,
+    /// Marks to have back: saved by hand, or those that a job took off.
+    saved_marks: HashSet<String>,
 }
 
 impl Navigator {
@@ -183,6 +191,7 @@ impl Navigator {
             drive_places: Default::default(),
             active: Side::Left,
             loader: Loader::new(enumerator, watcher, waker),
+            saved_marks: HashSet::new(),
         }
     }
 
@@ -626,7 +635,14 @@ impl Navigator {
             if !shown || panel.branch().is_some() {
                 continue;
             }
+            let before = panel.marked_keys();
             let mut change = panel.unmark(done);
+            if !change.is_empty() {
+                self.saved_marks = before;
+            }
+            if let Some(name) = focus {
+                panel.also_show(name);
+            }
             if let Some((path, cursor)) = panel.refresh_action() {
                 let cursor = focus.map(OsStr::to_os_string).or(cursor);
                 let (request, loading) = panel.begin_load(path.clone(), cursor, true);
@@ -669,7 +685,12 @@ impl Navigator {
                     .collect()
             };
             let mut focus = focus.and_then(|name| relative_to(&root, &folder.join(name)));
-            effects.panel(side).merge(panel.unmark(&below(done)));
+            let before = panel.marked_keys();
+            let change = panel.unmark(&below(done));
+            if !change.is_empty() {
+                self.saved_marks = before;
+            }
+            effects.panel(side).merge(change);
             let found = matches!(panel.branch(), Some(Listing::Found(_)));
             let scan_again = !found
                 && added.is_some_and(|added| {
@@ -858,6 +879,70 @@ impl Navigator {
         effects
     }
 
+    /// Any filter for the active panel, or none.
+    pub fn show_only(&mut self, filter: Option<Filter>) -> Effects {
+        let side = self.active;
+        let change = self.panels[side.index()].show_only(filter);
+        let mut effects = Effects::default();
+        effects.panel(side).merge(change);
+        effects
+    }
+
+    /// Drops the filter of the active panel; the one that hides the same
+    /// files in both.
+    pub fn drop_filter(&mut self) -> Effects {
+        let hides_same = |panel: &Panel| panel.filter().is_some_and(Filter::hides_same);
+        let both = hides_same(self.panel(self.active));
+        let mut effects = Effects::default();
+        for side in [Side::Left, Side::Right] {
+            let panel = &mut self.panels[side.index()];
+            if side == self.active || (both && hides_same(panel)) {
+                effects.panel(side).merge(panel.show_only(None));
+            }
+        }
+        effects
+    }
+
+    /// Whether marks are saved, see [`Command::RestoreMarks`].
+    pub fn has_saved_marks(&self) -> bool {
+        !self.saved_marks.is_empty()
+    }
+
+    /// Marks the files with the extension of the one under the cursor.
+    /// `None` when there is no file.
+    pub fn mark_same_extension(&mut self) -> Option<Effects> {
+        let side = self.active;
+        let change = self.panels[side.index()].mark_same_extension()?;
+        let mut effects = Effects::default();
+        effects.panel(side).merge(change);
+        Some(effects)
+    }
+
+    /// Marks what a list names: names or paths below the location, or full
+    /// paths. Anything else loses its mark. Returns also how many of them are
+    /// not shown.
+    pub fn mark_listed(&mut self, lines: &[String]) -> (Effects, usize) {
+        let side = self.active;
+        let panel = &mut self.panels[side.index()];
+        let root = panel.location().map(|at| {
+            let mut root = at.to_string_lossy().to_lowercase();
+            if !root.ends_with(['\\', '/']) {
+                root.push(std::path::MAIN_SEPARATOR);
+            }
+            root
+        });
+        let keys = lines.iter().map(|line| {
+            let line = line.trim_end_matches(['\\', '/']).to_lowercase();
+            let below = root.as_ref().and_then(|root| line.strip_prefix(root));
+            below.map(str::to_owned).unwrap_or(line)
+        });
+        let keys: HashSet<String> = keys.filter(|key| !key.is_empty()).collect();
+        let mut effects = Effects::default();
+        let change = panel.mark_keys(&keys);
+        effects.panel(side).merge(change);
+        (effects, keys.len() - panel.marked_keys().len())
+    }
+
     /// Marks or unmarks the active panel's entries that match `mask`.
     pub fn mark_by_mask(&mut self, mask: &str, mark: bool) -> Effects {
         let side = self.active;
@@ -907,12 +992,14 @@ impl Navigator {
     }
 
     /// Marks what a comparison of `sides` found. Returns also how many
-    /// items the quick filters hide. `None` when the panels do not show the
-    /// same any more.
+    /// items the quick filters hide. With `hide_same` files that are the same
+    /// are hidden instead of what the filters hid. `None` when the panels do
+    /// not show the same any more.
     pub fn mark_compared(
         &mut self,
         sides: [Listed; 2],
         found: &Comparison,
+        hide_same: bool,
     ) -> Option<(Effects, usize)> {
         let now = self.compared().ok()?;
         if !sides.into_iter().zip(now).all(|(a, b)| a.same_as(b)) {
@@ -921,6 +1008,13 @@ impl Navigator {
         let mut effects = Effects::default();
         let mut hidden = 0;
         for side in [Side::Left, Side::Right] {
+            let panel = &mut self.panels[side.index()];
+            if hide_same {
+                let same = found.same_paths[side.index()].iter();
+                let same = same.map(|path| path.to_string_lossy().to_lowercase());
+                let filter = Filter::except_same(same.collect());
+                effects.panel(side).merge(panel.show_only(Some(filter)));
+            }
             let marks = &found.marks[side.index()];
             let (change, more) = self.panels[side.index()].mark_only(marks);
             effects.panel(side).merge(change);
@@ -955,6 +1049,13 @@ impl Navigator {
 
     /// Shows the size of what is in a folder, see
     /// [`Panel::set_folder_size`].
+    pub fn count_folder(&mut self, side: Side, key: &str) -> Effects {
+        let mut effects = Effects::default();
+        let change = self.panels[side.index()].count_folder(key);
+        effects.panel(side).merge(change);
+        effects
+    }
+
     pub fn set_folder_size(&mut self, side: Side, request: u64, key: &str, size: u64) -> Effects {
         let mut effects = Effects::default();
         let change = self.panels[side.index()].set_folder_size(request, key, size);
@@ -991,6 +1092,13 @@ impl Navigator {
                 };
             }
             Command::MarkAll => panel.mark_all(),
+            Command::UnmarkAll => panel.unmark_all(),
+            Command::SaveMarks => {
+                self.saved_marks = panel.marked_keys();
+                ViewChange::default()
+            }
+            Command::RestoreMarks => panel.mark_keys(&self.saved_marks),
+            Command::ReverseSort => panel.reverse_sort(),
             Command::InvertMarks { include_folders } => panel.invert_marks(include_folders),
             Command::HistoryBack(steps) => return self.step_history(side, true, steps),
             Command::HistoryForward(steps) => return self.step_history(side, false, steps),
@@ -1200,14 +1308,20 @@ mod tests {
         assert_eq!(panel.filter(), None);
         assert_eq!(panel.scan().map(|s| s.folders), Some(3));
         // Saved tabs and history know the folder, not the view.
-        assert_eq!(nav.tab_states(Side::Left).0[0].filter.as_deref(), Some("d"));
+        assert_eq!(
+            nav.tab_states(Side::Left).0[0]
+                .filter
+                .as_ref()
+                .map(Filter::text),
+            Some("d")
+        );
         nav.execute(Command::Home);
         nav.execute(Command::Open); // ".." leaves the view
         settle(&mut nav, &rx);
         let panel = nav.panel(Side::Left);
         assert!(panel.branch().is_none());
         assert_eq!(panel.cursor_name(), Some("readme.txt".into()));
-        assert_eq!(panel.filter(), Some("d"));
+        assert_eq!(panel.filter().map(Filter::text), Some("d"));
         assert_eq!(panel.target_names(), ["docs"]);
 
         // A tab keeps its branch view; stopping labels it.
@@ -1459,6 +1573,52 @@ mod tests {
     }
 
     #[test]
+    fn marks_come_back_and_are_taken_from_a_list() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/docs".into(), None);
+        nav.navigate(Side::Right, "/".into(), None);
+        settle(&mut nav, &rx);
+        nav.execute(Command::MarkAll);
+        let all = nav.panel(Side::Left).marked_keys();
+        assert!(all.len() > 1 && !nav.has_saved_marks());
+        nav.refresh_folder(Path::new("/docs"), &["a.txt".into()], None);
+        settle(&mut nav, &rx);
+        assert_eq!(nav.panel(Side::Left).marked_keys().len(), all.len() - 1);
+        nav.execute(Command::RestoreMarks); // as before the job
+        assert_eq!(nav.panel(Side::Left).marked_keys(), all);
+
+        let at = |name: &str| format!("/docs{}{name}", std::path::MAIN_SEPARATOR);
+        let lines = [
+            "A.txt".to_owned(),
+            at("old") + "/",
+            "gone".into(),
+            String::new(),
+        ];
+        let (_, missing) = nav.mark_listed(&lines);
+        assert_eq!(missing, 1);
+        assert_eq!(
+            nav.panel(Side::Left).marked_keys(),
+            HashSet::from(["a.txt".into(), "old".into()])
+        );
+        nav.execute(Command::SaveMarks);
+        nav.execute(Command::UnmarkAll);
+        nav.execute(Command::RestoreMarks);
+        assert_eq!(nav.panel(Side::Left).marked_keys().len(), 2);
+
+        // What hides the same files goes in both panels together.
+        let same = || Some(Filter::except_same(HashSet::from(["a.txt".into()])));
+        nav.show_only(same());
+        nav.execute(Command::SwitchPanel);
+        nav.show_only(same());
+        nav.drop_filter();
+        assert!(
+            [Side::Left, Side::Right]
+                .iter()
+                .all(|&side| nav.panel(side).filter().is_none())
+        );
+    }
+
+    #[test]
     fn tabs_keep_location_cursor_marks_filter_and_history() {
         let (mut nav, rx) = navigator();
         nav.navigate(Side::Left, "/".into(), None);
@@ -1496,7 +1656,7 @@ mod tests {
         settle(&mut nav, &rx);
         let left = nav.panel(Side::Left);
         assert_eq!(left.location(), Some(Path::new("/docs")));
-        assert_eq!(left.filter(), Some("a"));
+        assert_eq!(left.filter().map(Filter::text), Some("a"));
         assert_eq!(left.cursor_name(), Some("a.txt".into()));
         assert_eq!(left.totals().marked_files, 1);
         assert!(left.sort().key == SortKey::Size);
@@ -1680,7 +1840,7 @@ mod tests {
             crate::compare::compare(&sides, options, &crate::StdEnumerator, &go, &mut |_| {})
                 .unwrap();
         nav.set_filter("readme");
-        let (effects, hidden) = nav.mark_compared(sides.clone(), &found).unwrap();
+        let (effects, hidden) = nav.mark_compared(sides.clone(), &found, false).unwrap();
         assert!(effects.panels[0].layout && effects.panels[1].layout);
         assert_eq!(hidden, 1, "docs");
         assert_eq!(nav.panel(Side::Left).target_names(), ["readme.txt"]);
@@ -1690,7 +1850,7 @@ mod tests {
         assert_eq!(nav.panel(Side::Left).marked_rows().count(), 1);
         nav.navigate(Side::Left, "/docs".into(), None);
         settle(&mut nav, &rx);
-        assert!(nav.mark_compared(sides, &found).is_none());
+        assert!(nav.mark_compared(sides, &found, false).is_none());
     }
 
     #[test]

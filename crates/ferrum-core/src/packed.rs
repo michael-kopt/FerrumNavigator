@@ -359,7 +359,7 @@ pub(crate) mod tests {
             let path = temp.0.join(name);
             std::fs::write(&path, bytes).unwrap();
             let report = unpack_all(&temp, "", name, &format!("{name}-out"), &[]);
-            assert!(report.is_clean(), "{name}: {}", report.text());
+            assert!(report.is_clean(), "{name}: {}", report.details());
             let to = temp.0.join(format!("{name}-out"));
             let mut found = Vec::new();
             tree(&to, &to, &mut found);
@@ -436,7 +436,7 @@ pub(crate) mod tests {
             tree(&temp.0.join(&to), &temp.0.join(&to), &mut found);
             println!("{name}: {} items, clean {}", found.len(), report.is_clean());
             if !report.is_clean() {
-                println!("  {}", report.text().replace('\n', "\n  "));
+                println!("  {}", report.details().replace('\n', "\n  "));
             }
             count += 1;
         }

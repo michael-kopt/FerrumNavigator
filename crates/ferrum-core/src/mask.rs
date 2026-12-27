@@ -10,7 +10,11 @@
 //!
 //! Matching is case-insensitive.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use crate::entry::Entry;
+use crate::icon_kind::is_runnable;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pattern {
@@ -99,12 +103,24 @@ impl Mask {
     }
 }
 
-/// What the quick filter shows: names containing the text, or matching it
-/// as a mask when it has wildcards. Applies to files and folders alike.
+/// Which entries a panel shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Filter {
     text: String,
-    pattern: Vec<char>,
+    kind: Kind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
+    /// The quick filter: names containing the text, or matching it as a mask
+    /// when it has wildcards. Applies to files and folders alike.
+    Names(Vec<char>),
+    /// Folders, and files that can be run.
+    Programs,
+    /// Those with these keys ([`Entry::key`]).
+    Only(Arc<HashSet<String>>),
+    /// All but those.
+    Except(Arc<HashSet<String>>),
 }
 
 impl Filter {
@@ -121,17 +137,71 @@ impl Filter {
         };
         Some(Self {
             text: text.to_owned(),
-            pattern: pattern.chars().collect(),
+            kind: Kind::Names(pattern.chars().collect()),
         })
     }
 
+    pub fn programs() -> Self {
+        Self {
+            text: "Only programs".to_owned(),
+            kind: Kind::Programs,
+        }
+    }
+
+    pub fn only(keys: HashSet<String>) -> Self {
+        Self {
+            text: "Only what was marked".to_owned(),
+            kind: Kind::Only(Arc::new(keys)),
+        }
+    }
+
+    /// Hides what a comparison found to be the same.
+    pub fn except_same(keys: HashSet<String>) -> Self {
+        Self {
+            text: "The same files are hidden".to_owned(),
+            kind: Kind::Except(Arc::new(keys)),
+        }
+    }
+
+    /// What was typed, or in words what it shows.
     pub fn text(&self) -> &str {
         &self.text
     }
 
+    pub fn is_typed(&self) -> bool {
+        matches!(self.kind, Kind::Names(_))
+    }
+
+    pub fn is_programs(&self) -> bool {
+        self.kind == Kind::Programs
+    }
+
+    pub fn hides_same(&self) -> bool {
+        matches!(self.kind, Kind::Except(_))
+    }
+
+    /// Lets more items through a fixed list, such as one with a new name.
+    pub(crate) fn also_show(&mut self, new: impl Fn(&HashSet<String>) -> Vec<String>) {
+        if let Kind::Only(keys) = &mut self.kind {
+            let new = new(keys);
+            Arc::make_mut(keys).extend(new);
+        }
+    }
+
+    pub fn is_only(&self) -> bool {
+        matches!(self.kind, Kind::Only(_))
+    }
+
     pub fn matches(&self, entry: &Entry) -> bool {
-        let name: Vec<char> = entry.sort_key().chars().collect();
-        wildcard(&self.pattern, &name)
+        match &self.kind {
+            Kind::Names(pattern) => {
+                let name: Vec<char> = entry.sort_key().chars().collect();
+                wildcard(pattern, &name)
+            }
+            Kind::Programs => entry.is_dir() || is_runnable(entry.sort_ext()),
+            Kind::Only(keys) => keys.contains(&*entry.key()),
+            Kind::Except(keys) => !keys.contains(&*entry.key()),
+        }
     }
 }
 
@@ -183,6 +253,27 @@ mod tests {
         assert!(w("*", ""));
         assert!(!w("", "x"));
         assert!(w("*.tar.gz", "backup.tar.gz"));
+    }
+
+    #[test]
+    fn filters_show_programs_or_a_fixed_list() {
+        use crate::entry::{Attributes, EntryKind};
+        let entry =
+            |name: &str, kind| Entry::new(name.into(), kind, 0, None, Attributes::default());
+        let all = [
+            entry("Tools", EntryKind::Directory),
+            entry("Run.EXE", EntryKind::File),
+            entry("a.txt", EntryKind::File),
+        ];
+        let shown = |filter: &Filter| all.each_ref().map(|entry| filter.matches(entry));
+        assert_eq!(shown(&Filter::programs()), [true, true, false]);
+        let keys = || HashSet::from(["a.txt".to_owned()]);
+        let mut only = Filter::only(keys());
+        assert_eq!(shown(&only), [false, false, true]);
+        only.also_show(|_| vec!["run.exe".to_owned()]);
+        assert_eq!(shown(&only), [false, true, true]);
+        assert_eq!(shown(&Filter::except_same(keys())), [true, true, false]);
+        assert!(!only.is_typed() && Filter::new("a").unwrap().is_typed());
     }
 
     #[test]

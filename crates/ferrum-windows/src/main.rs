@@ -9,6 +9,7 @@ mod app;
 #[cfg(windows)]
 mod background;
 mod chrome;
+mod clipboard;
 #[cfg(windows)]
 mod copy_ops;
 mod dark;
@@ -29,11 +30,16 @@ mod glyphs;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]
+mod menu_bar;
+#[cfg(windows)]
 mod meter;
 mod multi_rename;
+mod new_folder;
 #[cfg(windows)]
 mod panel_view;
 mod probe;
+#[cfg(windows)]
+mod settings_window;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]

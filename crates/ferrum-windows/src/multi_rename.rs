@@ -49,9 +49,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CB_SETEDITSEL, CB_SHOWDROPDOWN, CBN_EDITCHANGE, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN,
     CBS_DROPDOWNLIST, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE,
     ES_AUTOHSCROLL, ES_NUMBER, GWLP_USERDATA, GetClientRect, GetDlgItem, GetWindowLongPtrW,
-    GetWindowRect, HMENU, IDC_ARROW, IDOK, IsChild, IsDialogMessageW, IsIconic, KillTimer,
-    LoadCursorW, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MSG, MessageBoxW,
-    MoveWindow, NONCLIENTMETRICSW, PostMessageW, RegisterClassExW, SPI_GETNONCLIENTMETRICS,
+    GetWindowRect, HMENU, IDC_ARROW, IsChild, IsDialogMessageW, IsIconic, KillTimer, LoadCursorW,
+    MSG, MoveWindow, NONCLIENTMETRICSW, PostMessageW, RegisterClassExW, SPI_GETNONCLIENTMETRICS,
     SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_KEYDOWN,
@@ -215,7 +214,7 @@ const CASES: [&str; 6] = [
 ];
 
 /// The menu of the button "+": what it inserts, and what that is.
-const OTHERS: [(&str, &str); 16] = [
+pub const OTHERS: [(&str, &str); 16] = [
     ("[P]", "Parent folder"),
     ("[G]", "Grandparent folder"),
     ("[A]", "Name with extension"),
@@ -252,7 +251,7 @@ const RANGES: [(Field, &str); 5] = [
     (Field::Extension, "Extension"),
 ];
 
-const CLOCK: Clock = Clock {
+pub const CLOCK: Clock = Clock {
     parts: &format::to_clock,
     date: &format::short_date,
     time: &format::short_time,
@@ -1238,17 +1237,9 @@ impl Window {
         let question = "The new names are in your editor, one on each line.\n\nChange them, save \
                         the file, and then press OK here to use them. Keep the number and the \
                         order of the lines.";
-        // SAFETY: a modal message box owned by this window.
-        let answer = unsafe {
-            MessageBoxW(
-                Some(self.hwnd),
-                &HSTRING::from(question),
-                w!("Multi-rename"),
-                MB_OKCANCEL | MB_ICONINFORMATION,
-            )
-        };
+        let go_on = dialogs::proceed(self.hwnd, "Multi-rename", question);
         // Meanwhile the window may have been closed with the main window.
-        if OPEN.get() == Some(self.hwnd) && answer == IDOK {
+        if OPEN.get() == Some(self.hwnd) && go_on {
             self.load_names(&path);
         }
         // It was made here, for this only.
@@ -1515,15 +1506,7 @@ impl Window {
     }
 
     fn warn(&self, message: &str) {
-        // SAFETY: a modal message box owned by this window.
-        unsafe {
-            MessageBoxW(
-                Some(self.hwnd),
-                &HSTRING::from(message),
-                w!("Multi-rename"),
-                MB_OK | MB_ICONWARNING,
-            );
-        }
+        dialogs::warn(self.hwnd, "Multi-rename", message);
     }
 
     fn scale(&self, value: i32) -> i32 {

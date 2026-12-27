@@ -204,12 +204,16 @@ impl Plan {
             let side = usize::from(!delete.target.starts_with(&self.roots[0]));
             let parent = delete.target.parent().unwrap_or(&self.roots[side]);
             match folders[side].check(parent) {
-                Ok(true) => ready.steps.steps.push(Step::Recycle {
-                    target: delete.target.clone(),
-                    kind: delete.kind,
-                    stamp: delete.stamp,
-                    inside: delete.inside.clone(),
-                }),
+                Ok(true) => {
+                    let step = Step::Recycle {
+                        target: delete.target.clone(),
+                        kind: delete.kind,
+                        stamp: delete.stamp,
+                        inside: delete.inside.clone(),
+                    };
+                    ready.steps.totals.recycled += step.items();
+                    ready.steps.steps.push(step);
+                }
                 // Gone, and the item with it.
                 Ok(false) => {}
                 Err(why) => ready.left_out.push((delete.target.clone(), why)),
@@ -451,8 +455,9 @@ mod tests {
             steps.steps.last(),
             Some(Step::Recycle { inside, .. }) if inside.len() == 3
         ));
+        assert_eq!(steps.totals.items(), 8);
         let report = temp.run(&plan, &[]);
-        assert!(report.is_clean(), "{}", report.text());
+        assert!(report.is_clean(), "{}", report.details());
         assert_eq!((report.done.files, report.done.recycled), (3, 5));
         assert_eq!(temp.tree("l"), temp.tree("r"));
         assert!(temp.plan(&temp.rows(Mode::Mirror(1))).is_empty());
@@ -487,7 +492,7 @@ mod tests {
             failed(&report),
             ["fresh", "newer", "older", "gone", "extra"]
         );
-        assert!(report.text().contains("late"), "{}", report.text());
+        assert!(report.details().contains("late"), "{}", report.details());
         assert_eq!(temp.read("r/newer").as_deref(), Some("old"));
         assert_eq!(temp.read("r/older").as_deref(), Some("mine"));
         assert_eq!(temp.read("r/fresh").as_deref(), Some("theirs"));

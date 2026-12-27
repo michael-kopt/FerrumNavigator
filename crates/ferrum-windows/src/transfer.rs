@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ferrum_core::archive;
@@ -65,17 +65,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CBS_DROPDOWN, CBS_DROPDOWNLIST, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, FLASHW_ALL, FLASHW_TIMERNOFG,
     FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetForegroundWindow,
-    GetParent, GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IDYES, IsChild,
-    IsDialogMessageW, IsWindowVisible, LoadCursorW, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_YESNO,
-    MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW,
-    RegisterClassExW, SC_MINIMIZE, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOW, SW_SHOWNA,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY,
-    WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_GROUP, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VSCROLL,
+    GetParent, GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IsChild, IsDialogMessageW,
+    IsWindowVisible, LoadCursorW, MF_SEPARATOR, MF_STRING, MSG, MoveWindow, NONCLIENTMETRICSW,
+    PostMessageW, RegisterClassExW, SC_MINIMIZE, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOW,
+    SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_GROUP,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -149,6 +148,7 @@ const ID_OVERWRITE: u16 = 110;
 const ID_OLDER: u16 = 111;
 const ID_SKIP: u16 = 112;
 const ID_BOTH: u16 = 113;
+const ID_OVERWRITE_ALL: u16 = 115;
 const ID_BAR: u16 = 120;
 const ID_DETAIL: u16 = 121;
 const ID_REPORT: u16 = 122;
@@ -332,7 +332,7 @@ pub const INCOMPLETE: &str = "\n\nThis list is incomplete. Only the files listed
                               moment are included.";
 
 /// Where running jobs keep their records.
-static JOURNALS: OnceLock<PathBuf> = OnceLock::new();
+static JOURNALS: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 thread_local! {
     static OPEN: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
@@ -411,6 +411,8 @@ struct Transfer {
     /// Folders left out because they cannot be read.
     unread: RefCell<String>,
     meter: RefCell<Meter>,
+    /// The report is short enough to be shown without its field.
+    brief: Cell<bool>,
     share: Cell<f64>,
     /// The review offers to keep paths.
     same_names: Cell<bool>,
@@ -421,6 +423,8 @@ struct Transfer {
     guard: Cell<Option<Instant>>,
     /// This window disabled the main window.
     modal: Cell<bool>,
+    /// Where the program put the window.
+    placed: Cell<(i32, i32)>,
     font: Cell<HFONT>,
     last_focus: Cell<Option<HWND>>,
     controls: Vec<(u16, HWND)>,
@@ -450,7 +454,7 @@ pub fn register_class() -> Result<()> {
 /// Sets where jobs keep their records, and looks there, on a thread, for
 /// jobs that a crash cut short. Any are posted to `main`.
 pub fn find_interrupted(main: HWND, dir: PathBuf) {
-    let _ = JOURNALS.set(dir.clone());
+    *JOURNALS.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
     let target = main.0 as usize;
     // Without the thread the records stay for the next start.
     let _ = std::thread::Builder::new()
@@ -479,7 +483,7 @@ pub fn find_interrupted(main: HWND, dir: PathBuf) {
 
 /// Where running jobs keep their records.
 pub fn records() -> Option<PathBuf> {
-    JOURNALS.get().cloned()
+    JOURNALS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The question about an interrupted job's temporary files; empty when it
@@ -772,6 +776,7 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
             ),
             (ID_LIST, WC_LISTVIEWW, w!(""), list | WS_GROUP.0),
             (ID_OVERWRITE, WC_BUTTONW, w!("&Overwrite"), tab),
+            (ID_OVERWRITE_ALL, WC_BUTTONW, w!("Overwrite &all"), tab),
             (ID_OLDER, WC_BUTTONW, w!("Overwrite ol&der"), tab),
             (ID_SKIP, WC_BUTTONW, w!("&Skip"), tab),
             (ID_BOTH, WC_BUTTONW, w!("&Keep both"), tab),
@@ -909,6 +914,7 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
         apart: Cell::new(false),
         unread: RefCell::default(),
         meter: RefCell::default(),
+        brief: Cell::new(false),
         share: Cell::new(0.0),
         same_names: Cell::new(false),
         mailbox: Arc::default(),
@@ -916,6 +922,7 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
         since: Cell::new(Instant::now()),
         guard: Cell::new(None),
         modal: Cell::new(false),
+        placed: Cell::default(),
         font: Cell::new(HFONT::default()),
         last_focus: Cell::new(None),
         controls,
@@ -1133,6 +1140,7 @@ impl Transfer {
                 self.copy.borrow_mut().advanced = self.checked(ID_ADVANCED);
                 self.save_choices();
                 self.layout(Page::Ask);
+                self.stay_on_screen();
             }
             (Page::Ask, ID_SAVE) => {
                 self.remember_options();
@@ -1151,11 +1159,16 @@ impl Transfer {
             (Page::Progress, ID_BACKGROUND) => self.to_background(),
             // Accepted already; the plan is on its way.
             (Page::Review, ID_OK) => self.proceed(),
-            (Page::Review, ID_OVERWRITE) => self.choose(Choice::Overwrite),
-            (Page::Review, ID_OLDER) => self.choose(Choice::OverwriteOlder),
-            (Page::Review, ID_SKIP) => self.choose(Choice::Skip),
+            (Page::Review, ID_OVERWRITE) => self.choose(Choice::Overwrite, false),
+            (Page::Review, ID_OVERWRITE_ALL) => {
+                self.choose(Choice::Overwrite, true);
+                // Unless there is something that cannot be overwritten.
+                self.proceed();
+            }
+            (Page::Review, ID_OLDER) => self.choose(Choice::OverwriteOlder, false),
+            (Page::Review, ID_SKIP) => self.choose(Choice::Skip, false),
             (Page::Review, ID_USE_PATHS) => self.use_paths(),
-            (Page::Review, ID_BOTH) => self.choose(Choice::KeepBoth),
+            (Page::Review, ID_BOTH) => self.choose(Choice::KeepBoth, false),
             // Enter: Retry is the default.
             (Page::Question, ID_RETRY | ID_OK) => self.answer(Answer::Retry),
             (Page::Question, ID_PASS) => self.answer(Answer::Skip),
@@ -1329,8 +1342,8 @@ impl Transfer {
             if !self.can_use(format) {
                 return Some(Err(match format {
                     Format::Rar => {
-                        "RAR archives need WinRAR. Set its folder with winrar= in the \
-                                    settings file, or choose another packer."
+                        "RAR archives need WinRAR. Set its folder in Options > Settings > \
+                         Programs, or choose another packer."
                     }
                     _ => "A .gz file holds one file. Choose TGZ for several files or for folders.",
                 }
@@ -1555,34 +1568,18 @@ impl Transfer {
     }
 
     fn warn(&self, message: &str) {
-        // SAFETY: owner and strings are valid for the call.
-        unsafe {
-            MessageBoxW(
-                Some(self.hwnd),
-                &HSTRING::from(message),
-                &HSTRING::from(ferrum_core::APP_NAME),
-                MB_OK | MB_ICONWARNING,
-            );
-        }
+        crate::dialogs::warn(self.hwnd, ferrum_core::APP_NAME, message);
     }
 
     /// Asks a question whose safe answer is no.
     fn ask(&self, question: &str) -> bool {
-        // SAFETY: a live window of this thread; owner and strings are valid
-        // for the call.
-        unsafe {
-            let owner = if IsWindowVisible(self.hwnd).as_bool() {
-                self.hwnd
-            } else {
-                self.owner
-            };
-            MessageBoxW(
-                Some(owner),
-                &HSTRING::from(question),
-                &HSTRING::from(ferrum_core::APP_NAME),
-                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-            ) == IDYES
-        }
+        // SAFETY: reads the state of a live window of this thread.
+        let owner = if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            self.hwnd
+        } else {
+            self.owner
+        };
+        crate::dialogs::ask(owner, ferrum_core::APP_NAME, question, true)
     }
 
     /// One more transfer for each further folder marked in the other
@@ -1793,7 +1790,7 @@ impl Transfer {
             conflicts,
         });
         self.send(ID_LIST, LVM_SETITEMCOUNT, count, 0);
-        for id in [ID_OVERWRITE, ID_OLDER] {
+        for id in [ID_OVERWRITE, ID_OVERWRITE_ALL, ID_OLDER] {
             enable(self.control(id), overwrite);
         }
         enable(self.control(ID_OK), count == 0);
@@ -1801,20 +1798,23 @@ impl Transfer {
         self.show(Page::Review);
     }
 
-    /// Applies a decision to the selected rows, or to all.
-    fn choose(&self, choice: Choice) {
+    /// Applies a decision to the selected rows, or to `all`; also to all
+    /// when none is selected.
+    fn choose(&self, choice: Choice, all: bool) {
         let mut rows = Vec::new();
         let mut row = -1isize;
-        loop {
-            row = self.send(
-                ID_LIST,
-                LVM_GETNEXTITEM,
-                row as usize,
-                LVNI_SELECTED as isize,
-            );
-            match usize::try_from(row) {
-                Ok(index) => rows.push(index),
-                Err(_) => break,
+        if !all {
+            loop {
+                row = self.send(
+                    ID_LIST,
+                    LVM_GETNEXTITEM,
+                    row as usize,
+                    LVNI_SELECTED as isize,
+                );
+                match usize::try_from(row) {
+                    Ok(index) => rows.push(index),
+                    Err(_) => break,
+                }
             }
         }
         let done = {
@@ -1889,8 +1889,8 @@ impl Transfer {
             let target = self.hwnd.0 as usize;
             let waker: Waker = Arc::new(move || post(target, WM_APP_JOB));
             let into = self.into.borrow().clone();
-            let record = JOURNALS.get().map(|dir| Record {
-                dir: dir.clone(),
+            let record = records().map(|dir| Record {
+                dir,
                 task: match into {
                     Some(_) => journal::Task::Pack,
                     None if self.sync => journal::Task::Sync,
@@ -1943,12 +1943,12 @@ impl Transfer {
     }
 
     fn on_job(&self) {
-        let (question, report) = match &*self.phase.borrow() {
-            Phase::Running(job) => (job.question(), job.report()),
+        let (question, report, total) = match &*self.phase.borrow() {
+            Phase::Running(job) => (job.question(), job.report(), job.totals().items()),
             _ => return,
         };
         if let Some(report) = report {
-            self.finished(&report);
+            self.finished(&report, total);
         } else if let Some(failure) = question {
             self.question(&failure);
         }
@@ -1976,7 +1976,7 @@ impl Transfer {
         self.show(Page::Progress);
     }
 
-    fn finished(&self, report: &Report) {
+    fn finished(&self, report: &Report, total: u64) {
         let unread = self.unread.take();
         let clean = report.failed.is_empty()
             && report.kept.is_empty()
@@ -2006,7 +2006,18 @@ impl Transfer {
             self.phase.replace(Phase::Report);
             self.close();
         } else {
-            let mut text = report.text();
+            let words = match self.sources.operation {
+                _ if self.sync => ["change", "changes", "made"],
+                _ if self.sources.whole() => ["item", "items", "unpacked"],
+                _ if self.sources.packs() => ["item", "items", "packed"],
+                Operation::Copy => ["item", "items", "copied"],
+                Operation::Move => ["item", "items", "moved"],
+            };
+            let mut text = report.summary(total, words);
+            let details = report.details();
+            if !details.is_empty() {
+                text.push_str(&format!("\n\n{details}"));
+            }
             if !unread.is_empty() {
                 text.push_str(&format!("\n\nLeft out, not readable:{unread}"));
             }
@@ -2030,6 +2041,9 @@ impl Transfer {
 
     fn report(&self, text: &str) {
         self.phase.replace(Phase::Report);
+        // Lists of files need a field that scrolls, a sentence does not.
+        self.brief.set(!text.contains("\n    "));
+        set_text(self.control(ID_LABEL), text);
         set_text(self.control(ID_REPORT), &text.replace('\n', "\r\n"));
         enable(self.control(ID_OK), true);
         self.show(Page::Report);
@@ -2451,7 +2465,8 @@ impl Transfer {
         }
         enable(self.control(ID_CANCEL), true);
         self.layout(page);
-        if !visible {
+        // Where the user put it, it stays.
+        if !visible || self.placed.get() == self.corner() {
             self.center();
         }
         let first = match page {
@@ -2648,7 +2663,12 @@ impl Transfer {
     /// Places the page's controls, hides the others and fits the window.
     fn layout(&self, page: Page) {
         let s = |v| self.scale(v);
-        let width = s(if page == Page::Review { 740 } else { 540 });
+        let brief = page == Page::Report && self.brief.get();
+        let width = s(match page {
+            Page::Review => 740,
+            _ if brief => 380,
+            _ => 540,
+        });
         let (margin, gap, row) = (s(12), s(8), s(25));
         let inner = width - 2 * margin;
         let mut placed: Vec<(u16, [i32; 4])> = Vec::new();
@@ -2657,7 +2677,7 @@ impl Transfer {
             placed.push((id, [margin, *y, inner, height]));
             *y += height + gap;
         };
-        if !matches!(page, Page::Report | Page::Progress) {
+        if brief || !matches!(page, Page::Report | Page::Progress) {
             let height = self.label_height(inner).clamp(s(16), s(360));
             full(ID_LABEL, height, &mut y);
         }
@@ -2666,7 +2686,7 @@ impl Transfer {
             Page::Review if self.send(ID_LIST, LVM_GETITEMCOUNT, 0, 0) > 0 => {
                 full(ID_LIST, s(260), &mut y);
                 let mut x = margin;
-                for id in [ID_OVERWRITE, ID_OLDER, ID_SKIP, ID_BOTH] {
+                for id in [ID_OVERWRITE, ID_OVERWRITE_ALL, ID_OLDER, ID_SKIP, ID_BOTH] {
                     placed.push((id, [x, y, s(120), row]));
                     x += s(120) + gap;
                 }
@@ -2688,7 +2708,12 @@ impl Transfer {
                 placed.push((ID_BYTES, [margin + s(120), y, bytes, line]));
                 y += line;
             }
-            Page::Report => full(ID_REPORT, s(240), &mut y),
+            Page::Report if !brief => {
+                // As high as its text, within limits; with room for the edges
+                // and the scroll bar.
+                let height = self.label_height(inner - s(30)) + s(16);
+                full(ID_REPORT, height.clamp(s(80), s(240)), &mut y);
+            }
             _ => {}
         }
         if page != Page::Ask {
@@ -2867,7 +2892,7 @@ impl Transfer {
         *y += s(4);
     }
 
-    /// Over the middle of its owner; further ones beside each other.
+    /// In the middle of the screen; further ones beside each other.
     fn center(&self) {
         let others = each(|t| {
             // SAFETY: reads the state of a live window.
@@ -2875,22 +2900,44 @@ impl Transfer {
             shown && t.hwnd != self.hwnd
         });
         let step = others.into_iter().filter(|&shown| shown).count() as i32 * self.scale(28);
-        let (mut near, mut own) = (RECT::default(), RECT::default());
-        // SAFETY: out-parameters for live windows of this thread.
-        unsafe {
-            let _ = GetWindowRect(self.owner, &mut near);
-            let _ = GetWindowRect(self.hwnd, &mut own);
-            let x = near.left + (near.right - near.left - (own.right - own.left)) / 2 + step;
-            let y = near.top + (near.bottom - near.top - (own.bottom - own.top)) / 3 + step;
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                x.max(near.left),
-                y.max(near.top),
-                own.right - own.left,
-                own.bottom - own.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+        let own = self.place();
+        let (width, height) = (own.right - own.left, own.bottom - own.top);
+        crate::dialogs::center(self.hwnd, self.owner, width, height);
+        if step > 0 {
+            let own = self.place();
+            self.move_to(own.left + step, own.top + step);
+        }
+        self.placed.set(self.corner());
+    }
+
+    fn place(&self) -> RECT {
+        let mut own = RECT::default();
+        // SAFETY: an out-parameter for a live window.
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut own) };
+        own
+    }
+
+    fn corner(&self) -> (i32, i32) {
+        let own = self.place();
+        (own.left, own.top)
+    }
+
+    fn move_to(&self, x: i32, y: i32) {
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        // SAFETY: moves this live window.
+        let _ = unsafe { SetWindowPos(self.hwnd, None, x, y, 0, 0, flags) };
+    }
+
+    /// Moves it up when it has grown over the end of the screen.
+    fn stay_on_screen(&self) {
+        let (own, area) = (self.place(), crate::dialogs::work_area(self.hwnd));
+        if own.bottom > area.bottom {
+            let up = (own.top + area.bottom - own.bottom).max(area.top);
+            let moved = self.placed.get() != (own.left, own.top);
+            self.move_to(own.left, up);
+            if !moved {
+                self.placed.set((own.left, up));
+            }
         }
     }
 }

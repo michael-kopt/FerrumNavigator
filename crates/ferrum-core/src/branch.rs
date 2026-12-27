@@ -161,34 +161,57 @@ pub(crate) fn after_rename(path: &Path, from: &Path, to: &Path) -> Option<PathBu
     })
 }
 
-/// Adds up the sizes of all files in a folder. Links are not entered, and
-/// what cannot be read counts as empty. `None` when stopped.
-pub fn folder_size(
+/// What is in a folder, on all levels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Contents {
+    pub bytes: u64,
+    /// The same with every file rounded up to whole clusters of the drive.
+    pub on_disk: u64,
+    pub files: u64,
+    pub folders: u64,
+    /// Folders that could not be read.
+    pub unreadable: u64,
+}
+
+/// Counts what is in a folder. Links in it are not entered, and what cannot
+/// be read counts as empty. `go_on` gets the numbers so far after each item;
+/// when it returns `false` that stops it, with `None`.
+pub fn contents(
     enumerator: &dyn Enumerator,
     folder: &Path,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Option<u64> {
-    let mut size = 0u64;
+    cluster: u64,
+    go_on: &mut dyn FnMut(&Contents) -> bool,
+) -> Option<Contents> {
+    let cluster = cluster.max(1);
+    let mut found = Contents::default();
     let mut open = vec![folder.to_path_buf()];
-    let stopped = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let mut stopped = false;
     while let Some(folder) = open.pop() {
-        let _ = enumerator.enumerate(&folder, &mut |entry| {
-            if !entry.is_dir() {
-                size = size.saturating_add(entry.size());
-            } else if !entry.attributes().reparse_point {
-                open.push(folder.join(entry.name()));
+        let read = enumerator.enumerate(&folder, &mut |entry| {
+            if entry.is_dir() {
+                found.folders += 1;
+                if !entry.attributes().reparse_point {
+                    open.push(folder.join(entry.name()));
+                }
+            } else {
+                let used = entry.size().div_ceil(cluster).saturating_mul(cluster);
+                found.files += 1;
+                found.bytes = found.bytes.saturating_add(entry.size());
+                found.on_disk = found.on_disk.saturating_add(used);
             }
-            if stopped() {
+            stopped = !go_on(&found);
+            if stopped {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
             }
         });
-        if stopped() {
+        found.unreadable += u64::from(read.is_err());
+        if stopped || !go_on(&found) {
             return None;
         }
     }
-    Some(size)
+    Some(found)
 }
 
 /// Looks single paths up, sharing the folder between neighbours.
@@ -459,6 +482,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(found, 1);
+        let counted = contents(&Denies, &t.0, 4096, &mut |_| true).unwrap();
+        assert_eq!((counted.files, counted.folders), (2, 2));
+        assert_eq!((counted.bytes, counted.unreadable), (7, 1));
+        assert_eq!(counted.on_disk, 8192);
+        assert_eq!(contents(&Denies, &t.0, 0, &mut |_| false), None);
         assert!(
             walk(&StdEnumerator, &t.0.join("none"), &options, &mut |_| {
                 ControlFlow::Continue(())

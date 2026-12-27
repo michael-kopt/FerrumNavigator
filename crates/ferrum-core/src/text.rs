@@ -1,7 +1,7 @@
 //! Display text shared by every frontend. Locale-specific separators are
 //! passed in by the frontend.
 
-use crate::branch::{Listing, Scan};
+use crate::branch::{Contents, Listing, Scan};
 use crate::panel::{LoadState, Totals};
 
 /// Groups digits: `group_digits(1234567, ",")` is `1,234,567`.
@@ -148,9 +148,70 @@ fn summary(totals: &Totals, folders: bool, separator: &str) -> String {
     }
 }
 
+/// How much space a folder takes, in the words of the quick view. `drive`:
+/// whether what it uses there is known.
+pub fn space(found: &Contents, drive: bool, separator: &str) -> String {
+    let digits = |value| group_digits(value, separator);
+    let noun = |count: u64, one, many| {
+        let noun = if count == 1 { one } else { many };
+        format!("{} {noun}", digits(count))
+    };
+    let mut text = format!(
+        "Total space occupied:\n{} in {}, in {}",
+        noun(found.bytes, "byte", "bytes"),
+        noun(found.files, "file", "files"),
+        noun(found.folders, "folder", "folders")
+    );
+    let units: Vec<String> = [(10, "k"), (20, "M"), (30, "G"), (40, "T")]
+        .into_iter()
+        .map(|(shift, unit)| (found.bytes >> shift, unit))
+        .filter(|(value, _)| *value > 0)
+        .map(|(value, unit)| format!("{}{unit}", digits(value)))
+        .collect();
+    if !units.is_empty() {
+        text.push_str(&format!("\n(= {})", units.join(", ")));
+    }
+    if drive {
+        text.push_str(&format!(
+            "\n\nActual space used (considering cluster size) on the drive:\n{}",
+            noun(found.on_disk, "byte", "bytes")
+        ));
+    }
+    if found.unreadable > 0 {
+        text.push_str(&format!(
+            "\n\n{} could not be read.",
+            noun(found.unreadable, "folder", "folders")
+        ));
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_space_of_a_folder_is_told_in_all_units() {
+        let mut found = Contents {
+            bytes: 7_667_168_515,
+            on_disk: 7_667_236_864,
+            files: 25,
+            folders: 9,
+            unreadable: 0,
+        };
+        assert_eq!(
+            space(&found, true, ","),
+            "Total space occupied:\n7,667,168,515 bytes in 25 files, in 9 folders\n\
+             (= 7,487,469k, 7,311M, 7G)\n\n\
+             Actual space used (considering cluster size) on the drive:\n7,667,236,864 bytes"
+        );
+        (found.bytes, found.files, found.unreadable) = (1, 1, 1);
+        assert_eq!(
+            space(&found, false, ","),
+            "Total space occupied:\n1 byte in 1 file, in 9 folders\n\n\
+             1 folder could not be read."
+        );
+    }
 
     #[test]
     fn sizes_of_a_pair_share_their_unit() {

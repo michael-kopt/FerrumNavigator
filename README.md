@@ -44,9 +44,18 @@ All keys are in [docs/SHORTCUTS.txt](docs/SHORTCUTS.txt) and can be changed. [do
 You need Rust and the Visual Studio Build Tools (MSVC, Windows SDK).
 
 ```powershell
-cargo test --workspace --locked
+.\scripts\build.ps1 -Run     # builds the code as it is into dist\dev\fn.exe and starts it
+.\scripts\build.ps1 -Test    # Clippy and the unit tests first
 .\scripts\package.ps1      # makes dist\fn-<version>-windows-x64.zip
 .\scripts\smoke-test.ps1   # starts the packaged fn.exe and closes it
+```
+
+The live suites in `scripts\live` start the program and drive it as a user would. They take the keyboard, the mouse and the screen for about 15 minutes, so a virtual machine is the better place for them. Everything they write stays in `local\`, which git ignores:
+
+```powershell
+.\scripts\live\make-fixtures.ps1             # once: the folders they browse
+pwsh -STA -File scripts\live\run-all.ps1     # all on this computer, or -Names m2,copy
+.\scripts\live\run-vm.ps1                    # all in a VMware machine, see vm.ps1
 ```
 
 To make a release, set the version in `Cargo.toml` and `fn.exe.manifest`, update `docs/RELEASE-NOTES.txt`, and push a tag such as `v1.2.3`. GitHub then builds the package and prepares a draft release, which is published by hand.

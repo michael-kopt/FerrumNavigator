@@ -352,6 +352,12 @@ impl Interrupted {
             text.push_str("\n\n");
             text.push_str(&self.describe(current));
         }
+        if header.task == Task::Move && self.done > 0 {
+            text.push_str(
+                "\n\nThe files moved last may be at both places. Keep the original then, unless \
+                 you have checked the other one.",
+            );
+        }
         text.push_str("\n\nWhat was finished stays. Nothing will be continued by itself.");
         text
     }

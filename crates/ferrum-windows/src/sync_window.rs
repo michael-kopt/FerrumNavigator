@@ -60,13 +60,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CB_SETEDITSEL, CBN_SELCHANGE,
     CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CS_DBLCLKS, CreateWindowExW, DefWindowProcW,
     DestroyWindow, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowRect,
-    HMENU, IDC_ARROW, IDYES, IsChild, IsDialogMessageW, IsIconic, KillTimer, LoadCursorW,
-    MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, MessageBoxW, MoveWindow,
-    NONCLIENTMETRICSW, PostMessageW, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DPICHANGED, WM_KEYDOWN, WM_NCDESTROY,
-    WM_NOTIFY, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    HMENU, IDC_ARROW, IsChild, IsDialogMessageW, IsIconic, KillTimer, LoadCursorW, MB_ICONWARNING,
+    MSG, MoveWindow, NONCLIENTMETRICSW, PostMessageW, RegisterClassExW, SPI_GETNONCLIENTMETRICS,
+    SW_RESTORE, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DPICHANGED, WM_KEYDOWN,
+    WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
@@ -909,15 +908,7 @@ impl SyncWindow {
     }
 
     fn warn(&self, message: &str) {
-        // SAFETY: a modal message box owned by this window.
-        unsafe {
-            MessageBoxW(
-                Some(self.hwnd),
-                &HSTRING::from(message),
-                TITLE,
-                MB_OK | MB_ICONWARNING,
-            );
-        }
+        crate::dialogs::warn(self.hwnd, "Synchronize folders", message);
     }
 
     fn send(&self, control: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
@@ -1449,17 +1440,11 @@ impl SyncWindow {
         if plan.is_empty() {
             return;
         }
-        let (icon, default) = if plan.is_risky() {
-            (MB_ICONWARNING, MB_DEFBUTTON2)
-        } else {
-            (MB_ICONQUESTION, Default::default())
-        };
-        let question = HSTRING::from(plan.question(&self.separator));
-        // SAFETY: a modal message box owned by this window.
-        let answer =
-            unsafe { MessageBoxW(Some(self.hwnd), &question, TITLE, MB_YESNO | icon | default) };
+        let question = plan.question(&self.separator);
+        let risky = plan.is_risky();
+        let yes = crate::dialogs::ask(self.hwnd, "Synchronize folders", &question, risky);
         // Meanwhile the window may have been closed with the main window.
-        if answer != IDYES || OPEN.get().is_none() || self.busy.get() {
+        if !yes || OPEN.get().is_none() || self.busy.get() {
             return;
         }
         self.busy.set(true);

@@ -15,16 +15,17 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ferrum_core::Enumerator;
 use ferrum_core::archive::Archives;
+use ferrum_core::branch::{self, Contents};
 use ferrum_core::compare::{self, Comparison, Listed};
 use ferrum_core::fileops::{self, NewFolder};
 use ferrum_core::journal::Interrupted;
 use ferrum_core::keymap::{Action, Chord, Keymap};
 use ferrum_core::plan::{self, Destination, Operation};
-use ferrum_core::rename::{Preset, Typed};
+use ferrum_core::rename::{self, Preset, Typed};
 use ferrum_core::rename_job::{self, Renamed, Work};
 use ferrum_core::settings::{
     CopySettings, ExtensionColor, Loaded, PanelSettings, SavedTab, Settings, SettingsFile, TabFile,
@@ -33,8 +34,8 @@ use ferrum_core::settings::{
 use ferrum_core::update::{self, Version};
 use ferrum_core::zip::Content;
 use ferrum_core::{
-    BranchOptions, Command, Effects, Found, Navigator, Panel, Row, Side, SortKey, TabLock,
-    TabState, TabTag, ViewChange, Waker, location, metrics,
+    BranchOptions, Command, Effects, Entry, Filter, Found, Navigator, Panel, Row, Side, SortKey,
+    TabLock, TabState, TabTag, ViewChange, Waker, location, metrics, text,
 };
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -75,15 +76,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect,
     GetCursorPos, GetMenu, GetMessageTime, GetMessageW, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, HTCLIENT, IDC_ARROW, IDC_SIZEWE, IDYES, IsIconic, IsZoomed, KillTimer,
-    LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING,
-    MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
-    NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETHIGHCONTRAST,
-    SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_RESTORE, SW_SHOWDEFAULT, SW_SHOWMAXIMIZED,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetCursor, SetForegroundWindow, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    TrackPopupMenuEx, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP,
+    GetWindowRect, HTCLIENT, IDC_ARROW, IDC_SIZEWE, IsChild, IsIconic, IsZoomed, KillTimer,
+    LoadCursorW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_RESTORE,
+    SW_SHOW, SW_SHOWDEFAULT, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetMenu,
+    SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx,
+    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN,
     WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION,
     WM_ERASEBKGND, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
@@ -95,25 +96,30 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::background;
-use crate::chrome::{self, FunctionStrip, MenuCommand, MenuState, PopupItem};
+use crate::chrome::{self, FunctionStrip, MenuCommand, PopupItem};
+use crate::clipboard;
 use crate::copy_ops::WindowsOps;
 use crate::dark;
+use crate::dialogs;
 use crate::drives::{self, Space, WM_APP_SPACE};
 use crate::drop_target::{self, Dropped};
 use crate::file_dialog;
 use crate::find;
 use crate::fs_enum::FindFileEnumerator;
 use crate::icons::{IconCache, IconMode, WM_APP_ICONS, destroy_list};
+use crate::menu_bar;
 use crate::multi_rename;
+use crate::new_folder;
 use crate::panel_view::{NameLook, Palette, PanelView, Theme, column_sort_key};
 use crate::probe;
+use crate::settings_window::{self, Place};
 use crate::shell;
 use crate::shell_items;
 use crate::shell_ops::{self, DeleteMode, Outcome};
 use crate::sync_window;
 use crate::transfer::{self, Finished, IntoArchive, Sources, Unpacking as FromArchive};
 use crate::update_check::{self, Checked, WM_APP_UPDATE};
-use crate::viewer::{self, Subject};
+use crate::viewer::{self, Opened, Subject};
 use crate::watch::DirectoryWatcher;
 
 const CLASS_NAME: PCWSTR = w!("FerrumNavigatorMain");
@@ -133,6 +139,9 @@ const WM_APP_COMPARED: u32 = WM_APP + 6;
 const WM_APP_SIZED: u32 = WM_APP + 10;
 /// wParam is how much of the files was compared, in percent.
 const WM_APP_COMPARING: u32 = WM_APP + 7;
+
+/// lParam is a `Box<QuickLoaded>`.
+const WM_APP_QUICK_LOADED: u32 = WM_APP + 11;
 
 /// Initial window size at 96 DPI.
 const INITIAL_WIDTH: i32 = 1200;
@@ -225,26 +234,23 @@ fn default_location(side: Side) -> PathBuf {
     }
 }
 
-/// `FERRUM_SETTINGS` names the file; else `settings.ini` next to the
-/// executable when present (portable use); else the roaming profile.
+/// `FERRUM_SETTINGS` names the file; else see [`SettingsFile::find`].
 fn settings_file() -> SettingsFile {
     if let Some(path) = std::env::var_os("FERRUM_SETTINGS") {
         return SettingsFile::new(PathBuf::from(path));
     }
-    let portable = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("settings.ini")));
-    if let Some(path) = portable.as_ref().filter(|p| p.is_file()) {
-        return SettingsFile::new(path.clone());
-    }
-    match std::env::var_os("APPDATA") {
-        Some(appdata) => SettingsFile::new(
-            PathBuf::from(appdata)
-                .join(ferrum_core::APP_NAME)
-                .join("settings.ini"),
-        ),
-        None => SettingsFile::new(portable.unwrap_or_else(|| PathBuf::from("settings.ini"))),
-    }
+    SettingsFile::find(program_folder().as_deref(), profile_folder().as_deref())
+}
+
+/// Settings kept here make the program portable.
+fn program_folder() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.parent().map(Path::to_path_buf)
+}
+
+fn profile_folder() -> Option<PathBuf> {
+    let roaming = std::env::var_os("APPDATA")?;
+    Some(PathBuf::from(roaming).join(ferrum_core::APP_NAME))
 }
 
 /// Saved tabs as the model takes them.
@@ -260,6 +266,77 @@ fn restored_tabs(saved: &[SavedTab]) -> Vec<(TabState, TabTag)> {
             Some((state, tab.tag.clone()))
         })
         .collect()
+}
+
+/// The key with the modifiers held in the current message.
+fn pressed(key: VIRTUAL_KEY) -> Chord {
+    // SAFETY: reads the keyboard state of the current message.
+    let held = |vk: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(vk.0)) } < 0;
+    Chord {
+        key: key.0,
+        ctrl: held(VK_CONTROL),
+        shift: held(VK_SHIFT),
+        alt: held(VK_MENU),
+    }
+}
+
+/// The quick view or its field to search in.
+fn quick_has_focus(quick: HWND) -> bool {
+    // SAFETY: compares windows of this thread.
+    unsafe {
+        let focus = GetFocus();
+        focus == quick || IsChild(quick, focus).as_bool()
+    }
+}
+
+/// What a quick view beside `panel` shows.
+fn to_show(panel: &Panel) -> Shown {
+    match panel.row(panel.cursor()) {
+        Some(Row::Entry { entry, .. }) if entry.is_dir() => Shown::Folder {
+            path: panel.location().unwrap_or(Path::new("")).join(entry.path()),
+            modified: entry.modified(),
+            in_archive: panel.in_archive(),
+        },
+        Some(Row::Entry { entry, .. }) => match panel.cursor_file() {
+            Some(path) => Shown::File {
+                path,
+                size: entry.size(),
+                modified: entry.modified(),
+                in_archive: panel.in_archive(),
+            },
+            None => Shown::Nothing,
+        },
+        _ => Shown::Nothing,
+    }
+}
+
+/// Hands something to show to the main window, for the quick view.
+fn post_quick(main: usize, cancel: Arc<AtomicBool>, loaded: Opened) {
+    let raw = Box::into_raw(Box::new((cancel, loaded) as QuickLoaded));
+    // SAFETY: on success the main window takes ownership of the box; on
+    // failure it is reclaimed here.
+    unsafe {
+        let main = Some(HWND(main as *mut _));
+        let lparam = LPARAM(raw as isize);
+        if PostMessageW(main, WM_APP_QUICK_LOADED, WPARAM(0), lparam).is_err() {
+            drop(Box::from_raw(raw));
+        }
+    }
+}
+
+/// Whether reading the file would fetch it from a cloud drive.
+fn online_only(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_attributes() & (OFFLINE | RECALL_ON_DATA_ACCESS) != 0)
+}
+
+/// How a list of names gives an item: folders end in a backslash.
+fn listed(entry: &Entry, path: &Path) -> String {
+    let end = if entry.is_dir() { "\\" } else { "" };
+    format!("{}{end}", path.display())
 }
 
 fn open_tab_at(path: PathBuf) -> (TabState, TabTag) {
@@ -313,6 +390,35 @@ fn existing_location(path: &Path) -> Option<PathBuf> {
 /// The panel, the listing in it, the folder there and the size of its files.
 type FolderSize = (Side, u64, String, u64);
 
+/// What the quick view shows, or is about to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Shown {
+    Nothing,
+    Folder {
+        path: PathBuf,
+        modified: Option<SystemTime>,
+        in_archive: bool,
+    },
+    File {
+        path: PathBuf,
+        size: u64,
+        modified: Option<SystemTime>,
+        in_archive: bool,
+    },
+}
+
+/// The file under the cursor in place of the other panel.
+struct Quick {
+    hwnd: HWND,
+    /// The panel it covers.
+    side: Side,
+    shown: Shown,
+    /// Of the file being read.
+    cancel: Arc<AtomicBool>,
+}
+
+type QuickLoaded = (Arc<AtomicBool>, Opened);
+
 struct App {
     hwnd: HWND,
     nav: RefCell<Navigator>,
@@ -320,6 +426,7 @@ struct App {
     archives: Arc<Archives>,
     /// A file in an archive being unpacked for the viewer.
     unpacking: RefCell<Option<Background>>,
+    quick: RefCell<Option<Quick>>,
     /// A check for a newer version runs, and the user waits for it.
     updating: Cell<bool>,
     update_asked: Cell<bool>,
@@ -360,7 +467,7 @@ struct App {
     /// Set when a key was handled, so the character it produces is not
     /// also taken as type-ahead.
     skip_char: Cell<bool>,
-    settings: SettingsFile,
+    settings: RefCell<SettingsFile>,
     keymap: RefCell<Keymap>,
     prefs: RefCell<Prefs>,
     /// The preferences as last read from or written to the file, to tell
@@ -375,6 +482,9 @@ const HOLD_TIMER: usize = 0xF401;
 const RENAME_TIMER: usize = 0xF402;
 /// Of the main window.
 const TRANSFER_TIMER: usize = 0xF403;
+const QUICK_TIMER: usize = 0xF404;
+/// How long the cursor rests on a file before the quick view reads it.
+const QUICK_DELAY: u32 = 100;
 /// The right button opens the menu when it is held this long.
 const HOLD_MS: u32 = 500;
 /// Clicks further apart than this are not one gesture.
@@ -403,6 +513,8 @@ type Compared = (
     Arc<AtomicBool>,
     [Listed; 2],
     compare::Options,
+    // Whether to hide what is the same.
+    bool,
     std::io::Result<Comparison>,
 );
 
@@ -420,6 +532,7 @@ struct Prefs {
     full_names: bool,
     fit_columns: bool,
     folder_brackets: bool,
+    lock_split: bool,
     keys: Vec<(String, String)>,
     extension_colors: Vec<ExtensionColor>,
     editor: String,
@@ -435,6 +548,7 @@ struct Prefs {
     rename_presets: Vec<Preset>,
     rename_typed: Typed,
     sync_masks: Vec<String>,
+    new_folders: Vec<String>,
     copy: CopySettings,
 }
 
@@ -445,7 +559,6 @@ enum PromptKind {
     Filter,
     Mark,
     Unmark,
-    NewFolder,
     Rename,
     /// The name of the tab in `naming`.
     TabName,
@@ -508,6 +621,7 @@ impl App {
             views,
             archives,
             unpacking: RefCell::new(None),
+            quick: RefCell::new(None),
             updating: Cell::default(),
             update_asked: Cell::default(),
             comparing: RefCell::new(None),
@@ -531,7 +645,7 @@ impl App {
             sizing: RefCell::default(),
             type_ahead: RefCell::default(),
             skip_char: Cell::new(false),
-            settings,
+            settings: RefCell::new(settings),
             keymap: RefCell::new(Keymap::default()),
             prefs: RefCell::new(Prefs {
                 function_keys: true,
@@ -676,8 +790,7 @@ impl App {
                 ),
             );
         }
-        let settings = self.settings.path();
-        let dir = settings.parent().unwrap_or(settings).join("jobs");
+        let dir = self.settings.borrow().folder().join("jobs");
         transfer::find_interrupted(self.hwnd, dir);
         shell_ops::set_owner(self.hwnd);
         self.check_when_due();
@@ -685,43 +798,39 @@ impl App {
 
     /// The session as it stands, for the settings file.
     fn current_settings(&self) -> Settings {
-        let prefs = self.prefs.borrow();
-        // Shortcuts and extension colors are edited in the file itself: keep
-        // what is on disk now, in case it changed since the last reload.
-        let on_disk = self.settings.read();
-        let source = on_disk.as_ref().map_or_else(|| prefs.clone(), Prefs::from);
+        let mut prefs = self.prefs.borrow().clone();
+        // Somebody may have edited the file since it was read.
+        if let Some(settings) = self.settings.borrow().read() {
+            prefs.take_changes(&self.on_disk.borrow(), &Prefs::from(&settings));
+        }
         let mut settings = Settings {
             split: self.split.get(),
             theme: prefs.theme,
-            font: source.font,
+            font: prefs.font,
             function_keys: prefs.function_keys,
             programs_first: prefs.programs_first,
             full_names: prefs.full_names,
             fit_columns: prefs.fit_columns,
             folder_brackets: prefs.folder_brackets,
-            keys: source.keys,
-            extension_colors: source.extension_colors,
-            editor: source.editor,
-            winrar: source.winrar,
-            unpack_ask_gb: source.unpack_ask_gb,
-            unpack_ask_files: source.unpack_ask_files,
-            compare_seconds: source.compare_seconds,
-            // Also when it was switched off in the file only.
-            update_check: if source.update_check == self.on_disk.borrow().update_check {
-                prefs.update_check
-            } else {
-                source.update_check
-            },
+            lock_split: prefs.lock_split,
+            keys: prefs.keys,
+            extension_colors: prefs.extension_colors,
+            editor: prefs.editor,
+            winrar: prefs.winrar,
+            unpack_ask_gb: prefs.unpack_ask_gb,
+            unpack_ask_files: prefs.unpack_ask_files,
+            compare_seconds: prefs.compare_seconds,
+            update_check: prefs.update_check,
             update_checked: prefs.update_checked,
-            update_found: prefs.update_found.clone(),
-            branch: prefs.branch.clone(),
-            rename_presets: prefs.rename_presets.clone(),
-            rename_typed: prefs.rename_typed.clone(),
-            sync_masks: prefs.sync_masks.clone(),
-            copy: prefs.copy.clone(),
+            update_found: prefs.update_found,
+            branch: prefs.branch,
+            rename_presets: prefs.rename_presets,
+            rename_typed: prefs.rename_typed,
+            sync_masks: prefs.sync_masks,
+            new_folders: prefs.new_folders,
+            copy: prefs.copy,
             ..Settings::default()
         };
-        drop(prefs);
         let dpi = self.dpi.get();
         if let Ok(nav) = self.nav.try_borrow() {
             settings.active = nav.active();
@@ -752,7 +861,7 @@ impl App {
 
     fn save_settings(&self) {
         let settings = self.current_settings();
-        let saved = self.settings.save(&settings);
+        let saved = self.settings.borrow().save(&settings);
         if saved.is_ok() {
             *self.on_disk.borrow_mut() = Prefs::from(&settings);
         }
@@ -760,7 +869,7 @@ impl App {
             eprintln!(
                 "{}: could not save settings to {}: {error}",
                 ferrum_core::APP_NAME,
-                self.settings.path().display()
+                self.settings.borrow().path().display()
             );
         }
     }
@@ -876,7 +985,10 @@ impl App {
     /// The right mouse button on the gap between the panels: how to share
     /// the width.
     fn show_split_menu(&self) {
-        let items: Vec<PopupItem> = (20..=80)
+        const LOCK: usize = 1000;
+        let locked = self.prefs.borrow().lock_split;
+        let mut items: Vec<PopupItem> = (20..=80)
+            .filter(|_| !locked)
             .step_by(10)
             .map(|left| PopupItem {
                 text: format!("{left}/{}", 100 - left),
@@ -884,9 +996,28 @@ impl App {
                 checked: (self.split.get() * 100.0).round() as usize == left,
             })
             .collect();
-        if let Some(left) = self.popup(&items, pointer()) {
-            self.split.set(left as f32 / 100.0);
-            self.layout();
+        if !locked {
+            items.push(PopupItem {
+                text: String::new(),
+                id: 0,
+                checked: false,
+            });
+        }
+        items.push(PopupItem {
+            text: "Lock the separator".to_owned(),
+            id: LOCK,
+            checked: locked,
+        });
+        match self.popup(&items, pointer()) {
+            Some(LOCK) => {
+                self.prefs.borrow_mut().lock_split = !locked;
+                self.save_settings();
+            }
+            Some(left) => {
+                self.split.set(left as f32 / 100.0);
+                self.layout();
+            }
+            None => {}
         }
     }
 
@@ -1123,6 +1254,8 @@ impl App {
             }
             effects.active_changed.then(|| self.view(nav.active()).list)
         };
+        // Before the focus moves: the list may be behind the quick view.
+        self.follow_quick();
         // Focus changes call back into window_proc, so no borrow is held here.
         if let Some(list) = focus_target {
             // SAFETY: reads and moves keyboard focus between live windows of
@@ -1392,6 +1525,216 @@ impl App {
             .is_ok_and(|nav| nav.panel(side).in_archive())
     }
 
+    /// Ctrl+Q: shows the file under the cursor in place of the panel that is
+    /// not `side`, or that panel again.
+    fn toggle_quick(&self, side: Side) {
+        self.execute(Command::Activate(side));
+        if self.quick.borrow().is_some() {
+            return self.close_quick();
+        }
+        let hwnd = match viewer::create_quick(self.hwnd) {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                return self.warn(&format!("Cannot open the quick view:\n{}", error.message()));
+            }
+        };
+        let side = side.other();
+        self.quick.replace(Some(Quick {
+            hwnd,
+            side,
+            shown: Shown::Nothing,
+            cancel: Arc::default(),
+        }));
+        self.view(side).set_cover(Some(hwnd));
+        self.view(side).set_title(" Quick view");
+        self.layout();
+        // SAFETY: shows the new child window.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        self.follow_quick();
+    }
+
+    fn close_quick(&self) {
+        let Some(quick) = self.quick.take() else {
+            return;
+        };
+        quick.cancel.store(true, Ordering::Relaxed);
+        self.view(quick.side).set_cover(None);
+        // SAFETY: ends the timer, and destroys a child window of this thread
+        // that is not in a message now; the main window hands the focus on
+        // to the active panel.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), QUICK_TIMER);
+            if quick_has_focus(quick.hwnd) {
+                let _ = SetFocus(Some(self.hwnd));
+            }
+            let _ = DestroyWindow(quick.hwnd);
+        }
+        if let Ok(nav) = self.nav.try_borrow() {
+            let all = ViewChange {
+                location: true,
+                layout: true,
+                status: true,
+                ..ViewChange::default()
+            };
+            self.view(quick.side)
+                .apply(&all, nav.panel(quick.side), &self.separator);
+        }
+        self.layout();
+    }
+
+    /// Has the quick view show what is under the cursor now, a moment later:
+    /// a key held down goes past many files. Closes it when the panel it
+    /// covers is wanted.
+    fn follow_quick(&self) {
+        let covered = self.quick.borrow().as_ref().map(|quick| quick.side);
+        let Some(side) = covered else {
+            return;
+        };
+        let wanted = {
+            let Ok(nav) = self.nav.try_borrow() else {
+                return;
+            };
+            (nav.active() != side).then(|| to_show(nav.panel(side.other())))
+        };
+        let Some(wanted) = wanted else {
+            return self.close_quick();
+        };
+        let mut quick = self.quick.borrow_mut();
+        let Some(quick) = quick.as_mut().filter(|quick| quick.shown != wanted) else {
+            return;
+        };
+        quick.shown = wanted;
+        quick.cancel.store(true, Ordering::Relaxed);
+        quick.cancel = Arc::default();
+        // SAFETY: (re)starts a timer of the live main window.
+        unsafe { SetTimer(Some(self.hwnd), QUICK_TIMER, QUICK_DELAY, None) };
+    }
+
+    /// Reads what the quick view is to show, on a thread.
+    fn load_quick(&self) {
+        // SAFETY: ends a timer of the live main window.
+        let _ = unsafe { KillTimer(Some(self.hwnd), QUICK_TIMER) };
+        let wanted = self.quick.borrow().as_ref().map(|quick| {
+            let cancel = quick.cancel.clone();
+            (quick.hwnd, quick.side, quick.shown.clone(), cancel)
+        });
+        let Some((hwnd, side, shown, cancel)) = wanted else {
+            return;
+        };
+        let (path, in_archive) = match shown {
+            Shown::Nothing => {
+                self.view(side).set_title(" Quick view");
+                return viewer::show(hwnd, Opened::note(""));
+            }
+            Shown::Folder {
+                path,
+                modified,
+                in_archive,
+            } => return self.count_quick((hwnd, side), path, modified, in_archive, cancel),
+            Shown::File {
+                path, in_archive, ..
+            } => (path, in_archive),
+        };
+        self.view(side).set_title(&format!(" {}", path.display()));
+        let archives = self.archives.clone();
+        let target = self.hwnd.0 as usize;
+        let started = std::thread::Builder::new()
+            .name("quick-view".to_owned())
+            .spawn(move || {
+                let loaded = if in_archive {
+                    let content = archives.content(&path, &cancel);
+                    content.and_then(|content| {
+                        Opened::new(Subject::Member(path.clone(), Arc::new(content)))
+                    })
+                } else if online_only(&path) {
+                    let note = "This file is not on this computer. F3 fetches and shows it.";
+                    Ok(Opened::note(note))
+                } else {
+                    Opened::new(Subject::File(path))
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let loaded = loaded.unwrap_or_else(|error| {
+                    Opened::note(&format!("This file cannot be shown:\n{error}"))
+                });
+                post_quick(target, cancel, loaded);
+            });
+        if let Err(error) = started {
+            viewer::show(hwnd, Opened::note(&error.to_string()));
+        }
+    }
+
+    /// Shows how much space a folder takes. It is counted on a thread, which
+    /// also tells how far it is.
+    fn count_quick(
+        &self,
+        (hwnd, side): (HWND, Side),
+        path: PathBuf,
+        modified: Option<SystemTime>,
+        in_archive: bool,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.view(side).set_title(&format!(" {name}"));
+        let mut head = format!("{name}\n\nFolder");
+        if let Some(modified) = modified {
+            head.push_str(&format!(", {}", crate::format::date_time(modified)));
+        }
+        let (archives, target) = (self.archives.clone(), self.hwnd.0 as usize);
+        let separator = self.separator.clone();
+        let started = std::thread::Builder::new()
+            .name("quick-view".to_owned())
+            .spawn(move || {
+                // Of what an archive takes only its own size is known.
+                let cluster = (!in_archive).then(|| drives::cluster_size(&path)).flatten();
+                let note = |found: &Contents, more: &str| {
+                    let space = text::space(found, cluster.is_some(), &separator);
+                    let note = Opened::note(&format!("{head}\n\n{space}{more}"));
+                    post_quick(target, cancel.clone(), note);
+                };
+                let mut told = Instant::now();
+                let go_on = &mut |found: &Contents| {
+                    if told.elapsed() > PROGRESS {
+                        told = Instant::now();
+                        note(found, "\n\nCounting\u{2026}");
+                    }
+                    !cancel.load(Ordering::Relaxed)
+                };
+                let found = branch::contents(&*archives, &path, cluster.unwrap_or(0), go_on);
+                if let Some(found) = found {
+                    note(&found, "");
+                }
+            });
+        if let Err(error) = started {
+            viewer::show(hwnd, Opened::note(&error.to_string()));
+        }
+    }
+
+    fn on_quick_loaded(&self, (cancel, loaded): QuickLoaded) {
+        // One for another file may still arrive.
+        let hwnd = self.quick.borrow().as_ref().and_then(|quick| {
+            let current = Arc::ptr_eq(&quick.cancel, &cancel);
+            current.then_some(quick.hwnd)
+        });
+        if let Some(hwnd) = hwnd {
+            viewer::show(hwnd, loaded);
+        }
+    }
+
+    /// A key pressed in the quick view. Only asks whether it is a shortcut
+    /// unless `run`.
+    fn on_quick_key(&self, key: VIRTUAL_KEY, run: bool) -> bool {
+        if run {
+            let side = self.nav.try_borrow().map(|nav| nav.active());
+            return side.is_ok_and(|side| self.on_key(side, key));
+        }
+        let action = |map: &Keymap| map.action(pressed(key));
+        self.keymap
+            .try_borrow()
+            .is_ok_and(|map| action(&map).is_some())
+    }
+
     /// Unpacks a file in an archive on a thread and then shows it. Esc
     /// stops; so does another file.
     fn unpack(&self, side: Side, path: PathBuf) {
@@ -1470,7 +1813,7 @@ impl App {
 
     /// Compares what the panels show on a thread, and then marks what
     /// differs. Esc stops.
-    fn compare_panels(&self, side: Side, contents: bool) {
+    fn compare_panels(&self, side: Side, contents: bool, hide_same: bool) {
         self.stop_comparing();
         self.execute(Command::Activate(side));
         let Ok(sides) = self.nav.try_borrow().map(|nav| nav.compared()) else {
@@ -1508,7 +1851,7 @@ impl App {
                         // SAFETY: a plain message without pointers.
                         let _ = unsafe { PostMessageW(main, WM_APP_COMPARING, percent, LPARAM(0)) };
                     });
-                let compared: Compared = (cancel, sides, options, found);
+                let compared: Compared = (cancel, sides, options, hide_same, found);
                 let raw = Box::into_raw(Box::new(compared));
                 // SAFETY: on success the main window takes ownership of the
                 // box; on failure it is reclaimed here.
@@ -1536,7 +1879,7 @@ impl App {
         true
     }
 
-    fn on_compared(&self, (cancel, sides, options, found): Compared) {
+    fn on_compared(&self, (cancel, sides, options, hide_same, found): Compared) {
         // A stopped one may still arrive.
         let current = self
             .comparing
@@ -1551,7 +1894,7 @@ impl App {
             return;
         };
         let marked = match self.nav.try_borrow_mut() {
-            Ok(mut nav) => nav.mark_compared(sides, &found),
+            Ok(mut nav) => nav.mark_compared(sides, &found, hide_same),
             Err(_) => None,
         };
         let Some((effects, hidden)) = marked else {
@@ -1560,16 +1903,11 @@ impl App {
             );
         };
         self.apply(effects);
-        let text = found.text(options, hidden, &self.separator);
-        // SAFETY: owner and strings are valid for the call.
-        unsafe {
-            MessageBoxW(
-                Some(self.hwnd),
-                &HSTRING::from(text),
-                &HSTRING::from(ferrum_core::APP_NAME),
-                MB_OK | MB_ICONINFORMATION,
-            );
+        let mut text = found.text(options, hidden, &self.separator);
+        if hide_same && found.same > 0 {
+            text.push_str("\n\nThe same files are hidden. Esc shows them again.");
         }
+        self.inform(&text);
     }
 
     /// Whether `action` cannot be done where the panel is; says so.
@@ -1642,67 +1980,63 @@ impl App {
 
     /// A modal warning over the main window.
     fn warn(&self, message: &str) {
-        // SAFETY: owner and strings are valid for the call.
-        unsafe {
-            MessageBoxW(
-                Some(self.hwnd),
-                &HSTRING::from(message),
-                &HSTRING::from(ferrum_core::APP_NAME),
-                MB_OK | MB_ICONWARNING,
-            );
-        }
+        dialogs::warn(self.hwnd, ferrum_core::APP_NAME, message);
+    }
+
+    fn inform(&self, message: &str) {
+        dialogs::tell(self.hwnd, ferrum_core::APP_NAME, message);
     }
 
     /// Asks a yes/no question; `risky` makes No the default.
-    fn inform(&self, message: &str) {
-        // SAFETY: owner and strings are valid for the call.
-        unsafe {
-            MessageBoxW(
-                Some(self.hwnd),
-                &HSTRING::from(message),
-                &HSTRING::from(ferrum_core::APP_NAME),
-                MB_OK | MB_ICONINFORMATION,
-            );
-        }
-    }
-
     fn confirm(&self, message: &str, risky: bool) -> bool {
-        let style = if risky {
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2
-        } else {
-            MB_YESNO | MB_ICONQUESTION
-        };
-        // SAFETY: owner and strings are valid for the call.
-        let answer = unsafe {
-            MessageBoxW(
-                Some(self.hwnd),
-                &HSTRING::from(message),
-                &HSTRING::from(ferrum_core::APP_NAME),
-                style,
-            )
-        };
-        answer == IDYES
+        dialogs::ask(self.hwnd, ferrum_core::APP_NAME, message, risky)
     }
 
-    fn check_new_folder(&self, side: Side, typed: &str) -> std::result::Result<NewFolder, String> {
-        let current = self
-            .nav
-            .try_borrow()
-            .ok()
-            .and_then(|nav| nav.panel(side).location().map(Path::to_path_buf))
-            .ok_or_else(|| "This panel shows no folder.".to_owned())?;
-        fileops::new_folder(&current, &expand_environment(typed))
-    }
-
-    /// F7: makes the folder (and any missing parents) and puts the cursor
-    /// on it.
-    fn make_folder(&self, side: Side, made: NewFolder) {
-        if let Err(error) = std::fs::create_dir_all(&made.path) {
-            self.warn(&format!("Cannot create {}:\n{error}", made.path.display()));
+    /// F7: asks for a name, makes the folder (and any missing parents) and
+    /// puts the cursor on it. Placeholders can make several.
+    fn new_folder(&self, side: Side) {
+        let asked = self.nav.try_borrow().ok().and_then(|nav| {
+            let panel = nav.panel(side);
+            let current = panel.location()?.to_path_buf();
+            let entry = match panel.row(panel.cursor()) {
+                Some(Row::Entry { entry, .. }) => Some(entry),
+                _ => None,
+            };
+            let name = entry.map(|entry| entry.path());
+            let under = rename::Item {
+                // Without a name it only says which folder this is.
+                path: current.join(name.as_deref().unwrap_or(Path::new("x"))),
+                is_folder: entry.is_some_and(|entry| entry.is_dir()),
+                size: entry.map_or(0, |entry| entry.size()),
+                // The date of a new folder is today.
+                modified: Some(SystemTime::now()),
+            };
+            Some((current, name, under))
+        });
+        let Some((current, name, under)) = asked else {
+            return self.warn("This panel shows no folder.");
+        };
+        let check = |typed: &str| -> std::result::Result<Vec<NewFolder>, String> {
+            let names = rename::folder_names(typed, &under, name.is_some(), multi_rename::CLOCK)?;
+            let made = names.iter();
+            made.map(|name| fileops::new_folder(&current, &expand_environment(name)))
+                .collect()
+        };
+        let offered = name.as_deref().unwrap_or(Path::new("")).to_string_lossy();
+        let before = self.prefs.borrow().new_folders.clone();
+        let Some((typed, made)) = new_folder::ask(self.hwnd, &offered, &before, &check) else {
             return;
-        }
-        if let Some(focus) = made.focus {
+        };
+        Typed::remember(&mut self.prefs.borrow_mut().new_folders, &typed);
+        let failed = made.iter().find_map(|folder| {
+            let error = std::fs::create_dir_all(&folder.path).err()?;
+            Some(format!("Cannot create {}:\n{error}", folder.path.display()))
+        });
+        if let Some(focus) = made.into_iter().find_map(|folder| folder.focus) {
             self.edit_model(|nav| nav.reload_with_focus(side, focus));
+        }
+        if let Some(failed) = failed {
+            self.warn(&failed);
         }
     }
 
@@ -2108,14 +2442,7 @@ impl App {
 
     /// Maps a key in a panel list to a command. Returns false when unhandled.
     fn on_key(&self, side: Side, key: VIRTUAL_KEY) -> bool {
-        // SAFETY: reads the keyboard state of the current message.
-        let held = |vk: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(vk.0)) } < 0;
-        let chord = Chord {
-            key: key.0,
-            ctrl: held(VK_CONTROL),
-            shift: held(VK_SHIFT),
-            alt: held(VK_MENU),
-        };
+        let chord = pressed(key);
         let action = self
             .keymap
             .try_borrow()
@@ -2157,7 +2484,7 @@ impl App {
                 if !filtered {
                     return false;
                 }
-                self.edit_model(|nav| nav.set_filter(""));
+                self.edit_model(Navigator::drop_filter);
                 return true;
             }
             _ => return false,
@@ -2178,9 +2505,52 @@ impl App {
         let command = match action {
             A::Open => Command::Open,
             A::GoParent => Command::GoParent,
-            A::SwitchPanel => Command::SwitchPanel,
+            A::SwitchPanel => {
+                let quick = self.quick.borrow().as_ref().map(|quick| quick.hwnd);
+                let Some(quick) = quick else {
+                    self.execute(Command::Activate(side));
+                    self.execute(Command::SwitchPanel);
+                    return true;
+                };
+                // To the quick view and back.
+                let next = if quick_has_focus(quick) {
+                    self.view(side).list
+                } else {
+                    quick
+                };
+                // SAFETY: focuses a live window of this thread.
+                let _ = unsafe { SetFocus(Some(next)) };
+                return true;
+            }
+            A::QuickView => {
+                self.toggle_quick(side);
+                return true;
+            }
             A::ToggleMark => Command::ToggleMarkAndAdvance,
             A::MarkAll => Command::MarkAll,
+            A::UnmarkAll => Command::UnmarkAll,
+            A::Unsorted => Command::SortBy(SortKey::Unsorted),
+            A::ReverseSort => Command::ReverseSort,
+            A::MarkSameExtension
+            | A::SaveMarks
+            | A::RestoreMarks
+            | A::SaveMarksToFile
+            | A::LoadMarksFromFile
+            | A::ShowAll
+            | A::ShowPrograms
+            | A::ShowMarked => {
+                self.execute(Command::Activate(side));
+                self.mark_action(side, action);
+                return true;
+            }
+            A::CopyNames | A::CopyPaths | A::CopyDetails | A::CopyPathDetails => {
+                self.copy_names(
+                    side,
+                    matches!(action, A::CopyPaths | A::CopyPathDetails),
+                    matches!(action, A::CopyDetails | A::CopyPathDetails),
+                );
+                return true;
+            }
             A::MarkAndSize => {
                 self.size_folder(side);
                 Command::ToggleMarkAndAdvance
@@ -2275,7 +2645,7 @@ impl App {
                 return true;
             }
             A::NewFolder => {
-                self.open_prompt(side, PromptKind::NewFolder);
+                self.new_folder(side);
                 return true;
             }
             A::Delete => {
@@ -2290,13 +2660,17 @@ impl App {
                 self.pack_files(side);
                 return true;
             }
-            A::Compare | A::CompareContents => {
-                self.compare_panels(side, action == A::CompareContents);
+            A::Compare | A::CompareContents | A::CompareHideSame => {
+                let hide_same = action == A::CompareHideSame;
+                self.compare_panels(side, action == A::CompareContents, hide_same);
+                return true;
+            }
+            A::Settings => {
+                self.show_settings();
                 return true;
             }
             A::Synchronize => {
                 let start = self.nav.try_borrow().ok().map(|nav| {
-                    let settings = self.settings.path();
                     let prefs = self.prefs.borrow();
                     sync_window::Start {
                         folders: [Side::Left, Side::Right].map(|side| {
@@ -2310,7 +2684,7 @@ impl App {
                         tolerance: Duration::from_secs(prefs.compare_seconds),
                         separator: &self.separator,
                         masks: prefs.sync_masks.clone(),
-                        memory: settings.parent().unwrap_or(settings).join("sync"),
+                        memory: self.settings.borrow().folder().join("sync"),
                         archives: self.archives.clone(),
                     }
                 });
@@ -2374,6 +2748,152 @@ impl App {
         true
     }
 
+    /// Marks and filters that say in the status line what came of them.
+    fn mark_action(&self, side: Side, action: Action) {
+        use Action as A;
+        let count = |count: usize, what: &str| {
+            let digits = text::group_digits(count as u64, &self.separator);
+            let one = if count == 1 { "item" } else { "items" };
+            format!("{digits} {one} {what}")
+        };
+        let marked = || {
+            let nav = self.nav.try_borrow();
+            nav.map(|nav| nav.panel(side).marked_keys())
+                .unwrap_or_default()
+        };
+        let say = |text: &str| self.view(side).show_message(text);
+        match action {
+            A::MarkSameExtension => {
+                let mut on_file = false;
+                self.edit_model(|nav| {
+                    let effects = nav.mark_same_extension();
+                    on_file = effects.is_some();
+                    effects.unwrap_or_default()
+                });
+                if !on_file {
+                    beep();
+                }
+            }
+            A::ShowAll => self.edit_model(Navigator::drop_filter),
+            A::ShowPrograms => self.edit_model(|nav| nav.show_only(Some(Filter::programs()))),
+            A::RestoreMarks => {
+                if !self.nav.try_borrow().is_ok_and(|nav| nav.has_saved_marks()) {
+                    return say("There are no marks to restore.");
+                }
+                self.execute(Command::RestoreMarks);
+                say(&count(marked().len(), "marked again"));
+            }
+            A::LoadMarksFromFile => self.load_marks(side),
+            _ => {
+                let keys = marked();
+                if keys.is_empty() {
+                    return say("Nothing is marked.");
+                }
+                match action {
+                    A::ShowMarked => {
+                        self.edit_model(|nav| nav.show_only(Some(Filter::only(keys))));
+                    }
+                    A::SaveMarks => {
+                        self.execute(Command::SaveMarks);
+                        say(&count(keys.len(), "saved. Restore marks brings them back."));
+                    }
+                    _ => self.save_marks(side),
+                }
+            }
+        }
+    }
+
+    /// The marked items as a text file, one on each line, folders with a
+    /// backslash.
+    fn save_marks(&self, side: Side) {
+        let lines: String = {
+            let Ok(nav) = self.nav.try_borrow() else {
+                return;
+            };
+            let entries = nav.panel(side).targets().into_iter();
+            entries
+                .map(|entry| format!("{}\r\n", listed(entry, &entry.path())))
+                .collect()
+        };
+        let Some(path) = file_dialog::ask_marks_file(self.hwnd, true) else {
+            return;
+        };
+        // The mark at the start tells other programs that it is UTF-8.
+        if let Err(error) = std::fs::write(&path, format!("\u{FEFF}{lines}")) {
+            self.warn(&format!("Cannot save the marks:\n{error}"));
+        }
+    }
+
+    fn load_marks(&self, side: Side) {
+        let Some(path) = file_dialog::ask_marks_file(self.hwnd, false) else {
+            return;
+        };
+        let lines = std::fs::read(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| ferrum_core::rename::read_lines(&bytes));
+        let lines = match lines {
+            Ok(lines) => lines,
+            Err(error) => return self.warn(&format!("Cannot load the marks:\n{error}")),
+        };
+        let mut missing = 0;
+        self.edit_model(|nav| {
+            let (effects, not_shown) = nav.mark_listed(&lines);
+            missing = not_shown;
+            effects
+        });
+        if missing > 0 {
+            let digits = text::group_digits(missing as u64, &self.separator);
+            let message = format!("Not in this panel, so not marked: {digits} of the file");
+            self.view(side).show_message(&message);
+        }
+    }
+
+    /// Puts the marked items, or the one under the cursor, on the clipboard.
+    fn copy_names(&self, side: Side, with_path: bool, with_details: bool) {
+        let lines: Vec<String> = {
+            let Ok(nav) = self.nav.try_borrow() else {
+                return;
+            };
+            let panel = nav.panel(side);
+            let root = panel.location().unwrap_or(Path::new(""));
+            let entries = panel.targets().into_iter();
+            entries
+                .map(|entry| {
+                    let line = if with_path {
+                        listed(entry, &root.join(entry.path()))
+                    } else {
+                        listed(entry, Path::new(entry.name()))
+                    };
+                    if !with_details {
+                        return line;
+                    }
+                    let size = match entry.has_size() {
+                        true => entry.size().to_string(),
+                        false => String::new(),
+                    };
+                    let date = entry.modified().map(crate::format::date_time);
+                    let letters = entry.attributes().letters();
+                    format!("{line}\t{size}\t{}\t{letters}", date.unwrap_or_default())
+                })
+                .collect()
+        };
+        if lines.is_empty() {
+            beep();
+            return;
+        }
+        let message = match clipboard::set_text(self.hwnd, &lines.join("\r\n")) {
+            Ok(()) if lines.len() == 1 => "1 name is on the clipboard.".to_owned(),
+            Ok(()) => {
+                let digits = text::group_digits(lines.len() as u64, &self.separator);
+                format!("{digits} names are on the clipboard.")
+            }
+            Err(error) => {
+                return self.warn(&format!("Cannot use the clipboard:\n{}", error.message()));
+            }
+        };
+        self.view(side).show_message(&message);
+    }
+
     /// Adds up what is in the folder under the cursor, on a thread.
     fn size_folder(&self, side: Side) {
         let Ok(nav) = self.nav.try_borrow() else {
@@ -2397,16 +2917,18 @@ impl App {
             wanted
         });
         sizing.push((side, request, cancel.clone()));
+        drop(sizing);
+        let counted = key.clone();
         let (archives, target) = (self.archives.clone(), self.hwnd.0 as usize);
         // Without a thread it stays a folder without a size.
-        let _ = std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("folder-size".to_owned())
             .spawn(move || {
-                let size = ferrum_core::branch::folder_size(&*archives, &path, &cancel);
-                let Some(size) = size else {
+                let go_on = &mut |_: &Contents| !cancel.load(Ordering::Relaxed);
+                let Some(found) = branch::contents(&*archives, &path, 0, go_on) else {
                     return;
                 };
-                let raw = Box::into_raw(Box::new((side, request, key, size)));
+                let raw = Box::into_raw(Box::new((side, request, key, found.bytes)));
                 // SAFETY: on success the window takes ownership of the box; on
                 // failure it is reclaimed here.
                 unsafe {
@@ -2417,6 +2939,9 @@ impl App {
                     }
                 }
             });
+        if started.is_ok() {
+            self.edit_model(|nav| nav.count_folder(side, &counted));
+        }
     }
 
     /// Runs a model call that is not a plain `Command` and applies its
@@ -2490,7 +3015,10 @@ impl App {
             })),
             PromptKind::Filter => view.show_prompt(
                 "Filter:",
-                &current(&|panel| panel.filter().map(str::to_owned)),
+                &current(&|panel| {
+                    let typed = panel.filter().filter(|filter| filter.is_typed())?;
+                    Some(typed.text().to_owned())
+                }),
             ),
             PromptKind::Branch => {
                 view.show_prompt("Levels|skip:", &self.prefs.borrow().branch);
@@ -2518,14 +3046,6 @@ impl App {
                     }
                 }
             }
-            PromptKind::NewFolder => view.show_prompt(
-                "New folder:",
-                &current(&|panel| {
-                    panel
-                        .cursor_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                }),
-            ),
         }
     }
 
@@ -2549,21 +3069,6 @@ impl App {
                     return;
                 }
                 None => {}
-            }
-        }
-        let mut new_folder = None;
-        if kind == PromptKind::NewFolder && accept {
-            match self.check_new_folder(side, &view.prompt_text()) {
-                Ok(made) => new_folder = Some(made),
-                Err(message) if restore_focus => {
-                    self.prompt_held.set(true);
-                    self.warn(&message);
-                    self.prompt_held.set(false);
-                    // SAFETY: focuses the live prompt edit again.
-                    let _ = unsafe { SetFocus(Some(view.prompt)) };
-                    return;
-                }
-                Err(_) => {}
             }
         }
         let mut rename = None;
@@ -2652,11 +3157,6 @@ impl App {
                         transfer::start(self.hwnd, &self.separator, sources, Destination::As(to))
                 {
                     self.warn(&format!("Cannot rename:\n{}", error.message()));
-                }
-            }
-            (PromptKind::NewFolder, _) => {
-                if let Some(made) = new_folder {
-                    self.make_folder(side, made);
                 }
             }
         }
@@ -2990,17 +3490,7 @@ impl App {
         }
         let newer = Version::parse(&prefs.update_found).filter(|version| version.is_newer());
         let newer = newer.map(|version| version.to_string());
-        let state = MenuState {
-            theme: prefs.theme,
-            function_keys: prefs.function_keys,
-            programs_first: prefs.programs_first,
-            full_names: prefs.full_names,
-            fit_columns: prefs.fit_columns,
-            folder_brackets: prefs.folder_brackets,
-            update_check: prefs.update_check,
-            newer: newer.as_deref(),
-        };
-        if let Ok(menu) = chrome::build_menu(&keymap, state) {
+        if let Ok(menu) = chrome::build_menu(&keymap, newer.as_deref()) {
             // SAFETY: the new bar replaces the old one, which is destroyed
             // after it is no longer attached.
             unsafe {
@@ -3037,99 +3527,20 @@ impl App {
             MenuCommand::Action(action) => {
                 self.run_action(side, action);
             }
-            MenuCommand::Theme(theme) => {
-                self.prefs.borrow_mut().theme = theme;
-                self.apply_preferences();
-            }
-            MenuCommand::ToggleFunctionKeys => {
-                let mut prefs = self.prefs.borrow_mut();
-                prefs.function_keys = !prefs.function_keys;
-                drop(prefs);
-                self.apply_preferences();
-            }
-            MenuCommand::ToggleProgramsFirst => {
-                let mut prefs = self.prefs.borrow_mut();
-                prefs.programs_first = !prefs.programs_first;
-                drop(prefs);
-                self.apply_preferences();
-            }
-            MenuCommand::ToggleFullNames => {
-                let mut prefs = self.prefs.borrow_mut();
-                prefs.full_names = !prefs.full_names;
-                drop(prefs);
-                self.apply_preferences();
-            }
-            MenuCommand::ToggleFolderBrackets => {
-                let mut prefs = self.prefs.borrow_mut();
-                prefs.folder_brackets = !prefs.folder_brackets;
-                drop(prefs);
-                self.apply_preferences();
-            }
-            MenuCommand::ToggleFitColumns => {
-                let mut prefs = self.prefs.borrow_mut();
-                prefs.fit_columns = !prefs.fit_columns;
-                drop(prefs);
-                self.apply_preferences();
-            }
-            MenuCommand::ToggleUpdates => {
-                let mut prefs = self.prefs.borrow_mut();
-                prefs.update_check = !prefs.update_check;
-                drop(prefs);
-                self.apply_preferences();
-                self.check_when_due();
-            }
             MenuCommand::CheckUpdates => self.check_for_update(true),
             MenuCommand::ShowUpdate => self.show_update(),
             MenuCommand::EditSettings => {
                 // Save first, so the file shows this session; edits apply on
-                // Reload settings.
+                // Reload fn.ini.
                 self.save_settings();
                 let target = self.hwnd.0 as usize;
-                shell::open(self.settings.path().to_path_buf(), move |message| {
-                    post_error(target, message)
-                });
+                let file = self.settings.borrow().path().to_path_buf();
+                shell::open(file, move |message| post_error(target, message));
                 return;
             }
             MenuCommand::ReloadSettings => {
-                if let Some(settings) = self.settings.read() {
-                    let file = Prefs::from(&settings);
-                    let before = self.on_disk.replace(file.clone());
-                    let mut prefs = self.prefs.borrow_mut();
-                    // Shortcuts and colors live in the file. Theme and bar are
-                    // also menu choices: take them only if the file changed them.
-                    prefs.keys = file.keys;
-                    prefs.extension_colors = file.extension_colors;
-                    prefs.font = file.font;
-                    prefs.editor = file.editor;
-                    self.archives.set_winrar(&file.winrar);
-                    prefs.winrar = file.winrar;
-                    prefs.unpack_ask_gb = file.unpack_ask_gb;
-                    prefs.unpack_ask_files = file.unpack_ask_files;
-                    prefs.compare_seconds = file.compare_seconds;
-                    if file.theme != before.theme {
-                        prefs.theme = file.theme;
-                    }
-                    if file.update_check != before.update_check {
-                        prefs.update_check = file.update_check;
-                    }
-                    if file.programs_first != before.programs_first {
-                        prefs.programs_first = file.programs_first;
-                    }
-                    if file.full_names != before.full_names {
-                        prefs.full_names = file.full_names;
-                    }
-                    if file.folder_brackets != before.folder_brackets {
-                        prefs.folder_brackets = file.folder_brackets;
-                    }
-                    if file.fit_columns != before.fit_columns {
-                        prefs.fit_columns = file.fit_columns;
-                    }
-                    if file.function_keys != before.function_keys {
-                        prefs.function_keys = file.function_keys;
-                    }
-                    drop(prefs);
-                    self.apply_preferences();
-                }
+                self.reload_settings();
+                self.check_when_due();
             }
         }
         // Unless the command opened a prompt or a window of its own, which
@@ -3147,6 +3558,88 @@ impl App {
             .map_or(self.views[0].list, |nav| self.view(nav.active()).list);
         // SAFETY: moves focus to a live list of this thread.
         let _ = unsafe { SetFocus(Some(list)) };
+    }
+
+    /// Takes over what was edited in the file.
+    fn reload_settings(&self) {
+        let Some(settings) = self.settings.borrow().read() else {
+            return;
+        };
+        let file = Prefs::from(&settings);
+        let before = self.on_disk.replace(file.clone());
+        self.change_prefs(&before, &file);
+    }
+
+    fn change_prefs(&self, before: &Prefs, after: &Prefs) {
+        let mut prefs = self.prefs.borrow_mut();
+        prefs.take_changes(before, after);
+        self.archives.set_winrar(&prefs.winrar);
+        drop(prefs);
+        self.apply_preferences();
+    }
+
+    fn show_settings(&self) {
+        // The window would hide what the file says otherwise.
+        self.reload_settings();
+        let settings = self.current_settings();
+        let shown = RefCell::new(Prefs::from(&settings));
+        let apply = |settings: Settings, portable: Option<bool>| {
+            let after = Prefs::from(&settings);
+            self.change_prefs(&shown.replace(after.clone()), &after);
+            match portable {
+                Some(portable) => self.move_settings(portable),
+                None => self.save_settings(),
+            }
+            self.check_when_due();
+            self.settings_place()
+        };
+        settings_window::open(self.hwnd, &settings, &self.settings_place(), &apply);
+    }
+
+    fn settings_place(&self) -> Place {
+        let file = self.settings.borrow().path().to_path_buf();
+        let chosen = std::env::var_os("FERRUM_SETTINGS").is_none();
+        let choice = chosen && profile_folder().is_some();
+        Place {
+            portable: choice.then(|| file.parent() == program_folder().as_deref()),
+            file,
+        }
+    }
+
+    /// Keeps the settings beside the program from now on, or in the profile.
+    fn move_settings(&self, portable: bool) {
+        if transfer::running() {
+            self.save_settings();
+            self.warn("The settings can be moved when all transfers have ended.");
+            return;
+        }
+        let folder = if portable {
+            program_folder()
+        } else {
+            profile_folder()
+        };
+        let Some(folder) = folder else {
+            return;
+        };
+        let settings = self.current_settings();
+        let moved = self
+            .settings
+            .borrow()
+            .move_to(&folder, &settings, !portable);
+        match moved {
+            Ok(file) => {
+                transfer::find_interrupted(self.hwnd, file.folder().join("jobs"));
+                *self.settings.borrow_mut() = file;
+                *self.on_disk.borrow_mut() = Prefs::from(&settings);
+            }
+            Err(error) => {
+                self.save_settings();
+                self.warn(&format!(
+                    "The settings stay where they are. They could not be moved to\n{}\n\n{error}",
+                    folder.display()
+                ));
+            }
+        }
     }
 
     /// The check at the start, if it is wanted and a day has passed.
@@ -3218,6 +3711,7 @@ impl App {
             view.apply_palette(&theme.palette);
         }
         dark::frame(self.hwnd, theme.palette.is_dark());
+        menu_bar::set_popups(theme.palette.shade.map(|_| theme.palette.is_dark()));
         self.strip.set_dark(theme.palette.is_dark());
         self.strip.set_font(theme.font);
         // Replacing drops the old theme, deleting fonts no control uses now.
@@ -3234,9 +3728,17 @@ impl App {
                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
             )
         };
+        menu_bar::repaint(self.hwnd);
     }
 
     fn handle(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        // Not borrowed while Windows paints the frame.
+        let palette = self.theme.try_borrow().map(|theme| theme.palette);
+        if let Ok(palette) = palette
+            && let Some(done) = menu_bar::handle(self.hwnd, msg, wparam, lparam, &palette)
+        {
+            return Some(done);
+        }
         match msg {
             WM_SIZE => {
                 self.layout();
@@ -3253,6 +3755,21 @@ impl App {
             background::WM_APP_BACKGROUND => {
                 self.show_transfers();
                 Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == QUICK_TIMER => {
+                self.load_quick();
+                Some(LRESULT(0))
+            }
+            WM_APP_QUICK_LOADED => {
+                // SAFETY: posted only by `load_quick`, which leaks the box
+                // into lParam; ownership returns here.
+                let loaded = unsafe { Box::from_raw(lparam.0 as *mut QuickLoaded) };
+                self.on_quick_loaded(*loaded);
+                Some(LRESULT(0))
+            }
+            viewer::WM_APP_QUICK_KEY => {
+                let key = VIRTUAL_KEY(wparam.0 as u16);
+                Some(LRESULT(self.on_quick_key(key, lparam.0 != 0).into()))
             }
             WM_TIMER if wparam.0 == TRANSFER_TIMER => {
                 self.show_transfers();
@@ -3435,16 +3952,7 @@ impl App {
                 // SAFETY: WM_APP_ERROR is only posted by `post_error`, which
                 // leaks a Box<String> into lParam; ownership returns here.
                 let message = unsafe { Box::from_raw(lparam.0 as *mut String) };
-                let caption = HSTRING::from(ferrum_core::APP_NAME);
-                // SAFETY: owner and strings are valid for the call.
-                unsafe {
-                    MessageBoxW(
-                        Some(self.hwnd),
-                        &HSTRING::from(*message),
-                        &caption,
-                        MB_OK | MB_ICONWARNING,
-                    );
-                }
+                self.warn(&message);
                 Some(LRESULT(0))
             }
             WM_CTLCOLORSTATIC => {
@@ -3518,8 +4026,10 @@ impl App {
                 if HWND(wparam.0 as *mut _) == self.hwnd
                     && (lparam.0 & 0xFFFF) as u32 == HTCLIENT =>
             {
+                let locked = self.prefs.borrow().lock_split;
+                let cursor = if locked { IDC_ARROW } else { IDC_SIZEWE };
                 // SAFETY: loads and sets a shared system cursor.
-                unsafe { SetCursor(LoadCursorW(None, IDC_SIZEWE).ok()) };
+                unsafe { SetCursor(LoadCursorW(None, cursor).ok()) };
                 Some(LRESULT(1))
             }
             // Only the gap between the panels is not covered by a control.
@@ -3527,7 +4037,7 @@ impl App {
                 self.show_split_menu();
                 Some(LRESULT(0))
             }
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN if !self.prefs.borrow().lock_split => {
                 self.dragging.set(true);
                 // SAFETY: captures the mouse for our own window.
                 unsafe { SetCapture(self.hwnd) };
@@ -3578,6 +4088,20 @@ impl App {
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
                 self.refresh_theme();
+                None
+            }
+            WM_INITMENUPOPUP
+                if self
+                    .shell_menu
+                    .try_borrow()
+                    .is_ok_and(|menu| menu.is_none()) =>
+            {
+                if let Ok(nav) = self.nav.try_borrow() {
+                    // SAFETY: reads the menu of the live main window.
+                    let bar = unsafe { GetMenu(self.hwnd) };
+                    let quick = self.quick.try_borrow().is_ok_and(|quick| quick.is_some());
+                    chrome::show_state(bar, nav.panel(nav.active()), quick);
+                }
                 None
             }
             WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => {
@@ -4170,6 +4694,22 @@ fn unix_now() -> u64 {
     now.map_or(0, |time| time.as_secs())
 }
 
+impl Prefs {
+    /// Takes what differs between `before` and `after`, and leaves the rest.
+    fn take_changes(&mut self, before: &Prefs, after: &Prefs) {
+        macro_rules! take {
+            ($($field:ident)*) => {$(
+                if after.$field != before.$field {
+                    self.$field = after.$field.clone();
+                }
+            )*};
+        }
+        take!(theme font function_keys programs_first full_names fit_columns folder_brackets);
+        take!(keys extension_colors editor winrar unpack_ask_gb unpack_ask_files);
+        take!(compare_seconds update_check lock_split);
+    }
+}
+
 impl From<&Settings> for Prefs {
     fn from(settings: &Settings) -> Self {
         Self {
@@ -4180,6 +4720,7 @@ impl From<&Settings> for Prefs {
             full_names: settings.full_names,
             fit_columns: settings.fit_columns,
             folder_brackets: settings.folder_brackets,
+            lock_split: settings.lock_split,
             keys: settings.keys.clone(),
             extension_colors: settings.extension_colors.clone(),
             editor: settings.editor.clone(),
@@ -4194,6 +4735,7 @@ impl From<&Settings> for Prefs {
             rename_presets: settings.rename_presets.clone(),
             rename_typed: settings.rename_typed.clone(),
             sync_masks: settings.sync_masks.clone(),
+            new_folders: settings.new_folders.clone(),
             copy: settings.copy.clone(),
         }
     }

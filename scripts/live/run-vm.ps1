@@ -1,0 +1,55 @@
+# Runs the live suites in the virtual machine, not on this PC, and shows what failed.
+#   pwsh -File scripts\live\run-vm.ps1 [-Exe <path>] [-Names m2,copy]
+# The machine must be on, with the test account signed in and unlocked. In it,
+# C:\FerrumNavigator has the fixtures and PowerShell 7. What is special to a
+# machine is in local\vm.psd1, see vm.ps1.
+param([string]$Exe, [string[]]$Names)
+. (Join-Path $PSScriptRoot 'suites.ps1')
+. (Join-Path $PSScriptRoot 'vm.ps1')
+if (-not $Exe) { $Exe = Join-Path $PSScriptRoot '..\..\dist\dev\fn.exe' }
+$Exe = (Resolve-Path $Exe).Path; $WinRar = $Vm.WinRar
+$Names = if ($Names) { @($Names -split ',') } else { $Suites }
+$id = Get-Date -Format 'MMdd-HHmmss'; $fn = 'C:\FerrumNavigator'
+$local = "${LocalRoot}\out\vm-$id"; [void][IO.Directory]::CreateDirectory("$local\scripts")
+# Right after signing in, the part of VMware Tools that reaches the desktop is not there yet.
+$wait = [Diagnostics.Stopwatch]::StartNew()
+do { $r = Guest 40 listProcessesInGuest; $ready = -not $VmExit -and $r -match 'explorer\.exe' -and $r -match "owner=[^,]*\\$([regex]::Escape($VmUser.UserName)), cmd=vmtoolsd\.exe"; if (-not $ready) { Start-Sleep 5 } } while (-not $ready -and $wait.Elapsed.TotalSeconds -lt 60)
+if (-not $ready) { throw "the machine is not ready: $($r -split "`n" | Select-Object -Last 1)" }
+if ((Guest 20 fileExistsInGuest "$fn\pwsh\pwsh.exe") -notmatch 'file exists') { throw 'no PowerShell 7 in the machine: it was set back to a snapshot without it' }
+Copy-Item "$PSScriptRoot\*.ps1" "$local\scripts" -Exclude vm.ps1, run-vm.ps1, run-all.ps1
+Compress-Archive "$local\scripts" "$local\scripts.zip"
+$go = @"
+`$fn='$fn'; `$out="`$fn\out\$id"; [void][IO.Directory]::CreateDirectory(`$out); `$env:PATH="`$fn\pwsh;`$env:PATH"; `$env:FERRUM_TEST_ROOT=`$fn
+Add-Type 'using System.Runtime.InteropServices;public static class A{[DllImport("kernel32.dll")]public static extern uint SetThreadExecutionState(uint f);}'
+[void][A]::SetThreadExecutionState([uint32]2147483651)   # the screen stays on while this runs
+Expand-Archive "`$fn\scripts-$id.zip" `$fn -Force
+. "`$fn\scripts\suites.ps1"
+Remove-Item "`$fn\work\*" -Recurse -Force -ErrorAction SilentlyContinue
+foreach(`$n in '$($Names -join "','")'){
+  `$a = (Get-SuiteArguments `$n `$fn '$WinRar') -join ' '
+  `$sw=[Diagnostics.Stopwatch]::StartNew()
+  `$q=Start-Process "`$fn\pwsh\pwsh.exe" "-STA -NoProfile -ExecutionPolicy Bypass -File `$fn\scripts\verify-`$n.ps1 -Exe `$fn\fn-$id.exe `$a" -PassThru -NoNewWindow -RedirectStandardOutput "`$out\`$n.log" -RedirectStandardError "`$out\`$n.err"
+  `$null=`$q.Handle; `$over=-not `$q.WaitForExit(240000); if(`$over){ `$q.Kill(`$true); Get-Process "fn-$id" -ErrorAction Ignore | Stop-Process -Force }
+  `$l=@(Get-Content "`$out\`$n.log"); "`$n `$(if(`$over){'TIMEOUT'}else{"exit=`$(`$q.ExitCode)"}) pass=`$(@(`$l -cmatch '^PASS').Count) sec=`$([int]`$sw.Elapsed.TotalSeconds)" | Add-Content "`$out\summary.txt"
+  @(`$l -cmatch '^FAIL') + @(Get-Content "`$out\`$n.err" | Select-Object -First 5) | Add-Content "`$out\summary.txt" }
+'done' | Add-Content "`$out\summary.txt"
+"@
+[IO.File]::WriteAllText("$local\go.ps1", $go)
+foreach ($c in @("$local\scripts.zip", "$fn\scripts-$id.zip"), @("$local\go.ps1", "$fn\go-$id.ps1"), @($Exe, "$fn\fn-$id.exe")) { $r = Guest 60 copyFileFromHostToGuest $c[0] $c[1]; if ($VmExit) { throw "copying $($c[0]): $r" } }
+$r = Guest 30 runProgramInGuest -noWait -activeWindow -interactive "$fn\pwsh\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -File "$fn\go-$id.ps1"; if ($VmExit) { throw "starting: $r" }
+$sw = [Diagnostics.Stopwatch]::StartNew(); $sum = "$local\summary.txt"
+while ($sw.Elapsed.TotalMinutes -lt 30) { Start-Sleep 10; [void](Guest 20 copyFileFromGuestToHost "$fn\out\$id\summary.txt" $sum); if ((Test-Path $sum) -and (Get-Content $sum -Tail 1) -eq 'done') { break } }
+if ('tabs' -in $Names) { foreach ($n in 'tabs-menu', 'tabs-split', 'tabs-fit', 'tabs-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
+if ('queue' -in $Names) { foreach ($n in 'queue-ask', 'queue-ask-all', 'queue-bar', 'queue-marked', 'queue-progress', 'queue-list', 'queue-light', 'queue-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
+if ('scale' -in $Names) { foreach ($n in 1..4) { [void](Guest 30 copyFileFromGuestToHost "$fn\out\scale-$n.png" "$local\scale-$n.png") } }
+if ('sync' -in $Names) { foreach ($n in 'sync-like-tc', 'sync-asymmetric', 'sync-both') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
+if ('syncrun' -in $Names) { foreach ($n in ,'copy-stopped') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
+if ('rename' -in $Names) { foreach ($n in 'rename-like-tc', 'rename-range', 'rename-problem', 'rename-preview') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
+if ('look' -in $Names) { foreach ($n in 'light','dark','space','branch','branch-dark','pack-light','ask-dark','pack-dark','find-dark','rename-dark','sync-dark','transfers-dark','ask-light','find-light','rename-light','sync-light') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\look-$n.png" "$local\look-$n.png") } }
+if ('settings' -in $Names) { foreach ($n in 'display-dark','programs-dark','general-dark','display-light','menu-dark','menu-light') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\settings-$n.png" "$local\settings-$n.png") } }
+if ('menus' -in $Names) { foreach ($n in 'menus-mark', 'menus-view', 'menus-view-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
+if ('quick' -in $Names) { foreach ($n in 'quick-light', 'quick-folder', 'quick-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
+if ('dialogs' -in $Names) { foreach ($n in 'folder', 'folder-menu', 'delete', 'conflict', 'separator', 'counting', 'folder-light', 'delete-light') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\dialogs-$n.png" "$local\dialogs-$n.png") } }
+if ('mouse' -in $Names) { foreach ($n in 'mouse-rename', 'mouse-hidden', 'theme-light', 'theme-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
+foreach ($n in $Names) { [void](Guest 20 copyFileFromGuestToHost "$fn\out\$id\$n.log" "$local\$n.log") }
+"after $([int]$sw.Elapsed.TotalSeconds) s, logs in $local"; Get-Content $sum

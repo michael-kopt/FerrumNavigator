@@ -4,21 +4,33 @@
 use std::cell::{Cell, RefCell};
 
 use ferrum_core::rename::range_text;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, DrawTextW, GetDC, GetMonitorInfoW,
+    HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SelectObject,
+};
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     EM_GETSEL, EM_SETSEL, LVM_GETCOLUMNWIDTH, LVM_SETCOLUMNWIDTH, WC_BUTTONW, WC_EDITW, WC_STATICW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetKeyState, SetFocus, VK_CONTROL,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DLGTEMPLATE, DS_CENTER, DS_SETFONT, DestroyMenu,
-    DialogBoxIndirectParamW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL,
-    ES_READONLY, EndDialog, GWLP_USERDATA, GetClientRect, GetDlgItem, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, HMENU, MF_GRAYED, MF_SEPARATOR, MF_STRING, MapDialogRect,
-    SM_CXVSCROLL, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_STYLE, WM_COMMAND, WM_GETFONT,
-    WM_INITDIALOG, WM_SETFONT, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_HSCROLL, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DLGTEMPLATE, DM_SETDEFID, DS_CENTER, DS_SETFONT,
+    DestroyMenu, DialogBoxIndirectParamW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_NOHIDESEL, ES_READONLY, EndDialog, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect,
+    GetDlgItem, GetParent, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HMENU,
+    IDI_INFORMATION, IDI_QUESTION, IDI_WARNING, IMAGE_ICON, LR_SHARED, LoadImageW, MB_ICONWARNING,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MapDialogRect, MoveWindow, SM_CXVSCROLL, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_COMMAND, WM_GETFONT, WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY, WM_SETFONT, WM_SETICON,
+    WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_HSCROLL, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -29,8 +41,18 @@ const BS_DEFPUSHBUTTON: u32 = 0x0001;
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const ID_OK: u16 = 1;
 const ID_CANCEL: u16 = 2;
+const ID_YES: u16 = 6;
+const ID_NO: u16 = 7;
+/// The text and the icon of a message, as in the message boxes of Windows.
+const ID_MESSAGE: u16 = 0xFFFF;
+const ID_ICON: u16 = 20;
 const ID_TEXT: u16 = 101;
 const ID_RESULT: u16 = 102;
+
+const SS_ICON: u32 = 0x0003;
+const SS_NOPREFIX: u32 = 0x0080;
+const SS_EDITCONTROL: u32 = 0x2000;
+const STM_SETICON: u32 = 0x0170;
 /// Three of them.
 const ID_CHOICE: u16 = 110;
 
@@ -75,20 +97,27 @@ pub fn menu_below(owner: HWND, button: HWND, items: &[MenuItem]) -> Option<usize
     menu_at(owner, (at.left, at.bottom), items)
 }
 
-enum Event {
+pub enum Event {
     Command(u16),
     Tick,
 }
 
-struct Dialog<'a> {
-    title: &'a str,
-    build: &'a dyn Fn(HWND),
-    on: &'a dyn Fn(HWND, Event),
+pub struct Dialog<'a> {
+    pub title: &'a str,
+    pub build: &'a dyn Fn(HWND),
+    pub on: &'a dyn Fn(HWND, Event),
+    /// Asked when OK is pressed; `false` leaves the window open.
+    pub ready: &'a dyn Fn(HWND) -> bool,
 }
 
 /// Runs a modal dialog of a size in dialog units. Returns whether it was
 /// left with OK; `on` hears of that first.
-fn run(owner: HWND, size: (i16, i16), dialog: &Dialog) -> bool {
+pub fn run(owner: HWND, size: (i16, i16), dialog: &Dialog) -> bool {
+    run_to_end(owner, size, dialog) == ID_OK as isize
+}
+
+/// The same, with the id of the button that ended it.
+fn run_to_end(owner: HWND, size: (i16, i16), dialog: &Dialog) -> isize {
     let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WINDOW_STYLE((DS_SETFONT | DS_CENTER) as u32);
     // The template: no menu, the usual class, no title yet, and the font.
     // The controls are made in WM_INITDIALOG.
@@ -104,7 +133,7 @@ fn run(owner: HWND, size: (i16, i16), dialog: &Dialog) -> bool {
         .collect();
     // SAFETY: the template is complete and aligned; it and `dialog` outlive
     // the modal loop, after which nothing refers to them.
-    let result = unsafe {
+    unsafe {
         DialogBoxIndirectParamW(
             GetModuleHandleW(None).ok().map(Into::into),
             template.as_ptr().cast::<DLGTEMPLATE>(),
@@ -112,8 +141,7 @@ fn run(owner: HWND, size: (i16, i16), dialog: &Dialog) -> bool {
             Some(dialog_proc),
             LPARAM((&raw const *dialog) as isize),
         )
-    };
-    result == ID_OK as isize
+    }
 }
 
 extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
@@ -132,8 +160,11 @@ extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_INITDIALOG => {
             (dialog.build)(hwnd);
             crate::skin::dress(hwnd);
-            // SAFETY: a title and a timer for this live window.
+            let icon = LPARAM(crate::chrome::app_icon().0 as isize);
+            // SAFETY: a title, the shared icon and a timer for this live
+            // window.
             unsafe {
+                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(0)), Some(icon));
                 let _ = SetWindowTextW(hwnd, &HSTRING::from(dialog.title));
                 SetTimer(Some(hwnd), 1, 100, None);
             }
@@ -142,8 +173,11 @@ extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u16;
+            if id == ID_OK && !(dialog.ready)(hwnd) {
+                return 1;
+            }
             (dialog.on)(hwnd, Event::Command(id));
-            if matches!(id, ID_OK | ID_CANCEL) {
+            if matches!(id, ID_OK | ID_CANCEL | ID_YES | ID_NO) {
                 // SAFETY: ends this modal dialog.
                 let _ = unsafe { EndDialog(hwnd, id as isize) };
             }
@@ -159,7 +193,7 @@ extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 
 /// Makes a control; the place is left, top, width and height in dialog
 /// units.
-fn child(
+pub fn child(
     dialog: HWND,
     class: PCWSTR,
     text: &str,
@@ -202,9 +236,217 @@ fn child(
     }
 }
 
-fn item(dialog: HWND, id: u16) -> HWND {
+pub fn item(dialog: HWND, id: u16) -> HWND {
     // SAFETY: looks up a child of a live dialog.
     unsafe { GetDlgItem(Some(dialog), i32::from(id)) }.unwrap_or_default()
+}
+
+/// Puts a window into the middle of the screen that `owner` is on.
+pub fn center(hwnd: HWND, owner: HWND, width: i32, height: i32) {
+    let area = work_area(owner);
+    let x = area.left + (area.right - area.left - width) / 2;
+    let y = area.top + (area.bottom - area.top - height) / 2;
+    let (x, y) = (x.max(area.left), y.max(area.top));
+    // SAFETY: moves a live window of this thread.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// The screen that a window is on, without the taskbar.
+pub fn work_area(hwnd: HWND) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a correctly sized out-parameter.
+    let _ =
+        unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) };
+    info.rcWork
+}
+
+/// Tells the user something. Runs a modal loop: hold no borrows.
+pub fn tell(owner: HWND, title: &str, text: &str) {
+    // The number of the button is that of a message box with only this one.
+    message(owner, title, text, IDI_INFORMATION, &[("OK", ID_CANCEL)], 0);
+}
+
+/// The same about something that went wrong.
+pub fn warn(owner: HWND, title: &str, text: &str) {
+    message(owner, title, text, IDI_WARNING, &[("OK", ID_CANCEL)], 0);
+}
+
+/// Asks a question; `risky` makes No the default. Esc is No.
+pub fn ask(owner: HWND, title: &str, text: &str, risky: bool) -> bool {
+    let icon = if risky { IDI_WARNING } else { IDI_QUESTION };
+    let buttons = [("&Yes", ID_YES), ("&No", ID_NO)];
+    message(owner, title, text, icon, &buttons, usize::from(risky)) == ID_YES as isize
+}
+
+/// Waits for the user to have done something.
+pub fn proceed(owner: HWND, title: &str, text: &str) -> bool {
+    let buttons = [("OK", ID_OK), ("Cancel", ID_CANCEL)];
+    message(owner, title, text, IDI_INFORMATION, &buttons, 0) == ID_OK as isize
+}
+
+/// A message box in the colors of the program, as large as its text needs.
+/// Ctrl+C copies the text.
+fn message(
+    owner: HWND,
+    title: &str,
+    text: &str,
+    icon: PCWSTR,
+    buttons: &[(&str, u16)],
+    default: usize,
+) -> isize {
+    let build = |dialog: HWND| build_message(dialog, owner, text, icon, buttons, default);
+    if icon == IDI_WARNING {
+        // SAFETY: plays the sound for warnings.
+        let _ = unsafe { MessageBeep(MB_ICONWARNING) };
+    }
+    let dialog = Dialog {
+        title,
+        build: &build,
+        on: &|_, _| {},
+        ready: &|_| true,
+    };
+    run_to_end(owner, (200, 60), &dialog)
+}
+
+fn build_message(
+    dialog: HWND,
+    owner: HWND,
+    text: &str,
+    icon: PCWSTR,
+    buttons: &[(&str, u16)],
+    default: usize,
+) {
+    // SAFETY: reads the DPI of the live dialog.
+    let dpi = unsafe { GetDpiForWindow(dialog) }.max(96) as i32;
+    let s = |value: i32| value * dpi / 96;
+    let (margin, gap, image) = (s(18), s(8), s(32));
+    let (button, row) = (s(92), s(27));
+    let beside = margin + image + s(14);
+    let area = work_area(owner);
+    let widest = s(460).min(area.right - area.left - beside - 2 * margin);
+
+    let place = [0, 0, 10, 10];
+    child(dialog, WC_STATICW, "", SS_ICON, ID_ICON, place);
+    let style = SS_NOPREFIX | SS_EDITCONTROL;
+    child(dialog, WC_STATICW, text, style, ID_MESSAGE, place);
+    for (index, (label, id)) in buttons.iter().enumerate() {
+        let look = if index == default {
+            BS_DEFPUSHBUTTON
+        } else {
+            0
+        };
+        child(dialog, WC_BUTTONW, label, WS_TABSTOP.0 | look, *id, place);
+    }
+
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut needed = RECT {
+        right: widest,
+        ..Default::default()
+    };
+    // SAFETY: measures with the DC of the live dialog, which is given back
+    // with its old font.
+    unsafe {
+        let font = SendMessageW(dialog, WM_GETFONT, None, None);
+        let dc = GetDC(Some(dialog));
+        let old = SelectObject(dc, HGDIOBJ(font.0 as *mut _));
+        let how = DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+        DrawTextW(dc, &mut wide, &mut needed, how);
+        SelectObject(dc, old);
+        ReleaseDC(Some(dialog), dc);
+    }
+    let row_width = buttons.len() as i32 * (button + gap) - gap;
+    let least = s(300).max(row_width + 2 * margin);
+    let width = (beside + needed.right + s(4) + margin).max(least);
+    let most = area.bottom - area.top - row - 5 * margin;
+    let tall = needed.bottom.min(most);
+    // One line is in the middle of the icon.
+    let down = ((image - tall) / 2).max(0);
+    let bottom = margin + tall.max(image) + margin;
+    let height = bottom + row + s(14);
+
+    let mut frame = RECT {
+        right: width,
+        bottom: height,
+        ..Default::default()
+    };
+    // SAFETY: places live children and the dialog around them, gives the
+    // icon control a shared icon and the buttons a subclass that they lose
+    // when they are destroyed.
+    unsafe {
+        let icon = LoadImageW(None, icon, IMAGE_ICON, image, image, LR_SHARED);
+        if let Ok(icon) = icon {
+            let icon = Some(WPARAM(icon.0 as usize));
+            SendMessageW(item(dialog, ID_ICON), STM_SETICON, icon, None);
+        }
+        let _ = MoveWindow(item(dialog, ID_ICON), margin, margin, image, image, false);
+        let text = item(dialog, ID_MESSAGE);
+        let _ = MoveWindow(
+            text,
+            beside,
+            margin + down,
+            width - beside - margin,
+            tall,
+            false,
+        );
+        let mut x = width - margin - row_width;
+        for (_, id) in buttons {
+            let _ = MoveWindow(item(dialog, *id), x, bottom, button, row, false);
+            let _ = SetWindowSubclass(item(dialog, *id), Some(copy_proc), 1, 0);
+            x += button + gap;
+        }
+        let style = GetWindowLongPtrW(dialog, GWL_STYLE) as u32;
+        let extended = GetWindowLongPtrW(dialog, GWL_EXSTYLE) as u32;
+        let _ = AdjustWindowRectExForDpi(
+            &mut frame,
+            WINDOW_STYLE(style),
+            false,
+            WINDOW_EX_STYLE(extended),
+            dpi as u32,
+        );
+        let first = buttons[default].1;
+        SendMessageW(dialog, DM_SETDEFID, Some(WPARAM(first.into())), None);
+        let _ = SetFocus(Some(item(dialog, first)));
+    }
+    let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+    center(dialog, owner, width, height);
+}
+
+/// Ctrl+C on a button of a message copies its text.
+unsafe extern "system" fn copy_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: works on this live button and its parent.
+    unsafe {
+        if msg == WM_KEYDOWN
+            && wparam.0 == usize::from(b'C')
+            && GetKeyState(i32::from(VK_CONTROL.0)) < 0
+            && let Ok(dialog) = GetParent(hwnd)
+        {
+            let _ = crate::clipboard::set_text(dialog, &get_text(item(dialog, ID_MESSAGE)));
+        }
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(copy_proc), 1);
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
 }
 
 /// A longer text to read, which can be selected and copied.
@@ -230,6 +472,7 @@ pub fn show_text(owner: HWND, title: &str, text: &str) {
         title,
         build: &build,
         on: &|_, _| {},
+        ready: &|_| true,
     };
     run(owner, (420, 260), &dialog);
 }
@@ -312,6 +555,7 @@ pub fn ask_range(owner: HWND, text: &str) -> Option<String> {
         title: "Range",
         build: &build,
         on: &on,
+        ready: &|_| true,
     };
     let ok = run(owner, (240, 104), &dialog);
     answer.take().filter(|_| ok)

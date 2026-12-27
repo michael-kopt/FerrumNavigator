@@ -173,6 +173,10 @@ impl FileOps for WindowsOps {
         Ok(losses)
     }
 
+    fn flush(&self, path: &Path) -> io::Result<()> {
+        flush(path)
+    }
+
     fn finish_unpacked(&self, archive: &Path, target: &Path, entry: &Entry) -> io::Result<Losses> {
         let mut losses = Losses::default();
         if !entry.is_dir() {

@@ -1125,7 +1125,7 @@ mod tests {
         for name in ["n.7z", "n.tar", "n.tgz"] {
             let p = Place::new(&format!("formats-{}", &name[2..]));
             let (report, found, expected) = pack_all(&p, name);
-            assert!(report.is_clean(), "{name}: {}", report.text());
+            assert!(report.is_clean(), "{name}: {}", report.details());
             assert_eq!(report.done.files, 5, "{name}");
             assert_eq!(found, expected, "{name}");
             assert!(expected.len() > 5);
@@ -1139,7 +1139,7 @@ mod tests {
     fn winrar_packs_the_same_as_zip() {
         let p = Place::new("formats-rar");
         let (report, found, expected) = pack_all(&p, "n.rar");
-        assert!(report.is_clean(), "{}", report.text());
+        assert!(report.is_clean(), "{}", report.details());
         assert_eq!(found, expected);
         assert!(!p.files().iter().any(|f| f.contains(".lst")));
     }
@@ -1149,7 +1149,7 @@ mod tests {
         let p = Place::new("gz");
         p.file("src/notes.txt", "some notes");
         let report = p.run(&p.plan(&["notes.txt"], "notes.txt.gz"), "notes.txt.gz");
-        assert!(report.is_clean(), "{}", report.text());
+        assert!(report.is_clean(), "{}", report.details());
         let found = p.contents("notes.txt.gz");
         assert_eq!(found.len(), 1);
         assert!(found[0].contains("notes.txt"), "{found:?}");
@@ -1172,7 +1172,7 @@ mod tests {
             p.1.set(true);
             let ops = p.ops(|_, _| Ok(()));
             let report = p.run_with(&plan, name, ops, &[Answer::Retry, Answer::Skip]);
-            assert_eq!(report.failed.len(), 1, "{name}: {}", report.text());
+            assert_eq!(report.failed.len(), 1, "{name}: {}", report.details());
             assert_eq!(p.contents(name).len(), 2, "{name}");
             // Packing moved the others, and only them.
             let left = ["a.txt", "b.txt", "c.txt"].map(|f| p.at(&format!("src/{f}")).exists());
@@ -1185,7 +1185,7 @@ mod tests {
         let p = Place::new("moved");
         p.1.set(true);
         let (report, found, _) = pack_all(&p, "n.7z");
-        assert!(report.is_clean(), "{}", report.text());
+        assert!(report.is_clean(), "{}", report.details());
         assert!(found.len() > 5);
         assert_eq!(std::fs::read_dir(p.at("src")).unwrap().count(), 0);
         p.file("src/new.txt", "new");
@@ -1218,7 +1218,7 @@ mod tests {
         p.file("src/noise.bin", &noise);
         let plan = p.plan(&["d", "pic.jpg", "none.txt", "noise.bin"], "x.zip");
         let report = p.run(&plan, "x.zip");
-        assert!(report.is_clean(), "{}", report.text());
+        assert!(report.is_clean(), "{}", report.details());
         assert_eq!((report.done.files, report.done.folders), (5, 3));
         let start = String::from_utf8_lossy(&noise[..20]).into_owned();
         assert_eq!(
@@ -1301,7 +1301,7 @@ mod tests {
         assert_eq!(conflicts, [p.at("a.zip/docs").join("OLD.txt")]);
         plan.decide_all(Choice::Overwrite);
         let report = p.run(&plan, "a.zip");
-        assert!(report.is_clean(), "{}", report.text());
+        assert!(report.is_clean(), "{}", report.details());
         assert_eq!(
             unlocked(&p),
             [

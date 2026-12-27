@@ -4,12 +4,36 @@ use std::path::Path;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    GetVolumePathNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
 
 use ferrum_core::{Side, text};
+
+/// What the drive of a folder gives out at least, in bytes. May wait for the
+/// drive.
+pub fn cluster_size(folder: &Path) -> Option<u64> {
+    let folder = crate::fs_enum::wide_path(folder);
+    let mut root = vec![0u16; folder.len() + 2];
+    let (mut sectors, mut bytes) = (0, 0);
+    // SAFETY: strings that end with a zero and out-parameters, all of which
+    // outlive the calls.
+    unsafe {
+        GetVolumePathNameW(PCWSTR(folder.as_ptr()), &mut root).ok()?;
+        let root = PCWSTR(root.as_ptr());
+        GetDiskFreeSpaceW(
+            root,
+            Some(&raw mut sectors),
+            Some(&raw mut bytes),
+            None,
+            None,
+        )
+        .ok()?;
+    }
+    Some(u64::from(sectors) * u64::from(bytes)).filter(|size| *size > 0)
+}
 
 /// lParam is a boxed [`Space`].
 pub const WM_APP_SPACE: u32 = WM_APP + 9;

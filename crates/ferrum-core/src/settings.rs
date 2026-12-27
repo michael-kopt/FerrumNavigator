@@ -19,6 +19,11 @@ use crate::rename::{Preset, Typed};
 use crate::sort::{Sort, SortKey};
 
 const VERSION: u32 = 1;
+/// The settings file, and its name up to 1.1.
+pub const FILE_NAME: &str = "fn.ini";
+const OLD_NAME: &str = "settings.ini";
+/// Beside it: what synchronized folders had in common (see `sync_memory`).
+const SYNC: &str = "sync";
 const END: &str = "end";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +45,8 @@ pub struct Settings {
     pub fit_columns: bool,
     /// Folders are shown as `[name]`.
     pub folder_brackets: bool,
+    /// The mouse does not move the separator between the panels.
+    pub lock_split: bool,
     /// `key.<action>=<chords>` overrides, in file order (see `keymap`).
     pub keys: Vec<(String, String)>,
     pub extension_colors: Vec<ExtensionColor>,
@@ -64,6 +71,8 @@ pub struct Settings {
     pub rename_typed: Typed,
     /// Typed before in the window for synchronizing, the latest first.
     pub sync_masks: Vec<String>,
+    /// The same for new folders.
+    pub new_folders: Vec<String>,
     pub copy: CopySettings,
 }
 
@@ -180,6 +189,7 @@ impl Default for Settings {
             full_names: false,
             fit_columns: false,
             folder_brackets: true,
+            lock_split: false,
             editor: String::new(),
             winrar: String::new(),
             unpack_ask_gb: 10,
@@ -192,6 +202,7 @@ impl Default for Settings {
             rename_presets: Vec::new(),
             rename_typed: Typed::default(),
             sync_masks: Vec::new(),
+            new_folders: Vec::new(),
             copy: CopySettings::default(),
             keys: Vec::new(),
             extension_colors: Vec::new(),
@@ -396,6 +407,7 @@ impl Settings {
             "full_names" => self.full_names = value == "1",
             "fit_columns" => self.fit_columns = value == "1",
             "folder_brackets" => self.folder_brackets = value != "0",
+            "lock_split" => self.lock_split = value == "1",
             "font" => value.clone_into(&mut self.font),
             "editor" => value.clone_into(&mut self.editor),
             "winrar" => value.clone_into(&mut self.winrar),
@@ -415,6 +427,7 @@ impl Settings {
             "branch" => value.clone_into(&mut self.branch),
             "rename_preset" => self.rename_presets.extend(Preset::parse(value)),
             "sync_mask" => self.sync_masks.push(value.to_owned()),
+            "new_folder" => self.new_folders.push(value.to_owned()),
             "copy_options" => self.copy.read(value),
             "copy_show_advanced" => self.copy.advanced = value != "0",
             "packer" => {
@@ -491,6 +504,7 @@ impl Settings {
             "folder_brackets={}\n",
             u8::from(self.folder_brackets)
         ));
+        text.push_str(&format!("lock_split={}\n", u8::from(self.lock_split)));
         text.push_str(&format!("editor={}\n", self.editor));
         text.push_str(&format!("winrar={}\n", self.winrar));
         text.push_str(&format!("unpack_ask_gb={}\n", self.unpack_ask_gb));
@@ -506,6 +520,9 @@ impl Settings {
         self.rename_typed.write(&mut text);
         for mask in self.sync_masks.iter().filter(|m| !m.contains(['\r', '\n'])) {
             text.push_str(&format!("sync_mask={mask}\n"));
+        }
+        for typed in &self.new_folders {
+            text.push_str(&format!("new_folder={typed}\n"));
         }
         self.copy.write(&mut text);
         for color in &self.extension_colors {
@@ -579,6 +596,7 @@ fn sort_key_name(key: SortKey) -> &'static str {
         SortKey::Extension => "ext",
         SortKey::Size => "size",
         SortKey::Modified => "modified",
+        SortKey::Unsorted => "unsorted",
         // Only within a branch view, which is not saved.
         SortKey::Folder => "name",
     }
@@ -592,6 +610,7 @@ fn parse_tab(value: &str) -> Option<SavedTab> {
         "ext" => SortKey::Extension,
         "size" => SortKey::Size,
         "modified" => SortKey::Modified,
+        "unsorted" => SortKey::Unsorted,
         _ => return None,
     };
     let descending = match parts.next()? {
@@ -675,8 +694,94 @@ impl SettingsFile {
         Self { path }
     }
 
+    /// The file to use: the one beside the program, which makes it portable,
+    /// else the one in the user's profile. A file with the old name is
+    /// renamed, or used as it is where that is not possible.
+    pub fn find(program: Option<&Path>, profile: Option<&Path>) -> Self {
+        if let Some(program) = program {
+            let file = program.join(FILE_NAME);
+            // Other programs may keep a file with the old name there.
+            let ours = || {
+                let text = fs::read_to_string(program.join(OLD_NAME)).unwrap_or_default();
+                let mut lines = text.lines().map(str::trim);
+                let first = lines.find(|line| !line.is_empty() && !line.starts_with('#'));
+                first.is_some_and(|line| line.starts_with("version="))
+            };
+            if file.is_file() {
+                return Self::new(file);
+            }
+            if ours() {
+                return Self::renamed(program);
+            }
+        }
+        match profile.or(program) {
+            Some(folder) => Self::renamed(folder),
+            None => Self::new(PathBuf::from(FILE_NAME)),
+        }
+    }
+
+    /// The file in `folder`, after giving an old one its new name.
+    fn renamed(folder: &Path) -> Self {
+        let new = Self::new(folder.join(FILE_NAME));
+        let old = Self::new(folder.join(OLD_NAME));
+        if new.path.exists() {
+            return new;
+        }
+        if old.path.is_file() && fs::rename(&old.path, &new.path).is_err() {
+            return old;
+        }
+        if old.backup_path().is_file() && !new.backup_path().exists() {
+            let _ = fs::rename(old.backup_path(), new.backup_path());
+        }
+        new
+    }
+
+    /// Goes on in another folder, with `settings` and what is known about
+    /// synchronized folders. The old file stays, unless `leave` is set: beside
+    /// the program it would be used again. After an error nothing has changed
+    /// for the program.
+    pub fn move_to(&self, folder: &Path, settings: &Settings, leave: bool) -> io::Result<Self> {
+        let new = Self::new(folder.join(FILE_NAME));
+        if new.path == self.path {
+            new.save(settings)?;
+            return Ok(new);
+        }
+        let from = self.path.with_file_name(SYNC);
+        let mut copied = Vec::new();
+        if let Ok(entries) = fs::read_dir(&from) {
+            let to = folder.join(SYNC);
+            fs::create_dir_all(&to)?;
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    fs::copy(entry.path(), to.join(entry.file_name()))?;
+                    copied.push(entry.path());
+                }
+            }
+        }
+        // Last, as a file beside the program decides which one is used.
+        new.save(settings)?;
+        if leave {
+            match fs::remove_file(&self.path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            let _ = fs::remove_file(self.backup_path());
+            for file in copied {
+                let _ = fs::remove_file(file);
+            }
+            // Only if nothing else is in it.
+            let _ = fs::remove_dir(from);
+        }
+        Ok(new)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn folder(&self) -> &Path {
+        self.path.parent().unwrap_or(&self.path)
     }
 
     fn sibling(&self, suffix: &str) -> PathBuf {
@@ -798,6 +903,8 @@ mod tests {
         settings.full_names = true;
         settings.fit_columns = true;
         settings.folder_brackets = false;
+        settings.lock_split = true;
+        settings.new_folders = vec!["<1-3>part [C]".to_owned(), r"a\b".to_owned()];
         settings.copy.overwrite = Overwrite::Older;
         settings.copy.checked = vec!["verify", "sparse"];
         settings.copy.advanced = true;
@@ -836,6 +943,63 @@ mod tests {
             tag: TabTag::default(),
         });
         settings
+    }
+
+    #[test]
+    fn the_file_beside_the_program_comes_first_and_old_names_go() {
+        let root =
+            crate::testing::temp_root().join(format!("ferrum-places-{}", std::process::id()));
+        let (program, profile) = (root.join("program"), root.join("profile"));
+        fs::create_dir_all(&program).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        let find = || SettingsFile::find(Some(&program), Some(&profile));
+        assert_eq!(find().path(), profile.join("fn.ini"));
+
+        // An old file keeps what is in it.
+        fs::write(profile.join("settings.ini"), sample().to_text()).unwrap();
+        fs::write(profile.join("settings.ini.bak"), "before").unwrap();
+        assert_eq!(find().load().settings, sample());
+        assert!(!profile.join("settings.ini").exists());
+        assert!(profile.join("fn.ini.bak").exists());
+
+        // Somebody else's file is left alone; our own is used.
+        fs::write(program.join("settings.ini"), "[Other]\nversion=3\n").unwrap();
+        assert_eq!(find().path(), profile.join("fn.ini"));
+        assert!(program.join("settings.ini").exists());
+        fs::write(program.join("settings.ini"), "version=1\nend\n").unwrap();
+        assert_eq!(find().path(), program.join("fn.ini"));
+        assert!(!program.join("settings.ini").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn settings_move_with_the_memory_of_synchronized_folders() {
+        let root = crate::testing::temp_root().join(format!("ferrum-moved-{}", std::process::id()));
+        let (program, profile) = (root.join("program"), root.join("profile"));
+        fs::create_dir_all(profile.join("sync")).unwrap();
+        fs::create_dir_all(&program).unwrap();
+        fs::write(profile.join("sync/pair"), "known").unwrap();
+        let file = SettingsFile::new(profile.join("fn.ini"));
+        file.save(&sample()).unwrap();
+        let portable = file.move_to(&program, &sample(), false).unwrap();
+        assert_eq!(portable.path(), program.join("fn.ini"));
+        assert!(profile.join("fn.ini").exists() && profile.join("sync/pair").exists());
+        assert_eq!(fs::read(program.join("sync/pair")).unwrap(), b"known");
+
+        // Back: nothing beside the program says that it is portable.
+        fs::write(program.join("sync/pair"), "newer").unwrap();
+        let back = portable
+            .move_to(&profile, &Settings::default(), true)
+            .unwrap();
+        assert_eq!(back.load().settings, Settings::default());
+        assert_eq!(fs::read(profile.join("sync/pair")).unwrap(), b"newer");
+        assert_eq!(fs::read_dir(&program).unwrap().count(), 0);
+
+        // A folder that cannot be written to.
+        fs::write(root.join("file"), "").unwrap();
+        assert!(back.move_to(&root.join("file"), &sample(), true).is_err());
+        assert!(back.path().exists() && profile.join("sync/pair").exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

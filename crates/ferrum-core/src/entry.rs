@@ -67,6 +67,8 @@ pub struct Entry {
     attributes: Attributes,
     /// The size of a folder was added up.
     counted: bool,
+    /// It is being added up.
+    counting: bool,
     /// Case-folded name used for ordering. Derived once at construction.
     sort_key: Box<str>,
     /// Byte offset of the extension in `sort_key` (after the dot), if any.
@@ -99,6 +101,7 @@ impl Entry {
             modified,
             attributes,
             counted: false,
+            counting: false,
             sort_key,
             ext_start,
             folder: None,
@@ -165,7 +168,16 @@ impl Entry {
     }
 
     pub(crate) fn set_folder_size(&mut self, size: u64) {
-        (self.size, self.counted) = (size, true);
+        (self.size, self.counted, self.counting) = (size, true, false);
+    }
+
+    /// Whether the size of this folder is being added up.
+    pub fn is_counting(&self) -> bool {
+        self.counting
+    }
+
+    pub(crate) fn set_counting(&mut self) {
+        self.counting = true;
     }
 
     pub fn modified(&self) -> Option<SystemTime> {

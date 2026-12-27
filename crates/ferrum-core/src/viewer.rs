@@ -698,6 +698,11 @@ impl<S: Source> Viewer<S> {
     /// Moves to a fraction of the file, as when dragging a scroll bar.
     pub fn seek_fraction(&mut self, fraction: f64, visible: usize) {
         let pos = (self.doc.len as f64 * fraction.clamp(0.0, 1.0)) as u64;
+        self.go_to(pos, visible);
+    }
+
+    /// Shows the row with the byte at `pos` at the top, or the last page.
+    pub fn go_to(&mut self, pos: u64, visible: usize) {
         self.top = self.align(pos);
         self.top = self.top.min(self.max_top(visible));
     }
@@ -976,6 +981,19 @@ fn find_in_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_position_is_found_again_in_a_file_that_grew() {
+        let text = "one\ntwo\nthree\nfour\nfive\n";
+        let mut old = viewer(text.as_bytes());
+        old.down(2, 2);
+        let mut new = viewer(format!("{text}six\n").as_bytes());
+        new.go_to(old.top(), 2);
+        assert_eq!(texts(&mut new, 2), ["three", "four"]);
+        let mut shorter = viewer(b"one\ntwo\n");
+        shorter.go_to(old.top(), 2);
+        assert_eq!(texts(&mut shorter, 2)[0], "one");
+    }
 
     fn viewer(text: &[u8]) -> Viewer<Memory> {
         Viewer::new(Memory(text.to_vec()))

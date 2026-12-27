@@ -418,6 +418,93 @@ fn parse_mask(mask: &str, defaults: Counter) -> Result<Vec<Part>, String> {
     Ok(parts)
 }
 
+/// The names of the folders to make for what was typed. `under` is what the
+/// placeholders stand for; without `named` there is nothing under the
+/// cursor, and it only says which folder this is.
+///
+/// They are those of the masks, but whatever is not one stays as it is, as
+/// folders are often called `Photos [2026]`. `<1-10>` makes ten of them, which
+/// `[C]` counts.
+pub fn folder_names(
+    typed: &str,
+    under: &Item,
+    named: bool,
+    clock: Clock,
+) -> Result<Vec<String>, String> {
+    let mut counter = Counter::default();
+    let mut count = 1;
+    let mut mask = typed.to_owned();
+    if let Some((before, rest)) = typed.split_once('<')
+        && let Some((inside, after)) = rest.split_once('>')
+        && let Some((from, to)) = inside.split_once('-')
+        && let (Some(first), Some(last)) = (number(from), number(to))
+    {
+        if last < first || last - first >= MOST_FOLDERS {
+            return Err(format!(
+                "<{inside}> has to go up, by less than {MOST_FOLDERS}."
+            ));
+        }
+        mask = format!("{before}{after}");
+        count = (last - first + 1) as usize;
+        counter.start = first;
+        counter.digits = from.len().clamp(1, Counter::MOST_DIGITS);
+    }
+    let parts = folder_parts(&mask, counter);
+    if count > 1 && !parts.iter().any(|part| matches!(part, Part::Counter(_))) {
+        return Err("Type [C] where the numbers belong.".to_owned());
+    }
+    let of_item = |part: &Part| {
+        use Field::{Both, Extension, Name};
+        matches!(part, Part::Size | Part::Field(Name | Both | Extension, _))
+    };
+    if !named && parts.iter().any(of_item) {
+        return Err("There is nothing under the cursor whose name could be used.".to_owned());
+    }
+    (0..count)
+        .map(|index| fill(&parts, under, index, clock))
+        .collect()
+}
+
+const MOST_FOLDERS: u64 = 1000;
+
+fn folder_parts(mask: &str, counter: Counter) -> Vec<Part> {
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut rest = mask;
+    while let Some(at) = rest.find('[') {
+        text.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let bracket = [("[[]", "["), ("[]]", "]")]
+            .into_iter()
+            .find_map(|(typed, meant)| Some((rest.strip_prefix(typed)?, meant)));
+        if let Some((after, meant)) = bracket {
+            text.push_str(meant);
+            rest = after;
+            continue;
+        }
+        let known = rest[1..].split_once(']').and_then(|(inside, after)| {
+            if let Some(value) = variable(inside).and_then(|name| std::env::var(name).ok()) {
+                return Some((vec![Part::Text(value)], after));
+            }
+            // Numbers are years rather than places in the path.
+            let place = inside.starts_with(|c: char| c == '-' || c.is_ascii_digit());
+            let known = placeholder(inside, counter).filter(|_| !place)?;
+            Some((known, after))
+        });
+        if let Some((known, after)) = known {
+            parts.push(Part::Text(std::mem::take(&mut text)));
+            parts.extend(known);
+            rest = after;
+        } else {
+            text.push('[');
+            rest = &rest[1..];
+        }
+    }
+    text.push_str(rest);
+    parts.push(Part::Text(text));
+    parts
+}
+
 fn variable(text: &str) -> Option<&str> {
     let name = text.strip_prefix('%')?.strip_suffix('%')?;
     // Others would make `var` panic.
@@ -851,9 +938,8 @@ fn change_case(name: &str, is_folder: bool, case: Case) -> String {
     new
 }
 
-/// New names from the bytes of a text file, one on each line, for `count`
-/// items.
-pub fn read_names(bytes: &[u8], count: usize) -> Result<Vec<String>, String> {
+/// The lines of a text file, without empty ones at the end.
+pub fn read_lines(bytes: &[u8]) -> Result<Vec<String>, String> {
     let text = match bytes {
         [0xFF, 0xFE, rest @ ..] => {
             let units: Vec<u16> = rest
@@ -874,6 +960,13 @@ pub fn read_names(bytes: &[u8], count: usize) -> Result<Vec<String>, String> {
     while names.last().is_some_and(String::is_empty) {
         names.pop();
     }
+    Ok(names)
+}
+
+/// New names from the bytes of a text file, one on each line, for `count`
+/// items.
+pub fn read_names(bytes: &[u8], count: usize) -> Result<Vec<String>, String> {
+    let names = read_lines(bytes)?;
     if names.len() != count {
         return Err(format!(
             "The file must have one name on each line, for {count} items. It has {} lines.",
@@ -1227,6 +1320,41 @@ mod tests {
         };
         let renamer = Renamer::new(&masks("[N]x", "[E]")).unwrap();
         assert_eq!(renamer.propose(&folder, 0, CLOCK).as_deref(), Ok("v1.2x"));
+    }
+
+    #[test]
+    fn folder_names_are_filled_in_and_counted() {
+        let clock = Clock {
+            parts: &|_| Some([2026, 12, 26, 9, 5, 7]),
+            date: &|_| Some("26/12/2026".to_owned()),
+            time: &|_| Some("09:05".to_owned()),
+        };
+        let mut under = item(r"D:\Trips\Rome\day one.txt");
+        under.modified = Some(SystemTime::UNIX_EPOCH);
+        let names = |typed: &str| folder_names(typed, &under, true, clock).map(|n| n.join("|"));
+        for (typed, made) in [
+            ("plain", "plain"),
+            (r"a\b", r"a\b"),
+            ("[N]", "day one"),
+            ("[A] [E]", "day one.txt txt"),
+            ("[P] [YMD] [hms]", "Rome 20261226 090507"),
+            (r"[G]\[d] [t]", r"Trips\26-12-2026 09.05"),
+            ("[U][N][n] x", "DAY ONE x"),
+            ("<1-3>part [C]", "part 1|part 2|part 3"),
+            ("<09-10>[C] of [P]", "09 of Rome|10 of Rome"),
+            // No placeholders.
+            ("Photos [2026]", "Photos [2026]"),
+            ("[1080p] [N", "[1080p] [N"),
+            ("a [x [N]]", "a [x day one]"),
+            ("[[]N[]]", "[N]"),
+        ] {
+            assert_eq!(names(typed).as_deref(), Ok(made), "{typed}");
+        }
+        assert!(names("<1-3>part").unwrap_err().contains("[C]"));
+        assert!(names("<3-1>[C]").is_err() && names("<1-1001>[C]").is_err());
+        assert!(names("<1-1000>[C]").is_ok());
+        assert!(folder_names("[N]", &under, false, clock).is_err());
+        assert_eq!(folder_names("[P]", &under, false, clock).unwrap(), ["Rome"]);
     }
 
     #[test]

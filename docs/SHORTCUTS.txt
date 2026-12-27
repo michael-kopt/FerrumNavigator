@@ -1,8 +1,8 @@
 FERRUM NAVIGATOR - SHORTCUTS
 
 The third column is the name of the command in the settings file, where a
-shortcut can be changed (Options > Edit settings file, then Options > Reload
-settings):
+shortcut can be changed (Options > Edit fn.ini, then Options > Reload
+fn.ini):
 
     key.copy=F5, Ctrl+Shift+C
     key.new_folder=
@@ -45,17 +45,35 @@ Ctrl+Shift+A            List of all tabs                        tab_list
 
 Insert                  Mark, and go to the next item           toggle_mark
 Space                   The same; adds up the size of a folder  mark_size
-Ctrl+A                  Mark everything                         mark_all
+Ctrl+A, Ctrl+Num+       Mark everything                         mark_all
+Ctrl+Num-               Unmark everything                       unmark_all
 Num+                    Mark by mask                            mark_mask
 Num-                    Unmark by mask                          unmark_mask
 Num*                    Invert the marks of files               invert_marks
 Shift+Num*              Invert the marks of folders too         invert_marks_all
-Ctrl+S                  Quick filter                            filter
+Alt+Num+                Mark files with the same extension      mark_extension
+                        Keep the marks for later                save_marks
+Num/                    Bring them back, also after a job       restore_marks
+                        Write the marked names to a text file   save_marks_file
+                        Mark what a text file names             load_marks_file
+
+                        Names to the clipboard                  copy_names
+                        The same, with their path               copy_paths
+                        With size, date and attributes          copy_details
+                        With all of that                        copy_path_details
+
+Ctrl+F10                Show all files                          show_all
+Ctrl+F11                Show only programs and folders          show_programs
+                        Show only what is marked now            show_marked
+Ctrl+S, Ctrl+F12        Quick filter                            filter
 
 Ctrl+F3                 Sort by name                            sort_name
 Ctrl+F4                 Sort by extension                       sort_extension
 Ctrl+F5                 Sort by date                            sort_modified
 Ctrl+F6                 Sort by size                            sort_size
+Ctrl+F7                 Not sorted: as Windows lists the files  sort_none
+                        The same order the other way round      sort_reverse
+Ctrl+Q                  Quick view of the file under the cursor quick_view
 Ctrl+B                  Branch view: all files below, and back  branch_view
 Ctrl+Shift+B            Branch view with depth and exclusions   branch_options
 
@@ -64,6 +82,7 @@ F4                      Edit                                    edit
 F5                      Copy                                    copy
 F6                      Move                                    move
                         Background transfers                    background_transfers
+                        Settings                                settings
 F7                      New folder                              new_folder
 F8, Delete              Move to the Recycle Bin                 delete
 Shift+F8, Shift+Delete  Delete permanently                      delete_permanently
@@ -75,6 +94,7 @@ Alt+F9                  Unpack archives                         unpack
 Alt+F7                  Find files                              find_files
 Shift+F2                Compare the panels, mark differences    compare
 Ctrl+F2                 The same, by contents                   compare_contents
+                        Compare, and hide the same files        compare_hide_same
 Ctrl+Shift+S            Synchronize two folder trees            synchronize
 Shift+F10, Menu         Explorer's menu for the marked items    context_menu
 Alt+F4                  Exit                                    exit
@@ -107,7 +127,7 @@ With the mouse in the panels
                                           later it is there, too. * is a locked
                                           tab
   Drag the gap between the panels         Share the width; a right click offers
-                                          20/80 to 80/20
+                                          20/80 to 80/20, and to lock it
 
 In the viewer (F3)
   H or 3, 1       Hexadecimal, text
@@ -117,6 +137,12 @@ In the viewer (F3)
   F3, Shift+F3    Next, previous match
   Esc             Stop the search; close
 
+In the quick view (Ctrl+Q), which takes the place of the other panel
+  Tab             Into the quick view, to scroll and search with the keys of
+                  the viewer, and back
+  Esc             Back to the panel
+  Ctrl+Q          Close it; so does going to the other panel
+
 In the window for copying and moving
   Enter           Start
   F2              Start when the transfers before this one have ended
@@ -124,10 +150,19 @@ In the window for copying and moving
   F8              Choose a type of files
   Alt+A           Show or hide the advanced options
 
+In the window for a new folder (F7)
+  a\b\c           Makes every level
+  Alt++           Placeholders: name, date, time and so on, as for renaming
+  <1-10>part [C]  Makes ten folders, part 1 to part 10
+  Other text in brackets stays as it is.
+
+In messages and questions
+  Ctrl+C          Copy the text
+
 In the window for packing
   The name of the archive decides the format: .zip, .7z, .rar, .tar, .tgz
   or .gz. Files can be added later only to ZIP archives. RAR needs WinRAR
-  (winrar= in the settings file); .gz holds a single file.
+  (Options > Settings > Programs); .gz holds a single file.
 
 In the windows for finding, renaming and synchronizing
   Alt+letter      The field or button with that letter underlined

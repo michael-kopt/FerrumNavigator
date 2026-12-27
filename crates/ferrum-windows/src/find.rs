@@ -41,18 +41,18 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, GWLP_USERDATA,
     GetClientRect, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
-    IDC_ARROW, IsChild, IsDialogMessageW, IsIconic, KillTimer, LoadCursorW, MB_ICONWARNING, MB_OK,
-    MSG, MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW, RegisterClassExW,
-    SPI_GETNONCLIENTMETRICS, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DPICHANGED,
-    WM_KEYDOWN, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
-    WS_TABSTOP, WS_VISIBLE,
+    IDC_ARROW, IsChild, IsDialogMessageW, IsIconic, KillTimer, LoadCursorW, MSG, MoveWindow,
+    NONCLIENTMETRICSW, PostMessageW, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_RESTORE,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_KEYDOWN, WM_NCDESTROY, WM_NOTIFY,
+    WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::accessible;
+use crate::dialogs;
 use crate::format;
 use crate::format::local_midnight;
 use crate::fs_enum::FindFileEnumerator;
@@ -715,15 +715,9 @@ impl Finder {
     }
 
     fn warn(&self, field: HWND, message: &str) {
-        // SAFETY: a modal message box owned by this window; then the field
-        // with the problem gets the focus.
+        dialogs::warn(self.hwnd, "Find files", message);
+        // SAFETY: the field with the problem gets the focus.
         unsafe {
-            MessageBoxW(
-                Some(self.hwnd),
-                &HSTRING::from(message),
-                w!("Find files"),
-                MB_OK | MB_ICONWARNING,
-            );
             let _ = SetFocus(Some(field));
             SendMessageW(field, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
@@ -989,15 +983,7 @@ impl Finder {
             return;
         }
         if let Err(message) = viewer::open(viewer::Subject::File(path), self.hwnd) {
-            // SAFETY: a modal message box owned by this window.
-            unsafe {
-                MessageBoxW(
-                    Some(self.hwnd),
-                    &HSTRING::from(message),
-                    w!("Find files"),
-                    MB_OK | MB_ICONWARNING,
-                );
-            }
+            dialogs::warn(self.hwnd, "Find files", &message);
         }
     }
 

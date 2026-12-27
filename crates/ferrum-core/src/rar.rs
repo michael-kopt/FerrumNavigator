@@ -606,8 +606,8 @@ pub(crate) fn unpack(
     }
     let program = program.ok_or_else(|| {
         io::Error::other(
-            "RAR archives are unpacked with WinRAR. Enter its folder in the settings file \
-             (Edit settings file in the menu), for example:\nwinrar=C:\\Program Files\\WinRAR",
+            "RAR archives are unpacked with WinRAR. Set its folder in Options > Settings > \
+             Programs.",
         )
     })?;
     if file.size == 0 {
@@ -1007,7 +1007,7 @@ mod tests {
             let content = archives.content(&path, &AtomicBool::new(false));
             content.unwrap_err().to_string()
         };
-        assert!(error("docs/Grüße 中文.txt").contains("winrar="));
+        assert!(error("docs/Grüße 中文.txt").contains("WinRAR"));
         assert!(error("secret").contains("password"));
         assert!(error("link").contains("not supported"));
         assert_eq!(program(""), None);

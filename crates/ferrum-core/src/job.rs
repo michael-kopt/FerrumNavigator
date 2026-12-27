@@ -7,9 +7,10 @@
 //! 3. The copy is verified: size and time by default, every byte on request.
 //! 4. The target must still be what the user approved replacing, or still
 //!    absent. Then the copy is renamed into place.
-//! 5. For a move, the source is removed last, and only if it did not change
-//!    meanwhile and nothing was lost on the way (such as extra data streams
-//!    on a FAT drive).
+//! 5. For a move, the source is removed last: once the copy is on the disk,
+//!    and only if it did not change meanwhile and nothing was lost on the way
+//!    (such as extra data streams on a FAT drive). The next file is copied
+//!    while the disk is still busy with this one.
 //!
 //! A step that fails asks what to do through [`Job::question`]: retry, skip
 //! or stop. Steps that depend on a folder that could not be made are left
@@ -22,6 +23,7 @@ use std::io::{self, Read};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -71,8 +73,9 @@ pub type FileId = (u64, [u8; 16]);
 /// The file operations a job needs from the platform.
 pub trait FileOps: Enumerator {
     /// Copies a file with its times, attributes and streams to `staged`,
-    /// which must not exist. `durable`: flush it to the disk. `progress`
-    /// gets the bytes copied so far and returns `false` to stop.
+    /// which must not exist. `durable`: flush it to the disk at once, as
+    /// with [`FileOps::flush`]. `progress` gets the bytes copied so far and
+    /// returns `false` to stop.
     fn copy_file(
         &self,
         source: &Path,
@@ -81,6 +84,11 @@ pub trait FileOps: Enumerator {
         keep: Keep,
         progress: &mut dyn FnMut(u64) -> bool,
     ) -> io::Result<Losses>;
+
+    /// Waits until the file is on the disk.
+    fn flush(&self, path: &Path) -> io::Result<()> {
+        File::options().write(true).open(path)?.sync_all()
+    }
 
     /// Puts the steps in the order that suits these operations best, before
     /// the first is run. Folders still come before their contents.
@@ -273,6 +281,55 @@ pub enum Kept {
     WouldLose(Vec<String>),
     /// Also a folder that is not empty.
     CannotRemove(String),
+    /// Nobody knows whether the copy is on the disk.
+    NotWritten(String),
+}
+
+/// A moved file whose copy is in place. The original goes once the copy is
+/// on the disk, which may take as long as copying it did.
+struct Moved {
+    source: PathBuf,
+    target: PathBuf,
+    /// What the original was when it was copied.
+    before: Stamp,
+    /// Whether the copy was flushed already.
+    written: bool,
+}
+
+/// Lets a thread of its own finish moved files, so that the next one can be
+/// copied meanwhile.
+struct Settler {
+    queue: SyncSender<Moved>,
+    settled: Receiver<(PathBuf, Option<Kept>)>,
+    waiting: usize,
+}
+
+/// So many files may wait for the disk before the job waits, too.
+const SETTLING: usize = 4;
+
+/// Removes the original of a moved file, or tells why it is still there.
+fn settle(ops: &dyn FileOps, moved: &Moved) -> Option<Kept> {
+    if !moved.written
+        && let Err(error) = ops.flush(&moved.target)
+    {
+        return Some(Kept::NotWritten(JobError::from(error).to_string()));
+    }
+    let removed = match real_metadata(&moved.source).map(|m| real_stamp(&m)) {
+        Ok(now) if now == moved.before => ops.remove_file(&moved.source).map_err(JobError::from),
+        Ok(_) => Err(JobError::SourceChanged),
+        Err(error) => Err(error),
+    };
+    removed.err().and_then(still_there)
+}
+
+/// Why an original that could not be removed is still there, if it is.
+fn still_there(error: JobError) -> Option<Kept> {
+    match error {
+        // Someone else removed it: nothing is kept.
+        JobError::SourceGone | JobError::Io(io::ErrorKind::NotFound, _) => None,
+        JobError::SourceChanged => Some(Kept::Changed),
+        other => Some(Kept::CannotRemove(other.to_string())),
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -302,22 +359,43 @@ impl Report {
             && self.not_run == 0
     }
 
-    /// What did not go as planned, in paragraphs with a heading each.
-    pub fn text(&self) -> String {
+    /// How far it came, in a sentence. `one` and `many` name what was
+    /// counted and `done` what happened to it: "item", "items", "moved".
+    pub fn summary(&self, total: u64, [one, many, done]: [&str; 3]) -> String {
+        let count = self.done.items();
+        let stopped = if self.cancelled { "Stopped. " } else { "" };
+        let noun = |n| if n == 1 { one } else { many };
+        let was = if count == 1 { "was" } else { "were" };
+        if count == 0 {
+            format!("{stopped}Nothing was {done}.")
+        } else if count >= total {
+            format!("{stopped}{count} {} {was} {done}.", noun(count))
+        } else {
+            let rest = if self.cancelled {
+                " The rest was left alone."
+            } else {
+                ""
+            };
+            format!(
+                "{stopped}{count} of {total} {} {was} {done}.{rest}",
+                noun(total)
+            )
+        }
+    }
+
+    /// What did not go as planned, in paragraphs with a heading each. Empty
+    /// if there is nothing of the kind.
+    pub fn details(&self) -> String {
         const SHOWN: usize = 200;
-        let done = &self.done;
-        let count = done.files + done.links + done.renames + done.recycled;
-        let mut text = format!(
-            "{} {} done{}.",
-            count,
-            if count == 1 { "item" } else { "items" },
-            if self.cancelled { ", then stopped" } else { "" }
-        );
+        let mut text = String::new();
         let mut section = |title: &str, lines: Vec<String>| {
             if lines.is_empty() {
                 return;
             }
-            text.push_str(&format!("\n\n{title}"));
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(title);
             for line in lines.iter().take(SHOWN) {
                 text.push_str("\n    ");
                 text.push_str(line);
@@ -345,6 +423,9 @@ impl Report {
                         Kept::Changed => "it changed meanwhile".to_owned(),
                         Kept::WouldLose(what) => format!("the copy lacks {}", what.join(", ")),
                         Kept::CannotRemove(error) => error.clone(),
+                        Kept::NotWritten(error) => {
+                            format!("the copy may not be on the disk yet: {error}")
+                        }
                     };
                     format!("{} - {why}", path.display())
                 })
@@ -364,9 +445,6 @@ impl Report {
                 .map(|path| path.display().to_string())
                 .collect(),
         );
-        if self.not_run > 0 {
-            text.push_str(&format!("\n\nSteps not started: {}", self.not_run));
-        }
         text
     }
 }
@@ -573,6 +651,8 @@ pub(crate) struct Runner<'a> {
     folder_times: HashMap<PathBuf, SystemTime>,
     /// Copies of files with several names, by the source's identity.
     copied: HashMap<FileId, PathBuf>,
+    /// Without it, moved files are finished one after the other.
+    settler: Option<Settler>,
     /// Part of the temporary names, unique to this job.
     pub tag: String,
     pub journal: Option<Journal>,
@@ -600,6 +680,7 @@ impl<'a> Runner<'a> {
             unmoved: HashSet::new(),
             folder_times: HashMap::new(),
             copied: HashMap::new(),
+            settler: None,
             tag: format!(
                 "{:x}-{time:x}-{:x}",
                 std::process::id(),
@@ -610,6 +691,68 @@ impl<'a> Runner<'a> {
     }
 
     fn run(mut self, steps: &[Step], record: Option<&Record>) -> Report {
+        let moves =
+            |step: &Step| matches!(step, Step::CopyFile { remove_source, .. } if *remove_source);
+        if !steps.iter().any(moves) {
+            return self.run_all(steps, record);
+        }
+        thread::scope(|scope| {
+            let ops = self.ops;
+            let (queue, work) = mpsc::sync_channel::<Moved>(SETTLING);
+            let (tell, settled) = mpsc::channel();
+            let settling = thread::Builder::new()
+                .name("file-job-settle".to_owned())
+                .spawn_scoped(scope, move || {
+                    for moved in work {
+                        let kept = settle(ops, &moved);
+                        if tell.send((moved.source, kept)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            if settling.is_ok() {
+                self.settler = Some(Settler {
+                    queue,
+                    settled,
+                    waiting: 0,
+                });
+            }
+            self.run_all(steps, record)
+        })
+    }
+
+    /// Waits until the originals of all files moved so far are dealt with.
+    fn settle_all(&mut self) {
+        let Some(settler) = &mut self.settler else {
+            return;
+        };
+        for _ in 0..std::mem::take(&mut settler.waiting) {
+            let Ok((source, kept)) = settler.settled.recv() else {
+                break;
+            };
+            self.report.kept.extend(kept.map(|kept| (source, kept)));
+        }
+    }
+
+    /// Removes the original of a moved file, now or soon.
+    fn settle(&mut self, moved: Moved) {
+        let moved = match &mut self.settler {
+            Some(settler) => match settler.queue.send(moved) {
+                Ok(()) => {
+                    settler.waiting += 1;
+                    return;
+                }
+                Err(unsent) => unsent.0,
+            },
+            None => moved,
+        };
+        let kept = settle(self.ops, &moved);
+        self.report
+            .kept
+            .extend(kept.map(|kept| (moved.source, kept)));
+    }
+
+    fn run_all(mut self, steps: &[Step], record: Option<&Record>) -> Report {
         self.journal = record.and_then(|r| Journal::create(r, &self.tag, steps.len()).ok());
         let started = Instant::now();
         let (mut bytes, mut items) = (0, 0);
@@ -638,6 +781,7 @@ impl<'a> Runner<'a> {
             state.progress.current_bytes = 0;
             state.progress.current_size = 0;
         }
+        self.settle_all();
         self.report.elapsed = started.elapsed();
         if let Some(journal) = self.journal.take() {
             journal.close();
@@ -771,6 +915,13 @@ impl<'a> Runner<'a> {
     }
 
     fn execute(&mut self, index: usize, step: &Step) -> Result<(), Halt> {
+        // The others may need the originals gone, such as removing a folder.
+        if !matches!(
+            step,
+            Step::CopyFile { .. } | Step::MakeFolder { .. } | Step::FinishFolder { .. }
+        ) {
+            self.settle_all();
+        }
         match step {
             Step::MakeFolder { source, target } => {
                 if let Some(source) = source
@@ -951,13 +1102,8 @@ impl<'a> Runner<'a> {
 
     pub(crate) fn keep_on_error(&mut self, source: &Path, removed: Result<(), JobError>) {
         if let Err(error) = removed {
-            let kept = match error {
-                // Someone else removed it: nothing is kept.
-                JobError::SourceGone | JobError::Io(io::ErrorKind::NotFound, _) => return,
-                JobError::SourceChanged => Kept::Changed,
-                other => Kept::CannotRemove(other.to_string()),
-            };
-            self.report.kept.push((source.to_path_buf(), kept));
+            let kept = still_there(error).map(|kept| (source.to_path_buf(), kept));
+            self.report.kept.extend(kept);
         }
     }
 
@@ -1050,8 +1196,10 @@ impl<'a> Runner<'a> {
         // Looked up whatever the count: a move takes the names away one by
         // one, so the last one is alone.
         let other = id.and_then(|id| self.copied.get(&id).cloned());
+        // Kept permissions may not allow opening the copy again to flush it.
+        let written = remove_source && self.options.keep.permissions;
         let result = self
-            .stage(source, &staged, before, remove_source, other.as_deref())
+            .stage(source, &staged, before, written, other.as_deref())
             .and_then(|losses| {
                 self.check_target(target, replace)?;
                 self.place(&staged, target, replace.is_some())?;
@@ -1082,14 +1230,12 @@ impl<'a> Runner<'a> {
         }
         if remove_source {
             if losses.data.is_empty() {
-                let removed = match real_metadata(source).map(|m| real_stamp(&m)) {
-                    Ok(now) if now == before => {
-                        self.ops.remove_file(source).map_err(JobError::from)
-                    }
-                    Ok(_) => Err(JobError::SourceChanged),
-                    Err(error) => Err(error),
-                };
-                self.keep_on_error(source, removed);
+                self.settle(Moved {
+                    source: source.to_path_buf(),
+                    target: target.to_path_buf(),
+                    before,
+                    written,
+                });
             } else {
                 self.report
                     .kept
@@ -1291,6 +1437,9 @@ pub(crate) mod tests {
                 },
                 details: vec![],
             })
+        }
+        fn flush(&self, path: &Path) -> io::Result<()> {
+            (self.hook)("flush", path)
         }
         fn rename(&self, source: &Path, target: &Path, replace: bool) -> io::Result<()> {
             (self.hook)("rename", target)?;
@@ -1736,11 +1885,60 @@ pub(crate) mod tests {
         let report = run(t.steps(Move, &["d"], false), lossy, &[]);
         assert_eq!(report.kept[0].1, Kept::WouldLose(vec![":extra".into()]));
         assert!(!report.is_clean());
-        let text = report.text();
-        assert!(text.starts_with("1 item done."), "{text}");
+        let words = ["item", "items", "moved"];
+        assert_eq!(report.summary(1, words), "1 item was moved.");
+        assert_eq!(report.summary(3, words), "1 of 3 items was moved.");
+        let text = report.details();
         assert!(text.contains("a.txt - the copy lacks :extra"), "{text}");
         assert_eq!(report.lost.len(), 1);
         assert_eq!(t.read("src/d/a.txt").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn the_next_file_does_not_wait_for_the_disk() {
+        let t = Temp::new("settle", &[("src/d/a.txt", "a"), ("src/d/b.txt", "b")]);
+        let (began, begins) = mpsc::channel();
+        let ends = Mutex::new((began, begins));
+        let source = t.at("src/d/a.txt");
+        // The disk takes the first file only once the second is being copied.
+        let slow = ops(move |op, path| {
+            if op == "copy" && named(path, "b.txt") {
+                assert!(source.exists(), "removed before it was on the disk");
+                ends.lock().unwrap().0.send(()).unwrap();
+            } else if op == "flush" && named(path, "a.txt") {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while ends.lock().unwrap().1.try_recv().is_err() {
+                    if Instant::now() > deadline {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(())
+        });
+        let report = run(t.steps(Move, &["d"], false), slow, &[]);
+        assert!(report.is_clean(), "{}", report.details());
+        assert_eq!(t.list("dst/d"), ["a.txt", "b.txt"]);
+        assert!(t.list("src").is_empty(), "the emptied folder went, too");
+    }
+
+    #[test]
+    fn a_move_keeps_the_original_when_the_disk_fails() {
+        let t = Temp::new("unflushed", &[("src/a.txt", "a"), ("src/b.txt", "b")]);
+        let failing = ops(|op, path| {
+            if op == "flush" && named(path, "a.txt") {
+                Err(denied())
+            } else {
+                Ok(())
+            }
+        });
+        let report = run(t.steps(Move, &["a.txt", "b.txt"], false), failing, &[]);
+        assert!(
+            matches!(&report.kept[..], [(path, Kept::NotWritten(_))] if named(path, "a.txt")),
+            "{report:?}"
+        );
+        assert_eq!(t.list("src"), ["a.txt"]);
+        assert_eq!(t.list("dst"), ["a.txt", "b.txt"]);
     }
 
     #[test]
@@ -1834,6 +2032,8 @@ pub(crate) mod tests {
         let report = finish(&job);
         assert!(report.cancelled);
         assert_eq!(report.not_run, 2);
+        let words = ["item", "items", "moved"];
+        assert_eq!(report.summary(2, words), "Stopped. Nothing was moved.");
         assert!(t.list("dst").is_empty(), "{:?}", t.list("dst"));
         assert_eq!(t.list("src"), ["a.txt", "b.txt"]);
 

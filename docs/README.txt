@@ -33,43 +33,32 @@ cannot do.
 
 WHERE THE SETTINGS ARE
 
-    %APPDATA%\Ferrum Navigator\settings.ini
+    %APPDATA%\Ferrum Navigator\fn.ini
 
-Or, if there is a file settings.ini beside fn.exe, that one is used instead,
-and the program keeps everything in its own folder. To begin that way, make
-settings.ini there with these two lines before the first start:
+Or in the folder of the program, which makes it portable: choose that in
+Options > Settings > General. The file fn.ini beside fn.exe is then used
+instead, and the program keeps everything in its own folder. To begin that
+way, make fn.ini there with these two lines before the first start:
 
     version=1
     end
 
-Beside settings.ini the program keeps
+Up to version 1.1 the file was called settings.ini. The program renames it at
+the first start.
 
-    settings.ini.bak    The settings before the last change
+Beside fn.ini the program keeps
+
+    fn.ini.bak          The settings before the last change
     sync\               What folders had in common when they were last
                         synchronized: names, sizes and dates
     jobs\               A record of each copy, move, pack, rename or
                         synchronization while it runs
 
-settings.ini is plain text. Options > Edit settings file opens it, and
-Options > Reload settings applies the changes. Some lines can only be set
-there:
+Options > Settings has the settings in a window: colors, font and columns, the
+editor for F4, the folder of WinRAR and more. fn.ini is plain text. Options >
+Edit fn.ini opens it, and Options > Reload fn.ini applies the changes. Two
+kinds of lines can only be set there, as often as needed:
 
-    editor="C:\Program Files\Editor\editor.exe" "%1"
-                                The editor for F4; empty is Notepad
-    winrar=C:\Program Files\WinRAR
-                                Needed to unpack and to make RAR archives
-    compare_seconds=2           Dates this far apart count as the same
-    unpack_ask_gb=10            Unpacking more than this asks first
-    unpack_ask_files=100000
-    font=IBM Plex Mono 11       The font of the file lists and its size; empty
-                                is Consolas 10
-    programs_first=1            Files that can be run right after the folders;
-                                also in the View menu
-    full_names=1                Extensions next to the names; also in the View
-                                menu
-    fit_columns=1               Columns as wide as what is in them; also in the
-                                View menu
-    folder_brackets=1           Folders as [name]; also in the View menu
     color=#c04040 exe bat cmd   The color of names with these extensions, in
                                 place of the one of their type
     key.copy=F5                 Shortcuts, see SHORTCUTS.txt
@@ -77,22 +66,22 @@ there:
 
 NEW VERSIONS
 
-The program looks for a new version only if you ask it to. Options > Look for
-updates at start does so once a day, Options > Look for updates now at once. A
-newer version then shows in the menu bar; a click offers to open its page in
-your browser. Nothing is downloaded or replaced by itself. Replace fn.exe with
-the new one while the program is closed; the settings stay.
+The program looks for a new version only if you ask it to. Options >
+Settings > General has a choice to do so once a day, Options > Look for updates
+now does it at once. A newer version then shows in the menu bar; a click offers to
+open its page in your browser. Nothing is downloaded or replaced by itself.
+Replace fn.exe with the new one while the program is closed; the settings stay.
 
 For this the program asks github.com for the name of the latest release. It
 sends no version, no identification and nothing about you or your files; as
 with any request GitHub sees your network address. To make sure that it never
 goes to the network, leave the option off, or put update_check=0 in
-settings.ini.
+fn.ini.
 
 
 BACKUP
 
-Close the program and copy settings.ini and the folder sync. To restore them,
+Close the program and copy fn.ini and the folder sync. To restore them,
 put them back while the program is closed. Without the folder sync the next
 synchronization in both directions is like the first one: nothing counts as
 deleted.
@@ -100,9 +89,9 @@ deleted.
 
 WHEN SOMETHING GOES WRONG
 
-Settings. A damaged settings.ini is renamed to settings.ini.damaged, and the
-backup is used. To start afresh, close the program and delete settings.ini and
-settings.ini.bak.
+Settings. A damaged fn.ini is renamed to fn.ini.damaged, and the
+backup is used. To start afresh, close the program and delete fn.ini and
+fn.ini.bak.
 
 A crash or power failure during a copy. The next start says what was being
 done and how far it got. Nothing is continued or repeated by itself. Files are

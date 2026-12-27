@@ -278,6 +278,8 @@ pub struct PanelView {
     /// through the model.
     pub tabs: HWND,
     tabs_shown: Cell<bool>,
+    /// The quick view of the other panel, in place of list and status line.
+    cover: Cell<Option<HWND>>,
     /// What the strip shows, to draw it in the Dark theme.
     tab_labels: RefCell<Vec<String>>,
     /// The folder column is there.
@@ -401,6 +403,7 @@ impl PanelView {
             space,
             tabs,
             tabs_shown: Cell::new(false),
+            cover: Cell::new(None),
             tab_labels: RefCell::default(),
             branch: Cell::new(false),
             names: Cell::default(),
@@ -432,7 +435,7 @@ impl PanelView {
         let drives = bar + bar / 6;
         let tabs = if self.tabs_shown.get() { bar } else { 0 };
         let top = drives + tabs;
-        let button = (bar * 2).min(width);
+        let button = (bar * 3 / 2).min(width);
         let beside = button + bar / 4;
         let list_height = (height - top - 2 * bar).max(0);
         let list_top = top + bar;
@@ -453,6 +456,9 @@ impl PanelView {
             let _ = MoveWindow(self.path_edit, x, top, width, bar, true);
             let _ = MoveWindow(self.list, x, list_top, width, list_height, true);
             let _ = MoveWindow(self.status, x, status_top, width, bar, true);
+            if let Some(cover) = self.cover.get() {
+                let _ = MoveWindow(cover, x, list_top, width, list_height + bar, true);
+            }
             // The prompt shares the status row: a label, then the edit.
             let label = (width / 4).min(bar * 4);
             let _ = MoveWindow(self.prompt_label, x, status_top, label, bar, true);
@@ -860,8 +866,9 @@ impl PanelView {
                 Some(listing) => format!(" {} \u{2014} {}", p.display(), listing.title()),
                 None => format!(" {}", p.display()),
             });
-            // SAFETY: `self.path` is a live static control.
-            let _ = unsafe { SetWindowTextW(self.path, &HSTRING::from(path.unwrap_or_default())) };
+            if self.cover.get().is_none() {
+                self.set_title(&path.unwrap_or_default());
+            }
         }
         let rows = panel.row_count();
         if change.layout {
@@ -914,12 +921,36 @@ impl PanelView {
                 None => status,
             };
             let line = match panel.filter() {
-                Some(filter) => format!(" Filter \u{201C}{filter}\u{201D} \u{2014} {status}"),
+                Some(filter) if filter.is_typed() => {
+                    format!(
+                        " Filter \u{201C}{}\u{201D} \u{2014} {status}",
+                        filter.text()
+                    )
+                }
+                Some(filter) => format!(" {} \u{2014} {status}", filter.text()),
                 None => format!(" {status}"),
             };
             // SAFETY: `self.status` is a live static control.
             let _ = unsafe { SetWindowTextW(self.status, &HSTRING::from(line)) };
         }
+    }
+
+    /// Shows `cover` in place of the list and the status line, or these
+    /// again. The caller lays out the panel, and applies it when they are
+    /// back.
+    pub fn set_cover(&self, cover: Option<HWND>) {
+        self.cover.set(cover);
+        let show = if cover.is_some() { SW_HIDE } else { SW_SHOW };
+        for hwnd in [self.list, self.status] {
+            // SAFETY: shows or hides live child windows.
+            let _ = unsafe { ShowWindow(hwnd, show) };
+        }
+    }
+
+    /// What stands in the path bar.
+    pub fn set_title(&self, text: &str) {
+        // SAFETY: `self.path` is a live static control.
+        let _ = unsafe { SetWindowTextW(self.path, &HSTRING::from(text)) };
     }
 
     /// Shows a message in the status line until the next change.
@@ -1370,6 +1401,7 @@ fn cell_text(panel: &Panel, row: usize, column: i32, separator: &str, look: Name
             0 => entry.display_parts().0,
             1 if full => String::new(),
             1 => entry.display_parts().1,
+            2 if entry.is_counting() => "?".to_owned(),
             2 if entry.has_size() => text::group_digits(entry.size(), separator),
             2 if entry.is_dir() && entry.attributes().reparse_point => "<LINK>".to_owned(),
             2 => "<DIR>".to_owned(),
