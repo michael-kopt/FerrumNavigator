@@ -25,9 +25,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_AUTOHSCROLL, CBS_DROPDOWN,
     CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_NUMBER, GetParent, LB_ADDSTRING, LB_GETCURSEL,
-    LB_RESETCONTENT, LB_SETCURSEL, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
-    LBS_OWNERDRAWFIXED, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WS_BORDER,
-    WS_GROUP, WS_TABSTOP, WS_VSCROLL,
+    LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT,
+    LBS_NOTIFY, LBS_OWNERDRAWFIXED, MapDialogRect, SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW,
+    ShowWindow, WS_BORDER, WS_GROUP, WS_TABSTOP, WS_VSCROLL,
 };
 use windows::core::HSTRING;
 
@@ -87,7 +87,7 @@ const ID_LIGHT: u16 = 504;
 const ID_DARK: u16 = 505;
 const ID_ADD: u16 = 506;
 const ID_REMOVE: u16 = 507;
-const ID_STANDARD: u16 = 508;
+const ID_DEFAULT: u16 = 508;
 
 const PAGES: [(&str, u16); 4] = [
     ("General", GENERAL),
@@ -379,6 +379,16 @@ fn build_colors(dialog: HWND, rules: &[ExtensionColor]) {
         ID_RULES,
         [LEFT, 18, WIDTH, 110],
     );
+    // Higher lines than the font alone would give.
+    let mut line = RECT {
+        bottom: 12,
+        ..RECT::default()
+    };
+    // SAFETY: converts the units of a live dialog into pixels.
+    if unsafe { MapDialogRect(dialog, &mut line) }.is_ok() {
+        let list = item(dialog, ID_RULES);
+        send(list, LB_SETITEMHEIGHT, 0, line.bottom as isize);
+    }
     let text = "Extensions, with s&paces between them; * stands for all others:";
     label(dialog, ID_EXTENSIONS - 1, text, [LEFT, 134, WIDTH, 9]);
     let edit = ES_AUTOHSCROLL as u32 | WS_TABSTOP.0;
@@ -393,9 +403,9 @@ fn build_colors(dialog: HWND, rules: &[ExtensionColor]) {
     }
     button(dialog, ID_ADD, "A&dd", [LEFT + 119, 165, 50, 14]);
     button(dialog, ID_REMOVE, "&Remove", [LEFT + 172, 165, 50, 14]);
-    button(dialog, ID_STANDARD, "&Standard", [LEFT + 225, 165, 60, 14]);
+    button(dialog, ID_DEFAULT, "De&fault", [LEFT + 225, 165, 60, 14]);
     let text = "Of an extension that is there twice the last one counts.";
-    label(dialog, ID_STANDARD + 1, text, [LEFT, 185, WIDTH, 9]);
+    label(dialog, ID_DEFAULT + 1, text, [LEFT, 185, WIDTH, 9]);
     fill_rules(dialog, rules, 0);
 }
 
@@ -491,7 +501,7 @@ fn change_colors(dialog: HWND, id: u16, rules: &RefCell<Vec<ExtensionColor>>) {
             // SAFETY: focuses a live child.
             let _ = unsafe { SetFocus(Some(item(dialog, ID_RULES))) };
         }
-        (ID_STANDARD, _) => {
+        (ID_DEFAULT, _) => {
             *rules.borrow_mut() = ExtensionColor::standard();
             fill_rules(dialog, &rules.borrow(), 0);
         }

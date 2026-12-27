@@ -55,11 +55,12 @@ Check 'what only the file has stays' ((Ini) -match 'key\.new_tab=Ctrl\+N' -and (
 Picture (Settings) 'display-dark'
 # File colors: the extensions as text, a new line, and the standard ones back.
 Page 2; $n = [int][W]::SendMessage((Field 501), 0x18B, 0, 0)
+$high = [int][W]::SendMessage((Field 501), 0x1A1, 0, 0); Check 'in lines with some room' ($high -ge 20 -and [W]::Text((Field 508)) -eq 'De&fault') "height=$high button='$([W]::Text((Field 508)))'"
 Check 'the colors of file types are listed' ($n -eq 15 -and [W]::Text((Field 503)) -match '^exe com scr ') "lines=$n first='$([W]::Text((Field 503)))'"
 Fill 503 'exe .COM;*.scr'; Push 506; Fill 503 'zzz yyy'; Picture (Settings) 'colors-dark'; Push 3
 Check 'changed and added ones are saved' ((Ini) -match '(?m)^color=#0000e0 #00ffff exe com scr\r?$' -and (Ini) -match '(?m)^color=#000000 #ffffff zzz yyy\r?$') (((Ini) -split "`n" -match '^color=') -join '|')
 Push 508; $n = [int][W]::SendMessage((Field 501), 0x18B, 0, 0); Push 3
-Check 'Standard brings the usual ones back' ($n -eq 14 -and (Ini) -match '(?m)^color=#0000e0 #00ffff exe com scr appref-ms' -and (Ini) -notmatch 'zzz') "lines=$n"
+Check 'Default brings the usual ones back' ($n -eq 14 -and (Ini) -match '(?m)^color=#0000e0 #00ffff exe com scr appref-ms' -and (Ini) -notmatch 'zzz') "lines=$n"
 Page 1
 foreach ($m in @(221, 'none'), @(223, 'original'), @(222, 'generic')) { Push $m[0]; Push 3; Start-Sleep -Milliseconds 500; $icons = [W]::SendMessage($listL, 0x1002, [IntPtr]1, 0)
     Check "icons: $($m[1])" ((Ini) -match "(?m)^icons=$($m[1])\r?$" -and $icons -ne $before) "list=$icons before=$before"; $before = $icons; if ($m[1] -ne 'generic') { Picture $main "icons-$($m[1])" } }
