@@ -1,45 +1,52 @@
 FERRUM NAVIGATOR - RELEASE NOTES
 
-VERSION 1.2 (not released yet)
+VERSION 1.2
 
+Settings
   - A window with the settings: Options > Settings. What had check marks in the
     menus is there now, and also the font, the editor for F4 and the folder of
     WinRAR.
+  - Icons can be switched off, or be the original ones of the files, and the
+    colors of file names can be changed.
   - The settings can be kept in the folder of the program, to carry both along.
     The file is called fn.ini now; an old settings.ini is taken over.
+  - What was fixed in the program is in fn.ini as well, each value with a line
+    that explains it: the colors of the themes, times, limits and lists of
+    extensions. What the program remembers by itself (open tabs, the window,
+    names typed before) is in fn-state.ini beside it.
+
+Look
   - The menus are dark in the Dark theme.
-  - Quick view panel (Ctrl+Q): shows the file under the cursor in place of the
-    other panel, and follows the cursor. Of a folder it counts the files and
-    the space they take.
-  - F7 opens a window with the names typed before and a menu of placeholders;
-    <1-10>part [C] makes ten folders.
-  - "Overwrite all" when files are there already.
   - Messages and questions have the colors of the program: orange where a
     question needs a thought, red where nothing can be undone. They and the
     windows for copying, deleting and new folders are in the middle of the
     screen.
-  - Icons can be switched off, or be the original ones of the files, and the
-    colors of file names can be changed (Options > Settings).
+  - A lower drive button, and an icon in light blue.
+
+Panels
+  - Quick view panel (Ctrl+Q): shows the file under the cursor in place of the
+    other panel, and follows the cursor. Of a folder it counts the files and
+    the space they take.
   - Tabs can be moved: drag them, or press Ctrl+Shift+PageUp and
     Ctrl+Shift+PageDown.
-  - Coming back from an archive or folder no longer shows the top of the list
-    for a moment.
-  - What was fixed in the program is in fn.ini now, each value with a line that
-    explains it: the colors of the themes, times, limits and lists of
-    extensions. The file has sections, and what the program remembers by itself
-    (open tabs, the window, names typed before) is in fn-state.ini beside it.
-  - A lower drive button, and an icon in light blue.
   - The separator between the panels can be locked (Options > Settings >
     Display).
   - The size column shows ? while the size of a folder is added up.
+  - Coming back from an archive or folder no longer shows the top of the list
+    for a moment.
   - More in the Mark menu: unmark everything, mark files with the same
     extension, save marks and bring them back, also from a file, copy names to
     the clipboard, compare and hide the same files.
   - More in the View menu: only programs, only marked files, unsorted, reversed
     order. A dot shows what is in effect.
+
+Copying and folders
+  - F7 opens a window with the names typed before and a menu of placeholders;
+    <1-10>part [C] makes ten folders.
+  - "Overwrite all" when files are there already.
   - Moving many files to another drive no longer pauses after each one.
-  - Synchronizing counts deletions in its total, too.
   - The window after stopping a copy is small and says how far it came.
+  - Synchronizing counts deletions in its total, too.
 
 
 VERSION 1.1
