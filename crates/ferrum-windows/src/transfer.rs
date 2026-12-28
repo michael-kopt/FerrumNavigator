@@ -2842,6 +2842,8 @@ impl Transfer {
             unsafe {
                 if let Some((_, [x, y, w, h])) = place {
                     let _ = MoveWindow(control, *x, *y, *w, *h, true);
+                    // Text would keep the lines it had at another width.
+                    let _ = InvalidateRect(Some(control), None, true);
                 }
                 let _ = ShowWindow(control, if place.is_some() { SW_SHOWNA } else { SW_HIDE });
             }

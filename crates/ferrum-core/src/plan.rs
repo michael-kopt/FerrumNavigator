@@ -30,6 +30,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
+use crate::device;
 use crate::entry::Entry;
 use crate::fileops::name_problem;
 use crate::loader::Enumerator;
@@ -124,6 +125,13 @@ pub fn common_folder(paths: &[PathBuf]) -> Option<(PathBuf, Vec<OsString>)> {
 
 /// Folder or file at `path`, following links.
 fn kind_at(path: &Path) -> Result<Option<NodeKind>, String> {
+    if device::is_on(path) {
+        let there = device::stat(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        return Ok(there.map(|entry| match entry.is_dir() {
+            true => NodeKind::Folder,
+            false => NodeKind::File,
+        }));
+    }
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(Some(NodeKind::Folder)),
         Ok(_) => Ok(Some(NodeKind::File)),
@@ -316,6 +324,7 @@ pub enum Reason {
     /// What a link in an archive leads to is up to whoever made it.
     LinkInArchive,
     LinkIntoArchive,
+    LinkToDevice,
     /// An archive cannot be packed into itself.
     ArchiveItself,
     NotAnArchive,
@@ -336,6 +345,7 @@ impl std::fmt::Display for Reason {
             Reason::TooDeep => "its folders are nested too deeply",
             Reason::LinkInArchive => "links in archives are not unpacked",
             Reason::LinkIntoArchive => "links are not packed",
+            Reason::LinkToDevice => "the device cannot have links",
             Reason::ArchiveItself => "it is the archive being written",
             Reason::NotAnArchive => "it is not an archive that can be opened",
             Reason::Hidden(what) => return write!(f, "not everything in it: {what}"),
@@ -531,6 +541,9 @@ fn fold_name(name: &OsStr) -> String {
 /// The path with links, short names and substituted drives resolved, as far
 /// as it exists.
 fn real_path(path: &Path) -> PathBuf {
+    if device::is_on(path) {
+        return path.to_path_buf();
+    }
     for ancestor in path.ancestors() {
         if let Ok(real) = std::fs::canonicalize(ancestor) {
             return match path.strip_prefix(ancestor) {
@@ -607,6 +620,9 @@ struct Walk<'a> {
     unpack: bool,
     /// The archive they go into.
     into: Option<&'a Path>,
+    /// The items are, or will be, on a device that is no drive.
+    from_device: bool,
+    to_device: bool,
     /// Items that need no merging move by a rename.
     rename: bool,
     only: Option<&'a Mask>,
@@ -615,7 +631,8 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// Whether an item can have this name at the destination.
     fn takes(&self, name: &OsStr) -> bool {
-        (self.archive.is_none() || usable(name)) && (self.into.is_none() || name.to_str().is_some())
+        (self.archive.is_none() && !self.from_device || usable(name))
+            && (self.into.is_none() || name.to_str().is_some())
     }
 
     /// Whether the mask lets an item through.
@@ -629,6 +646,7 @@ impl Walk<'_> {
     fn no_links(&self) -> Option<Reason> {
         let from = self.archive.map(|_| Reason::LinkInArchive);
         from.or(self.into.map(|_| Reason::LinkIntoArchive))
+            .or(self.to_device.then_some(Reason::LinkToDevice))
     }
 }
 
@@ -692,6 +710,50 @@ impl Planner<'_> {
         Ok(missing)
     }
 
+    /// Why files cannot go straight from or to a device that is no drive.
+    fn no_way_for_device(&self, request: &Request, target: &Path) -> Option<&'static str> {
+        if request.operation == Operation::Move
+            && device::is_kept(&request.folder)
+            && (request.into.is_some() || !device::is_kept(target))
+        {
+            return Some(
+                "Files cannot be moved away from a linked phone, because Windows lets only \
+                 Explorer delete files there. Copy them, and delete them in Explorer.",
+            );
+        }
+        let (from, to) = (device::is_on(&request.folder), device::is_on(target));
+        if request.into.as_deref().is_some_and(device::is_on) {
+            return Some(
+                "Archives cannot be made or changed on a device. Pack to a folder on this \
+                 computer, and copy the archive.",
+            );
+        }
+        if from && request.into.is_some() {
+            return Some(
+                "Files on a device cannot go straight into an archive. Copy them to a folder on \
+                 this computer first.",
+            );
+        }
+        if !to {
+            return None;
+        }
+        if device::is_root(target) {
+            return Some(device::ONLY_STORAGES);
+        }
+        if request.unpack != Unpack::No || self.enumerator.archive_of(&request.folder).is_some() {
+            return Some(
+                "Files in an archive cannot go straight to a device. Copy them to a folder on \
+                 this computer first.",
+            );
+        }
+        let renames =
+            request.operation == Operation::Move && folded(&request.folder) == folded(target);
+        (from && !renames).then_some(
+            "Files cannot go straight from one place on a device to another. Copy them to a \
+             folder on this computer first.",
+        )
+    }
+
     pub fn plan(&self, request: &Request) -> Result<Plan, PlanError> {
         // This may take long, but can be stopped, unlike what follows.
         let mut go_on = |_| !self.cancel.load(Ordering::Relaxed);
@@ -715,6 +777,10 @@ impl Planner<'_> {
                 }
             },
         };
+        if let Some(why) = self.no_way_for_device(request, &target) {
+            return Err(PlanError::Destination(why.to_owned()));
+        }
+        let target_folder = target.clone();
         let missing = match &request.into {
             Some(_) if self.enumerator.archive_of(&request.folder).is_some() => Err(
                 "Files in an archive cannot go straight into another one. Copy them to a \
@@ -799,6 +865,8 @@ impl Planner<'_> {
                 archive: archive.as_deref(),
                 unpack,
                 into: request.into.as_deref(),
+                from_device: device::is_on(&request.folder),
+                to_device: device::is_on(&target_folder),
                 only: request.only.as_ref(),
                 rename: request.operation == Operation::Move
                     && request.into.is_none()
@@ -1560,6 +1628,33 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn nothing_is_moved_away_from_a_linked_phone() {
+        let root = crate::testing::temp_root().join(format!("kept-{}", std::process::id()));
+        let phone = root.join("Phone");
+        std::fs::create_dir_all(phone.join("DCIM")).unwrap();
+        std::fs::write(phone.join("a.txt"), "a").unwrap();
+        crate::device::keep(phone.clone());
+        assert!(crate::device::is_kept(&root.join("PHONE").join("DCIM")));
+        assert!(!crate::device::is_kept(&root.join("Phone 2")));
+        let plan = |operation, to: PathBuf| {
+            let to = Destination::Folder(to);
+            Planner {
+                enumerator: &StdEnumerator,
+                same_volume: &|_, _| true,
+                cancel: &AtomicBool::new(false),
+            }
+            .plan(&request(operation, phone.clone(), &["a.txt"], to))
+        };
+        assert!(plan(Operation::Copy, root.clone()).is_ok());
+        assert!(plan(Operation::Move, phone.join("DCIM")).is_ok());
+        let refused = plan(Operation::Move, root.clone());
+        assert!(
+            matches!(refused, Err(PlanError::Destination(why)) if why.contains("linked phone"))
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn request(operation: Operation, folder: PathBuf, names: &[&str], to: Destination) -> Request {

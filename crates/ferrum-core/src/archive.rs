@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use crate::device;
 use crate::entry::Entry;
 use crate::job::{FileId, FileOps, Keep, Losses};
 use crate::loader::Enumerator;
@@ -124,12 +125,15 @@ fn candidates(path: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> + '_ {
 
 /// Whether `path` could be in an archive, going by its names.
 pub fn may_be_inside(path: &Path) -> bool {
-    candidates(path).next().is_some()
+    !device::is_on(path) && candidates(path).next().is_some()
 }
 
 /// The archive that `path` is, or is in, and the place inside. Looks at the
 /// disk, though only for paths with an archive's name in them.
 pub fn locate(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    if device::is_on(path) {
+        return None;
+    }
     candidates(path).find(|(archive, _)| archive.is_file())
 }
 
@@ -545,7 +549,7 @@ impl Enumerator for Archives {
 
     fn checksum(&self, path: &Path, go_on: &dyn Fn() -> bool) -> io::Result<Option<u32>> {
         let Some((archive, inside)) = within(path) else {
-            return Ok(None);
+            return self.inner.checksum(path, go_on);
         };
         let (archive, member, _) = self.find(&archive, &inside)?;
         if let Some(crc) = archive.known_crc(&member)? {
@@ -743,7 +747,7 @@ impl<O: FileOps> FileOps for Extracting<O> {
 
     fn archived(&self, path: &Path) -> io::Result<Option<Stamp>> {
         let Some((archive, inside)) = within(path) else {
-            return Ok(None);
+            return self.ops.archived(path);
         };
         let (_, _, entry) = self.archives.find(&archive, &inside)?;
         Ok(Some(Stamp::of(&entry)))
@@ -756,7 +760,7 @@ impl<O: FileOps> FileOps for Extracting<O> {
         go_on: &dyn Fn() -> bool,
     ) -> io::Result<Option<bool>> {
         let Some((archive, inside)) = within(source) else {
-            return Ok(None);
+            return self.ops.compare_archived(source, copy, go_on);
         };
         let (archive, member, _) = self.archives.find(&archive, &inside)?;
         let mut copy = File::open(copy)?;

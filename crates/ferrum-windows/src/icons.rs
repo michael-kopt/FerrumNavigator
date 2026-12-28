@@ -358,6 +358,8 @@ impl IconCache {
         if let Some(&index) = cache.known.get(&key) {
             return Some(index);
         }
+        // The shell finds nothing at the address of a device.
+        let location = location.filter(|at| !ferrum_core::device::is_on(at));
         let shared_ext = (!entry.is_dir() && !ext.is_empty() && !own_icon).then_some(ext);
         if let Some(location) = location
             && cache.pending.insert(key.clone())

@@ -89,9 +89,23 @@ if ($d -ne [IntPtr]::Zero) { Answer $d 6 }
 Check 'Yes deletes it' (WaitFor { -not (Test-Path "$fx\doomed.txt") }) 'still there'
 Check 'without the Recycle Bin' ((Recycled 'doomed.txt').Count -eq 0) 'found in the bin'
 
+# Many files: the progress is in the status line, and Esc stops it.
+foreach ($i in 1..60) { [void][IO.Directory]::CreateDirectory("$fx\crowd\d$i"); foreach ($j in 1..400) { [IO.File]::Create("$fx\crowd\d$i\f$j").Dispose() } }
+[void](WaitFor { Goto 'crowd'; (CursorText) -eq 'crowd' })
+Chord @(0x10) 0x77; $d = Dialog; if ($d -ne [IntPtr]::Zero) { [void][W]::PostMessage([W]::GetDlgItem($d, 6), 0x00F5, 0, 0) }
+$said = ''; $sw = [Diagnostics.Stopwatch]::StartNew()
+while ($said -notmatch 'Deleting' -and $sw.ElapsedMilliseconds -lt 20000) { $said = [W]::Text($statusL); Start-Sleep -Milliseconds 5 }
+Key @(0x1B); Start-Sleep -Milliseconds 1500
+$left = if (Test-Path "$fx\crowd") { [IO.Directory]::GetFiles("$fx\crowd", '*', 'AllDirectories').Count } else { 0 }
+Check 'the status line shows how much is deleted' ($said -match 'Deleting.* \d+%') $said
+Start-Sleep -Milliseconds 700; $later = if (Test-Path "$fx\crowd") { [IO.Directory]::GetFiles("$fx\crowd", '*', 'AllDirectories').Count } else { 0 }
+$d = [W]::FindWindow('#32770', 'Ferrum Navigator'); Check 'without a message' ($d -eq [IntPtr]::Zero -or -not (Visible $d)) "$(DialogText $d)"
+Check 'Esc stops it' ($left -gt 0 -and $left -eq $later) "left $left, then $later"
+Check 'and the status line is back' ([W]::Text($statusL) -notmatch 'Deleting') ([W]::Text($statusL))
+
 Key @(0x24); Chord @() 0x77
 $d = [W]::FindWindow('#32770', 'Ferrum Navigator')
-Check 'F8 on ".." does nothing' ($d -eq [IntPtr]::Zero -or -not (Visible $d)) 'a dialog opened'
+Check 'F8 on ".." does nothing' ($d -eq [IntPtr]::Zero -or -not (Visible $d)) "a dialog opened: $(DialogText $d)"
 Check 'the app is still responsive' ($p.Responding -and -not $p.HasExited) 'not responding'
 } finally {
     if ($p -and -not $p.HasExited) { $p.Kill() }

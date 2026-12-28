@@ -13,7 +13,9 @@ use std::path::Path;
 use windows::Win32::Foundation::{
     E_INVALIDARG, ERROR_CANCELLED, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::System::Com::IDataObject;
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize, IDataObject,
+};
 use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -21,7 +23,7 @@ use windows::Win32::UI::Shell::{
     CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN, CMIC_MASK_PTINVOKE,
     CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2,
     IContextMenu3, ILFindChild, ILFindLastID, ILFree, IShellFolder, SHBindToParent, SHDoDragDrop,
-    SHGetDesktopFolder, SHParseDisplayName,
+    SHGetDesktopFolder, SHOpenFolderAndSelectItems, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
@@ -95,6 +97,32 @@ fn ui_object<T: Interface>(hwnd: HWND, folder: &Path, names: &[OsString]) -> Res
             .collect();
         parent.GetUIObjectOf(hwnd, &children, None)
     }
+}
+
+/// Opens Explorer with `names` in `folder` selected; from a branch view, those
+/// that are in the folder of the first. For a thread that does not use COM
+/// otherwise: Explorer may take a while.
+pub fn show_in_explorer(folder: &Path, names: &[OsString]) -> Result<()> {
+    let paths: Vec<_> = names.iter().map(|name| folder.join(name)).collect();
+    let parent = paths.first().and_then(|path| path.parent());
+    let parent = parent.ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+    // SAFETY: COM is initialised for this thread and balanced below, after
+    // the lists are gone.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()? };
+    let shown = (|| {
+        let root = Pidl::parse(parent)?;
+        let items = paths
+            .iter()
+            .filter(|path| path.parent() == Some(parent))
+            .map(|path| Pidl::parse(path))
+            .collect::<Result<Vec<_>>>()?;
+        let lists: Vec<*const ITEMIDLIST> = items.iter().map(|item| item.0.cast_const()).collect();
+        // SAFETY: the lists are live for the call.
+        unsafe { SHOpenFolderAndSelectItems(root.0, Some(&lists), 0) }
+    })();
+    // SAFETY: balances the call above.
+    unsafe { CoUninitialize() };
+    shown
 }
 
 /// The context menu of `names` in `folder`, or the folder's background

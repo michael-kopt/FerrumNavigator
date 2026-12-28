@@ -17,12 +17,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use ferrum_core::edit::archived::{self, Way};
 use ferrum_core::edit::bytes::{Disk, Memory, Stamp};
 use ferrum_core::edit::document::Content;
 use ferrum_core::edit::editor::columns;
 use ferrum_core::edit::save::{self, Progress};
 use ferrum_core::edit::{Editor, Encoding, Failure, Files, Finder, Move, Region, View, encoding};
+use ferrum_core::edit::{archived, on_device};
 use ferrum_core::text::group_digits;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Globalization::{
@@ -166,7 +166,14 @@ enum Bar {
     Replace,
 }
 
-/// How a file is changed in an archive, and the window to tell about it.
+/// Where a file is changed that is not simply on a disk.
+#[derive(Clone)]
+pub enum Way {
+    Archive(archived::Way),
+    Device,
+}
+
+/// How such a file is changed, and the window to tell about it.
 #[derive(Clone)]
 pub struct Packed {
     pub way: Way,
@@ -206,7 +213,7 @@ struct Window {
     role: Role,
     /// Empty for words in place of a file.
     path: RefCell<PathBuf>,
-    /// The file is in an archive.
+    /// The file is in an archive or on a device.
     packed: RefCell<Option<Packed>>,
     /// The file can be read again.
     on_disk: Cell<bool>,
@@ -2313,7 +2320,7 @@ impl Window {
         accepted
     }
 
-    /// How to save to this path, if it is the file in an archive.
+    /// How to save to this path, if it is the file that is not simply on a disk.
     fn way_to(&self, path: &Path) -> Option<Way> {
         let packed = self.packed.borrow();
         let packed = packed.as_ref().filter(|_| *self.path.borrow() == path);
@@ -2473,7 +2480,8 @@ fn write(
     progress: &Progress,
 ) -> std::result::Result<Stamp, Failure> {
     match way {
-        Some(way) => archived::save(content, path, expected, way, progress),
+        Some(Way::Archive(way)) => archived::save(content, path, expected, way, progress),
+        Some(Way::Device) => on_device::save(content, path, expected, progress),
         None => save::save(content, path, expected, &FILES, progress),
     }
 }

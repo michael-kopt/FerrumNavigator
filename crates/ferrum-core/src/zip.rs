@@ -1160,7 +1160,7 @@ static CRC: [[u32; 256]; 8] = {
 };
 
 /// The CRC-32 of ZIP, continued from `crc`; 0 to begin.
-pub(crate) fn crc32(crc: u32, bytes: &[u8]) -> u32 {
+pub fn crc32(crc: u32, bytes: &[u8]) -> u32 {
     let mut crc = !crc;
     let (chunks, rest) = bytes.as_chunks::<8>();
     for eight in chunks {

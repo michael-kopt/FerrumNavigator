@@ -93,6 +93,26 @@ pub(super) fn write(content: &Content, file: &mut File, progress: &Progress) -> 
     }
 }
 
+/// The content as it is read for a device, which gets it in one go.
+pub(super) struct Reading<'a> {
+    pub content: &'a Content,
+    pub progress: &'a Progress,
+    pub at: u64,
+}
+
+impl io::Read for Reading<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.progress.cancel.load(Ordering::Relaxed) {
+            // Not `Interrupted`, on which reading would go on.
+            return Err(io::Error::other("Stopped."));
+        }
+        let n = self.content.read_at(self.at, buf)?;
+        self.at += n as u64;
+        self.progress.done.store(self.at, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
 /// Saves to `target` and returns the state of the file afterwards. With
 /// `expected` the file has to be in that state still. Can take long.
 pub fn save(

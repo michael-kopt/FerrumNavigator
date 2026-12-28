@@ -1,6 +1,6 @@
 //! The drives offered by Alt+F1 / Alt+F2.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
@@ -10,7 +10,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::{HSTRING, PCWSTR};
 
-use ferrum_core::{Side, text};
+use ferrum_core::{Side, device, text};
 
 /// What the drive of a folder gives out at least, in bytes. May wait for the
 /// drive.
@@ -117,6 +117,15 @@ pub fn ask_space(main: HWND, side: Side, root: String) -> bool {
 }
 
 fn space_text(root: &str) -> Option<String> {
+    if device::is_on(Path::new(root)) {
+        let name = device::name_of(Path::new(root))?;
+        let (free, total) = device::space(Path::new(root))?;
+        return Some(format!(
+            "[{name}]  {} of {} free",
+            text::human_bytes(free),
+            text::human_bytes(total)
+        ));
+    }
     let root = HSTRING::from(root);
     let (mut free, mut total) = (0u64, 0u64);
     // SAFETY: `root` is NUL-terminated; the out-parameters are valid.
@@ -151,6 +160,37 @@ pub fn list() -> Vec<Drive> {
             }
         })
         .collect()
+}
+
+/// Where Windows shows the phones that are linked with Phone Link.
+pub fn linked_folder() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").filter(|home| !home.is_empty())?;
+    Some(Path::new(&home).join("CrossDevice"))
+}
+
+/// The phones linked with Phone Link: their names and the folders that Windows
+/// shows their files in. May wait for the disk.
+pub fn linked_phones() -> Vec<(String, PathBuf)> {
+    linked_folder()
+        .map(|folder| phones_in(&folder))
+        .unwrap_or_default()
+}
+
+fn phones_in(folder: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(found) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    // Beside the phones there may be files and folders without a storage.
+    let mut phones: Vec<_> = found
+        .flatten()
+        .map(|phone| {
+            let name = phone.file_name().to_string_lossy().into_owned();
+            (name, phone.path().join("storage"))
+        })
+        .filter(|(_, storage)| storage.is_dir())
+        .collect();
+    phones.sort();
+    phones
 }
 
 /// Whether `path` is on a share or a network drive. Does not ask the server.
@@ -212,6 +252,19 @@ mod tests {
             .find(|d| d.letter == letter)
             .expect("system drive");
         assert!(drive.menu_text().starts_with(&format!("&{letter}:\t")));
+    }
+
+    #[test]
+    fn linked_phones_are_folders_with_a_storage() {
+        let folder =
+            ferrum_core::testing::temp_root().join(format!("ferrum-phones-{}", std::process::id()));
+        for made in [r"b phone\storage\DCIM", r"a phone\storage", "other"] {
+            std::fs::create_dir_all(folder.join(made)).unwrap();
+        }
+        let phone = |name: &str| (name.to_owned(), folder.join(name).join("storage"));
+        assert_eq!(phones_in(&folder), [phone("a phone"), phone("b phone")]);
+        assert!(phones_in(&folder.join("missing")).is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

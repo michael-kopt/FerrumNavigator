@@ -12,7 +12,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -21,7 +21,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize,
 };
-use windows::Win32::UI::Shell::PropertiesSystem::{PDOPS_RUNNING, PDOPSTATUS};
+use windows::Win32::UI::Shell::PropertiesSystem::{PDOPS_CANCELLED, PDOPS_RUNNING, PDOPSTATUS};
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING,
     FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink,
@@ -58,7 +58,12 @@ pub fn set_owner(main: HWND) {
 /// that do not use COM otherwise.
 pub fn recycle(path: &Path) -> io::Result<()> {
     let owner = HWND(OWNER.load(Ordering::Relaxed) as *mut _);
-    match run(owner, &[path.to_path_buf()], DeleteMode::Recycle, true) {
+    match run(
+        owner,
+        &[path.to_path_buf()],
+        DeleteMode::Recycle,
+        Watch::default(),
+    ) {
         Outcome::Done => Ok(()),
         Outcome::Stopped => Err(io::Error::other("It was not deleted.")),
         Outcome::Failed(message) => Err(io::Error::other(message)),
@@ -66,32 +71,32 @@ pub fn recycle(path: &Path) -> io::Result<()> {
 }
 
 /// Deletes `paths` on a new thread; `done` runs on that thread afterwards.
-/// The shell's own dialogs (progress, errors, the permanent-delete warning)
-/// are owned by `owner`.
+/// The shell's own dialogs (errors, the permanent-delete warning) are owned by
+/// `owner`. `watch` hears of the progress and can stop it.
 pub fn delete(
     owner: HWND,
     paths: Vec<PathBuf>,
     mode: DeleteMode,
+    watch: Watch,
     done: impl FnOnce(Outcome) + Send + 'static,
 ) {
     let owner = owner.0 as usize;
     let spawned = thread::Builder::new()
         .name("shell-delete".to_owned())
-        .spawn(move || done(run(HWND(owner as *mut _), &paths, mode, false)));
+        .spawn(move || done(run(HWND(owner as *mut _), &paths, mode, watch)));
     // A thread that cannot start deletes nothing; there is no one to tell
     // but the user, who sees the items stay.
     drop(spawned);
 }
 
-/// `quiet`: the caller shows the progress. Warnings still come.
-fn run(owner: HWND, paths: &[PathBuf], mode: DeleteMode, quiet: bool) -> Outcome {
+fn run(owner: HWND, paths: &[PathBuf], mode: DeleteMode, watch: Watch) -> Outcome {
     // SAFETY: COM is initialised for this new thread and balanced below;
     // every interface is released before CoUninitialize.
     unsafe {
         if CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_err() {
             return Outcome::Failed("Could not start the shell.".to_owned());
         }
-        let outcome = perform(owner, paths, mode, quiet);
+        let outcome = perform(owner, paths, mode, watch);
         CoUninitialize();
         outcome
     }
@@ -99,7 +104,7 @@ fn run(owner: HWND, paths: &[PathBuf], mode: DeleteMode, quiet: bool) -> Outcome
 
 /// # Safety
 /// COM must be initialised (STA) on this thread.
-unsafe fn perform(owner: HWND, paths: &[PathBuf], mode: DeleteMode, quiet: bool) -> Outcome {
+unsafe fn perform(owner: HWND, paths: &[PathBuf], mode: DeleteMode, watch: Watch) -> Outcome {
     let flags = match mode {
         DeleteMode::Recycle => {
             FOF_NOCONFIRMATION.0 | FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0 | FOF_WANTNUKEWARNING.0
@@ -107,6 +112,7 @@ unsafe fn perform(owner: HWND, paths: &[PathBuf], mode: DeleteMode, quiet: bool)
         DeleteMode::Permanent => FOF_NOCONFIRMATION.0,
     };
     let refused = Arc::new(Mutex::new(None));
+    let stop = watch.stop.clone();
     let result = (|| -> windows::core::Result<bool> {
         // SAFETY: plain COM calls on interfaces owned by this function.
         unsafe {
@@ -117,10 +123,8 @@ unsafe fn perform(owner: HWND, paths: &[PathBuf], mode: DeleteMode, quiet: bool)
                 let sink: IFileOperationProgressSink = Guard(refused.clone()).into();
                 operation.Advise(&sink)?;
             }
-            if quiet {
-                let progress: IOperationsProgressDialog = NoProgress.into();
-                operation.SetProgressDialog(&progress)?;
-            }
+            let progress: IOperationsProgressDialog = NoProgress(watch).into();
+            operation.SetProgressDialog(&progress)?;
             for path in paths {
                 let item: IShellItem =
                     SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
@@ -131,7 +135,7 @@ unsafe fn perform(owner: HWND, paths: &[PathBuf], mode: DeleteMode, quiet: bool)
             match performed {
                 Ok(()) => Ok(aborted),
                 // Cancelled by the user: report it as stopped, not failed.
-                Err(_) if aborted => Ok(true),
+                Err(_) if aborted || stop.load(Ordering::Relaxed) => Ok(true),
                 Err(error) => Err(error),
             }
         }
@@ -163,11 +167,20 @@ fn too_long_for_shell(path: &Path) -> bool {
     text.len() >= 260 && text.to_string_lossy().starts_with(r"\\")
 }
 
-/// Takes the place of the shell's progress window, which would come to the
-/// front for every item. Unlike `FOF_SILENT` it leaves everything else as it
+/// Hears how far a deletion is, and stops it.
+#[derive(Default)]
+pub struct Watch {
+    pub stop: Arc<AtomicBool>,
+    /// Gets the percentage, on the thread that deletes.
+    pub tell: Option<Box<dyn Fn(u32) + Send + Sync>>,
+}
+
+/// Takes the place of the shell's progress window. That would come to the
+/// front for every item, and it has crashed in dui70.dll, on a thread of the
+/// shell, taking the program with it. Unlike `FOF_SILENT` it leaves everything else as it
 /// is, the warning before deleting for good above all.
 #[implement(IOperationsProgressDialog)]
-struct NoProgress;
+struct NoProgress(Watch);
 
 impl IOperationsProgressDialog_Impl for NoProgress_Impl {
     fn StartProgressDialog(&self, _: HWND, _: u32) -> Result<()> {
@@ -182,7 +195,21 @@ impl IOperationsProgressDialog_Impl for NoProgress_Impl {
     fn SetMode(&self, _: u32) -> Result<()> {
         Ok(())
     }
-    fn UpdateProgress(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> Result<()> {
+    fn UpdateProgress(
+        &self,
+        points: u64,
+        all_points: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+    ) -> Result<()> {
+        if let Some(tell) = &self.0.tell {
+            let percent = (points.saturating_mul(100))
+                .checked_div(all_points)
+                .unwrap_or(0);
+            tell(percent.min(100) as u32);
+        }
         Ok(())
     }
     fn UpdateLocations(
@@ -213,7 +240,11 @@ impl IOperationsProgressDialog_Impl for NoProgress_Impl {
         Ok(())
     }
     fn GetOperationStatus(&self) -> Result<PDOPSTATUS> {
-        Ok(PDOPS_RUNNING)
+        Ok(if self.0.stop.load(Ordering::Relaxed) {
+            PDOPS_CANCELLED
+        } else {
+            PDOPS_RUNNING
+        })
     }
 }
 

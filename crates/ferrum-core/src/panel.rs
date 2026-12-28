@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::archive::{Inside, is_archive_name, may_be_inside};
 use crate::branch::{BranchOptions, Found, Listing, Scan};
 use crate::compare;
+use crate::device;
 use crate::entry::Entry;
 use crate::mask::{Filter, Mask};
 use crate::metrics;
@@ -249,6 +250,17 @@ impl Panel {
     /// and file operations can reach.
     pub fn in_archive(&self) -> bool {
         self.archive.is_some()
+    }
+
+    /// Whether the location is on a device that is no drive.
+    pub fn on_device(&self) -> bool {
+        self.location.as_deref().is_some_and(device::is_on)
+    }
+
+    /// Whether no program can open the files where they are, so that they
+    /// have to be read out first.
+    pub fn needs_reading(&self) -> bool {
+        self.in_archive() || self.on_device()
     }
 
     /// About what the archive holds but the panel does not show.
@@ -1272,7 +1284,7 @@ impl Panel {
                 let path = location.join(entry.path());
                 if self.in_archive() {
                     OpenAction::View(path)
-                } else if is_archive_name(entry.name()) {
+                } else if is_archive_name(entry.name()) && !self.on_device() {
                     OpenAction::Navigate { path, focus: None }
                 } else {
                     OpenAction::Launch(path)

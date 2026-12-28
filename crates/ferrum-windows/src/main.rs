@@ -32,6 +32,8 @@ mod glyphs;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]
+mod lent;
+#[cfg(windows)]
 mod menu_bar;
 #[cfg(windows)]
 mod meter;
@@ -41,6 +43,8 @@ mod new_folder;
 mod panel_view;
 #[cfg(windows)]
 mod password;
+#[cfg(windows)]
+mod portable;
 mod probe;
 #[cfg(windows)]
 mod settings_window;

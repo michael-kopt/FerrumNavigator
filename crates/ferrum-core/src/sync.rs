@@ -1038,6 +1038,13 @@ impl Drop for Scan {
 fn check_roots(roots: &[PathBuf; 2], enumerator: &dyn Enumerator) -> Result<bool, String> {
     let mut real = Vec::new();
     let mut archives = false;
+    if roots.iter().any(|root| crate::device::is_on(root)) {
+        return Err(
+            "Folders on a device cannot be synchronized. Comparing the panels works, and marks \
+             what to copy."
+                .to_owned(),
+        );
+    }
     for root in roots {
         let archive = enumerator.archive_of(root).filter(|_| root.is_absolute());
         if let Some(archive) = archive {

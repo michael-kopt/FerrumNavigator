@@ -20,7 +20,9 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use ferrum_core::device;
 use ferrum_core::job::{FileId, FileOps, Keep, Losses};
+use ferrum_core::plan::Stamp;
 use ferrum_core::{Entry, Enumerator};
 use windows::Win32::Foundation::{
     ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
@@ -87,6 +89,12 @@ impl FileOps for WindowsOps {
         keep: Keep,
         progress: &mut dyn FnMut(u64) -> bool,
     ) -> io::Result<Losses> {
+        if device::is_on(source) {
+            return copy_from_device(source, staged, durable, progress);
+        }
+        if device::is_on(staged) {
+            return copy_to_device(source, staged, keep, progress);
+        }
         let metadata = fs::symlink_metadata(source)?;
         let has = |flag: FILE_FLAGS_AND_ATTRIBUTES| metadata.file_attributes() & flag.0 != 0;
         let sparse = keep.storage && has(FILE_ATTRIBUTE_SPARSE_FILE);
@@ -174,7 +182,50 @@ impl FileOps for WindowsOps {
     }
 
     fn flush(&self, path: &Path) -> io::Result<()> {
+        if device::is_on(path) {
+            // It has the file for good once it took it.
+            return Ok(());
+        }
         flush(path)
+    }
+
+    fn archived(&self, path: &Path) -> io::Result<Option<Stamp>> {
+        if !device::is_on(path) {
+            return Ok(None);
+        }
+        device::stamp(path).map(Some)
+    }
+
+    fn compare_archived(
+        &self,
+        source: &Path,
+        copy: &Path,
+        go_on: &dyn Fn() -> bool,
+    ) -> io::Result<Option<bool>> {
+        let (there, here) = match (device::is_on(source), device::is_on(copy)) {
+            (true, _) => (source, copy),
+            (_, true) => (copy, source),
+            _ => return Ok(None),
+        };
+        let mut here = File::open(here)?;
+        let mut ours = Vec::new();
+        let mut same = true;
+        let read = device::read(there, &mut |piece| {
+            ours.clear();
+            (&mut here)
+                .take(piece.len() as u64)
+                .read_to_end(&mut ours)?;
+            same &= ours == piece;
+            match same && go_on() {
+                true => Ok(()),
+                false => Err(io::Error::other("Stopped.")),
+            }
+        });
+        if !same {
+            return Ok(Some(false));
+        }
+        read?;
+        Ok(Some(here.read(&mut [0])? == 0))
     }
 
     fn finish_unpacked(&self, archive: &Path, target: &Path, entry: &Entry) -> io::Result<Losses> {
@@ -238,6 +289,9 @@ impl FileOps for WindowsOps {
     }
 
     fn identity(&self, path: &Path) -> io::Result<(u32, Option<FileId>)> {
+        if device::is_on(path) {
+            return Ok((1, None));
+        }
         fidelity::identity(path)
     }
 
@@ -254,6 +308,9 @@ impl FileOps for WindowsOps {
     }
 
     fn rename(&self, source: &Path, target: &Path, replace: bool) -> io::Result<()> {
+        if device::is_on(source) || device::is_on(target) {
+            return device::rename(source, target, replace);
+        }
         let (from, to) = (wide_path(source), wide_path(target));
         let mut flags = MOVEFILE_WRITE_THROUGH;
         if replace {
@@ -311,6 +368,16 @@ impl FileOps for WindowsOps {
         modified: Option<SystemTime>,
         keep: Keep,
     ) -> io::Result<Losses> {
+        if device::is_on(target) {
+            // It dates folders by itself.
+            return Ok(Losses::default());
+        }
+        if device::is_on(source) {
+            if let Some(modified) = device::stamp(source)?.modified {
+                set_times(target, FileTimes::new().set_modified(modified))?;
+            }
+            return Ok(Losses::default());
+        }
         let metadata = fs::symlink_metadata(source)?;
         let wanted = streams(source)?;
         for (name, _) in &wanted {
@@ -343,6 +410,9 @@ impl FileOps for WindowsOps {
     }
 
     fn set_protected(&self, path: &Path, on: bool) -> io::Result<bool> {
+        if device::is_on(path) {
+            return Ok(false);
+        }
         let attributes = fs::symlink_metadata(path)?.file_attributes();
         let protected = attributes & FILE_ATTRIBUTE_READONLY.0 != 0;
         if protected != on {
@@ -352,10 +422,16 @@ impl FileOps for WindowsOps {
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
+        if device::is_on(path) {
+            return device::remove(path);
+        }
         writable(path, || fs::remove_file(path))
     }
 
     fn remove_folder(&self, path: &Path) -> io::Result<()> {
+        if device::is_on(path) {
+            return device::remove_empty_folder(path);
+        }
         writable(path, || fs::remove_dir(path))
     }
 
@@ -367,6 +443,82 @@ impl FileOps for WindowsOps {
             writable(path, || fs::remove_file(path))
         }
     }
+}
+
+fn copy_from_device(
+    source: &Path,
+    staged: &Path,
+    durable: bool,
+    progress: &mut dyn FnMut(u64) -> bool,
+) -> io::Result<Losses> {
+    let modified = device::stamp(source)?.modified;
+    let mut to = File::create_new(staged)?;
+    let mut done = 0;
+    device::read(source, &mut |piece| {
+        to.write_all(piece)?;
+        done += piece.len() as u64;
+        match progress(done) {
+            true => Ok(()),
+            false => Err(io::Error::other("Stopped.")),
+        }
+    })?;
+    if let Some(modified) = modified {
+        to.set_modified(modified)?;
+    }
+    if durable {
+        to.sync_all()?;
+    }
+    Ok(Losses::default())
+}
+
+/// Tells how far it is with each piece that is read.
+struct Told<'a> {
+    file: File,
+    done: u64,
+    progress: &'a mut dyn FnMut(u64) -> bool,
+}
+
+impl Read for Told<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if !(self.progress)(self.done) {
+            return Err(io::Error::other("Stopped."));
+        }
+        let got = self.file.read(buffer)?;
+        self.done += got as u64;
+        Ok(got)
+    }
+}
+
+fn copy_to_device(
+    source: &Path,
+    target: &Path,
+    keep: Keep,
+    progress: &mut dyn FnMut(u64) -> bool,
+) -> io::Result<Losses> {
+    // Nobody may write to it meanwhile, as with the system's own copy.
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+        .open(source)?;
+    let metadata = file.metadata()?;
+    let mut from = Told {
+        file,
+        done: 0,
+        progress,
+    };
+    device::write(target, metadata.len(), metadata.modified().ok(), &mut from)?;
+    // No device keeps the mark of a downloaded file: that is no news.
+    let mut data = match streams(source) {
+        Ok(wanted) => missing_streams(&wanted, &[]).data,
+        Err(_) => vec![UNKNOWN_STREAMS.to_owned()],
+    };
+    if keep.permissions {
+        data.push(PERMISSIONS.to_owned());
+    }
+    Ok(Losses {
+        data,
+        ..Losses::default()
+    })
 }
 
 /// Copies a sparse file with its streams, attributes and modification time.
@@ -503,6 +655,14 @@ pub fn free_space(folder: &Path) -> Option<u64> {
 /// Whether two existing folders are on one volume. When unsure it says no,
 /// and a move then copies instead of renaming.
 pub fn same_volume(a: &Path, b: &Path) -> bool {
+    if device::is_on(a) || device::is_on(b) {
+        // Only renaming within a folder is sure to work.
+        let folded = |path: &Path| {
+            let text = path.to_string_lossy().to_lowercase();
+            text.trim_end_matches('\\').to_owned()
+        };
+        return folded(a) == folded(b);
+    }
     match (volume(a), volume(b)) {
         (Some(a), Some(b)) => a == b,
         _ => false,
@@ -814,6 +974,7 @@ mod tests {
     use super::*;
     use ferrum_core::job::{Answer, Job, JobError, Kept, Options, Report, Verify};
     use ferrum_core::plan::{Choice, Destination, Links, Operation, Planner, Request};
+    use ferrum_core::testing::FolderDevice;
     use std::os::windows::fs::FileExt;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -1368,6 +1529,139 @@ mod tests {
         let losses = missing_streams(&wanted, &wanted[..1]);
         assert_eq!(losses.data, ["the data stream :gone"]);
         assert_eq!(losses.details, ["the mark of a downloaded file"]);
+    }
+
+    /// Runs a transfer; every failure ends it.
+    fn transfer(
+        operation: Operation,
+        folder: &Path,
+        names: &[&str],
+        to: Destination,
+        verify: Verify,
+    ) -> std::result::Result<Report, String> {
+        let mut plan = Planner {
+            enumerator: &WindowsOps,
+            same_volume: &same_volume,
+            cancel: &AtomicBool::new(false),
+        }
+        .plan(&Request {
+            operation,
+            folder: folder.to_path_buf(),
+            names: names.iter().map(OsString::from).collect(),
+            keep_paths: false,
+            destination: to,
+            links: Links::Keep,
+            unpack: Default::default(),
+            into: None,
+            only: None,
+        })
+        .map_err(|error| format!("{error:?}"))?;
+        assert!(plan.refused().is_empty(), "{:?}", plan.refused());
+        plan.decide_all(Choice::Overwrite);
+        let steps = plan.steps(&WindowsOps).unwrap();
+        let options = Options {
+            verify,
+            ..Options::default()
+        };
+        let job = Job::start(steps, Arc::new(WindowsOps), options, None, Arc::new(|| {})).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(report) = job.report() {
+                return Ok(report);
+            }
+            if job.question().is_some() {
+                job.answer(Answer::Skip);
+            }
+            assert!(Instant::now() < deadline, "the job hangs");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn files_go_to_a_device_and_come_back() {
+        let t = Temp::new("to-device");
+        let phone = FolderDevice::connect("copy-there");
+        let storage = phone.root().join("Storage");
+        fs::create_dir_all(t.at("src/a/b")).unwrap();
+        fs::write(t.at("src/a/one.txt"), "first").unwrap();
+        fs::write(t.at("src/a/b/two.txt"), "").unwrap();
+        fs::write(t.at("src/a/one.txt:Zone.Identifier"), "[ZoneTransfer]").unwrap();
+        for verify in [Verify::Contents, Verify::default()] {
+            let to = Destination::Folder(storage.join("new"));
+            let there = transfer(Operation::Copy, &t.at("src"), &["a"], to, verify).unwrap();
+            assert!(there.is_clean(), "{}", there.details());
+            assert_eq!(
+                phone.files(),
+                ["Storage/new/a/b/two.txt=", "Storage/new/a/one.txt=first"]
+            );
+            // The second time replaces what the first one put there.
+            fs::write(t.at("src/a/one.txt"), "first").unwrap();
+        }
+        let to = Destination::Folder(t.at("dst"));
+        let from = storage.join("new");
+        let back = transfer(Operation::Move, &from, &["a"], to, Verify::Contents).unwrap();
+        assert!(back.is_clean(), "{}", back.details());
+        assert_eq!(fs::read(t.at("dst/a/one.txt")).unwrap(), b"first");
+        assert!(t.at("dst/a/b/two.txt").is_file());
+        assert!(phone.files().is_empty());
+        assert!(
+            !device::exists(&from.join("a")),
+            "a move takes the folders, too"
+        );
+    }
+
+    #[test]
+    fn a_broken_copy_to_a_device_loses_nothing() {
+        let t = Temp::new("broken-device");
+        let phone = FolderDevice::connect("copy-broken");
+        phone.put("Storage/a.txt", "old");
+        fs::write(t.at("src/a.txt"), "a new one").unwrap();
+        fs::write(t.at("src/b.txt"), "another one").unwrap();
+        phone.break_after(Some(4));
+        let to = Destination::Folder(phone.root().join("Storage"));
+        let names = ["a.txt", "b.txt"];
+        let go = || {
+            transfer(
+                Operation::Move,
+                &t.at("src"),
+                &names,
+                to.clone(),
+                Verify::Contents,
+            )
+        };
+        let broken = go().unwrap();
+        assert_eq!(broken.failed.len(), 2);
+        assert!(broken.leftovers.is_empty(), "{:?}", broken.leftovers);
+        assert_eq!(phone.files(), ["Storage/a.txt=old"]);
+        assert!(t.at("src/a.txt").exists() && t.at("src/b.txt").exists());
+        phone.break_after(None);
+        assert!(go().unwrap().is_clean());
+        assert_eq!(
+            phone.files(),
+            ["Storage/a.txt=a new one", "Storage/b.txt=another one"]
+        );
+        assert!(!t.at("src/a.txt").exists() && !t.at("src/b.txt").exists());
+    }
+
+    #[test]
+    fn a_device_renames_within_a_folder_only() {
+        let phone = FolderDevice::connect("copy-rename");
+        phone.put("Storage/a.txt", "1");
+        phone.put("Storage/b/c.txt", "2");
+        let storage = phone.root().join("Storage");
+        let rename = |name: &str, to: &str| {
+            let to = Destination::As(storage.join(to));
+            transfer(Operation::Move, &storage, &[name], to, Verify::default())
+        };
+        let recased = rename("a.txt", "A.txt").unwrap();
+        assert!(recased.is_clean(), "{}", recased.details());
+        assert!(rename("b", "d").unwrap().is_clean());
+        assert_eq!(phone.files(), ["Storage/A.txt=1", "Storage/d/c.txt=2"]);
+        assert!(rename("A.txt", r"d\A.txt").is_err());
+        let to = Destination::Folder(storage.join("d"));
+        assert!(transfer(Operation::Copy, &storage, &["A.txt"], to, Verify::default()).is_err());
+        let to = Destination::Folder(phone.root());
+        assert!(transfer(Operation::Copy, &storage, &["A.txt"], to, Verify::default()).is_err());
     }
 
     #[test]

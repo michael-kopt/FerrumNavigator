@@ -16,6 +16,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+use ferrum_core::device;
 use ferrum_core::tuning::{self, Colors};
 use ferrum_core::{Entry, IconKind, Panel, Row, Side, SortKey, ViewChange, text};
 use windows::Win32::Graphics::Gdi::{
@@ -555,6 +556,7 @@ impl PanelView {
         let name = match root.strip_suffix(":\\") {
             Some(letter) => letter,
             None if root.is_empty() => "",
+            None if device::is_on(root.as_ref()) => "USB",
             None => "\\\\",
         };
         let label = HSTRING::from(format!("{name} \u{25BE}"));

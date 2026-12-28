@@ -4,6 +4,8 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
+use crate::device;
+
 /// Names Windows reserves for devices, with or without an extension.
 const RESERVED: [&str; 22] = [
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
@@ -91,7 +93,11 @@ pub fn new_folder(current: &Path, typed: &str) -> Result<NewFolder, String> {
     if absolute && path.parent() == Some(current) {
         focus = path.file_name().map(|n| n.to_os_string());
     }
-    if path.exists() {
+    let there = match device::is_on(&path) {
+        true => device::exists(&path),
+        false => path.exists(),
+    };
+    if there {
         return Err(format!("{} already exists.", path.display()));
     }
     Ok(NewFolder { path, focus })

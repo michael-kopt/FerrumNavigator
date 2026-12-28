@@ -53,5 +53,7 @@ if ('quick' -in $Names) { foreach ($n in 'quick-light', 'quick-folder', 'quick-i
 if ('dialogs' -in $Names) { foreach ($n in 'folder', 'folder-menu', 'delete', 'conflict', 'separator', 'counting', 'folder-light', 'delete-light', 'forever', 'forever-light', 'told') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\dialogs-$n.png" "$local\dialogs-$n.png") } }
 if ('editor' -in $Names) { foreach ($n in 'text-dark', 'found-dark', 'replace-dark', 'forget-dark', 'ask-dark', 'hex-dark', 'viewer-dark', 'viewer-light', 'light') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\editor-$n.png" "$local\editor-$n.png") } }
 if ('mouse' -in $Names) { foreach ($n in 'mouse-rename', 'mouse-hidden', 'theme-light', 'theme-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
+if ('phonelink' -in $Names) { foreach ($n in 'menu', 'explorer', 'move') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\phonelink-$n.png" "$local\phonelink-$n.png") } }
+if ('device' -in $Names) { foreach ($n in 'menu', 'panel', 'delete') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\device-$n.png" "$local\device-$n.png") } }
 foreach ($n in $Names) { [void](Guest 20 copyFileFromGuestToHost "$fn\out\$id\$n.log" "$local\$n.log") }
 "after $([int]$sw.Elapsed.TotalSeconds) s, logs in $local"; Get-Content $sum

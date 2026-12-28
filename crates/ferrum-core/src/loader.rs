@@ -140,6 +140,24 @@ fn entry_from(name: OsString, metadata: &std::fs::Metadata) -> Entry {
     Entry::new(name, kind, size, metadata.modified().ok(), attributes)
 }
 
+/// Whether reading the file would fetch it, from a cloud drive or a linked
+/// phone.
+pub fn online_only(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const OFFLINE: u32 = 0x1000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_attributes() & (OFFLINE | RECALL_ON_DATA_ACCESS) != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[cfg(windows)]
 fn attributes_of(_name: &std::ffi::OsStr, metadata: &std::fs::Metadata) -> Attributes {
     use std::os::windows::fs::MetadataExt;

@@ -14,6 +14,8 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ferrum_core::device;
+use ferrum_core::zip::crc32;
 use ferrum_core::{Attributes, Entry, EntryKind, Enumerator};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, FILETIME, HANDLE,
@@ -48,6 +50,9 @@ impl Enumerator for FindFileEnumerator {
         dir: &Path,
         sink: &mut dyn FnMut(Entry) -> ControlFlow<()>,
     ) -> io::Result<()> {
+        if device::is_on(dir) {
+            return device::enumerate(dir, sink);
+        }
         let pattern = wide_path(&dir.join("*"));
         let mut data = WIN32_FIND_DATAW::default();
         // SAFETY: `pattern` is NUL-terminated and outlives the call; `data`
@@ -88,7 +93,26 @@ impl Enumerator for FindFileEnumerator {
         }
     }
 
+    /// Of files on devices, which only this program can read.
+    fn checksum(&self, path: &Path, go_on: &dyn Fn() -> bool) -> io::Result<Option<u32>> {
+        if !device::is_on(path) {
+            return Ok(None);
+        }
+        let mut crc = 0;
+        device::read(path, &mut |piece| {
+            if !go_on() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Stopped."));
+            }
+            crc = crc32(crc, piece);
+            Ok(())
+        })?;
+        Ok(Some(crc))
+    }
+
     fn stat(&self, dir: &Path, name: &OsStr) -> io::Result<Option<Entry>> {
+        if device::is_on(dir) {
+            return device::stat(&dir.join(name));
+        }
         let path = wide_path(&dir.join(name));
         let mut data = WIN32_FIND_DATAW::default();
         // SAFETY: as in `enumerate`; the name holds no wildcards (Windows
@@ -143,6 +167,9 @@ pub fn wide_path(path: &Path) -> Vec<u16> {
     wide
 }
 
+/// In the tag of links: they stand for something of another name.
+const NAME_SURROGATE: u32 = 0x2000_0000;
+
 fn to_entry(data: &WIN32_FIND_DATAW) -> Option<Entry> {
     let length = data
         .cFileName
@@ -168,7 +195,10 @@ fn to_entry(data: &WIN32_FIND_DATAW) -> Option<Entry> {
         hidden: has(FILE_ATTRIBUTE_HIDDEN.0),
         system: has(FILE_ATTRIBUTE_SYSTEM.0),
         read_only: has(FILE_ATTRIBUTE_READONLY.0),
-        reparse_point: has(FILE_ATTRIBUTE_REPARSE_POINT.0),
+        // Then the first reserved field is the tag. Files and folders in the
+        // cloud or on a linked phone have one, too, and are no links.
+        reparse_point: has(FILE_ATTRIBUTE_REPARSE_POINT.0)
+            && data.dwReserved0 & NAME_SURROGATE != 0,
         archive: has(FILE_ATTRIBUTE_ARCHIVE.0),
     };
     Some(Entry::new(
@@ -215,6 +245,23 @@ pub fn to_io(error: &windows::core::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_links_are_links() {
+        let links = |attributes: u32, tag: u32| {
+            let mut data = WIN32_FIND_DATAW {
+                dwFileAttributes: attributes,
+                dwReserved0: tag,
+                ..Default::default()
+            };
+            data.cFileName[0] = u16::from(b'a');
+            to_entry(&data).unwrap().attributes().reparse_point
+        };
+        assert!(links(0x410, 0xA000_0003), "a junction");
+        assert!(links(0x420, 0xA000_000C), "a symbolic link");
+        assert!(!links(0x411, 0x9000_601A), "a folder on a linked phone");
+        assert!(!links(0x20, 0xA000_0003), "a tag that means nothing");
+    }
 
     #[test]
     fn lists_a_directory_with_sizes_and_kinds() {

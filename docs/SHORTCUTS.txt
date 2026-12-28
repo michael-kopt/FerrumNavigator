@@ -115,7 +115,11 @@ Commands work on the marked items, or on the one under the cursor when
 nothing is marked.
 
 Choosing a drive that the other panel shows opens the folder it shows there;
-choosing it again goes to the root.
+choosing it again goes to the root. Connected phones, tablets and cameras are at
+the end of that list; unlock an Android phone and set it to "File transfer".
+On a device Enter opens a read-only copy of a file, F8 deletes for good, and
+Ctrl+R shows what changed there. Phones linked with Phone Link follow after them;
+only Explorer can delete files there, and F8 opens it with the files selected.
 
 With the mouse in the panels
   Click, double click                     Move the cursor; open

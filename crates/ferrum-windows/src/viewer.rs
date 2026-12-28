@@ -22,6 +22,8 @@ pub enum Subject {
     File(PathBuf),
     /// A file in an archive, and what to call it.
     Member(PathBuf, Arc<Content>),
+    /// A file that was read from a device, and where it is there.
+    Read(PathBuf, Vec<u8>),
 }
 
 /// A subject opened and read as far as it is seen first, which may take a
@@ -42,6 +44,7 @@ impl Opened {
                 (path, Arc::new(disk), true)
             }
             Subject::Member(path, content) => (path, Arc::new(Shared::new(content.open()?)), false),
+            Subject::Read(path, bytes) => (path, Arc::new(Memory(bytes)), false),
         };
         let mut editor = Editor::new(source, None)?;
         editor.set_wrap(true);
@@ -70,7 +73,7 @@ impl Opened {
 /// message when the file cannot be opened.
 pub fn open(subject: Subject, near: HWND) -> Result<(), String> {
     let path = match &subject {
-        Subject::File(path) | Subject::Member(path, _) => path.clone(),
+        Subject::File(path) | Subject::Member(path, _) | Subject::Read(path, _) => path.clone(),
     };
     let failed = |error: String| cannot_view(&path, &error);
     let opened = Opened::new(subject).map_err(|error| failed(error.to_string()))?;

@@ -17,6 +17,7 @@
 //! out. Cancelling ends the current file's copy and removes its temporary
 //! file; what was completed stays.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
@@ -28,6 +29,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::device;
 use crate::entry::Entry;
 use crate::journal::{self, Journal, Record};
 use crate::loader::{Enumerator, Waker};
@@ -94,8 +96,8 @@ pub trait FileOps: Enumerator {
         let _ = steps;
     }
 
-    /// The file's stamp when it is in an archive, where the file system
-    /// cannot tell; `None` for ordinary files.
+    /// The file's stamp when it is in an archive or on a device, where the
+    /// file system cannot tell; `None` for ordinary files.
     fn archived(&self, path: &Path) -> io::Result<Option<Stamp>> {
         let _ = path;
         Ok(None)
@@ -309,7 +311,7 @@ fn settle(ops: &dyn FileOps, moved: &Moved) -> Option<Kept> {
     {
         return Some(Kept::NotWritten(JobError::from(error).to_string()));
     }
-    let removed = match real_metadata(&moved.source).map(|m| real_stamp(&m)) {
+    let removed = match stamp_now(&moved.source) {
         Ok(now) if now == moved.before => ops.remove_file(&moved.source).map_err(JobError::from),
         Ok(_) => Err(JobError::SourceChanged),
         Err(error) => Err(error),
@@ -921,16 +923,22 @@ impl<'a> Runner<'a> {
         match step {
             Step::MakeFolder { source, target } => {
                 if let Some(source) = source
+                    && !device::is_on(source)
                     && let Ok(time) = std::fs::metadata(source).and_then(|m| m.modified())
                 {
                     self.folder_times.insert(source.clone(), time);
                 }
-                match std::fs::create_dir(target) {
+                let made = if device::is_on(target) {
+                    device::make_folder(target)
+                } else {
+                    std::fs::create_dir(target)
+                };
+                match made {
                     Ok(()) => {}
                     // Only the destination itself may turn up meanwhile; a
                     // folder of the plan would be merged without asking.
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        if source.is_some() || !target.is_dir() {
+                        if source.is_some() || !is_folder(target) {
                             return Err(JobError::TargetExists.into());
                         }
                     }
@@ -978,8 +986,11 @@ impl<'a> Runner<'a> {
                         self.check_file(source, *stamp, JobError::SourceChanged)?;
                     }
                     NodeKind::Folder => {
-                        let metadata = real_metadata(source)?;
-                        if !metadata.is_dir() {
+                        let there = match device::is_on(source) {
+                            true => is_folder(source),
+                            false => real_metadata(source)?.is_dir(),
+                        };
+                        if !there {
                             return Err(JobError::SourceChanged.into());
                         }
                     }
@@ -1115,6 +1126,13 @@ impl<'a> Runner<'a> {
             (Some(dir), Some(name)) => self.ops.stat(dir, name)?.map(|entry| Stamp::of(&entry)),
             _ => None,
         };
+        if device::is_on(path) {
+            let now = listed.ok_or(JobError::SourceGone)?;
+            return match stamp {
+                Some(stamp) if stamp != now => Err(changed),
+                _ => Ok(now),
+            };
+        }
         let metadata = real_metadata(path)?;
         if metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(changed);
@@ -1179,11 +1197,23 @@ impl<'a> Runner<'a> {
     ) -> Result<(), Halt> {
         let before = self.check_source(source, stamp)?;
         self.check_target(target, replace)?;
-        if replace.is_none() && std::fs::symlink_metadata(target).is_ok() {
+        let on_device = device::is_on(target);
+        let there = || match on_device {
+            true => device::exists(target),
+            false => std::fs::symlink_metadata(target).is_ok(),
+        };
+        if replace.is_none() && there() {
             // The rename would refuse too, but only after copying it all.
             return Err(JobError::TargetExists.into());
         }
-        let staged = target.with_file_name(journal::staged_name(&self.tag, index));
+        // Some devices cannot rename, and an unfinished file does not stay
+        // there anyway.
+        let in_place = on_device && replace.is_none();
+        let staged = match in_place {
+            true => target.to_path_buf(),
+            false => target.with_file_name(journal::staged_name(&self.tag, index)),
+        };
+        let copied = Cell::new(false);
         let (names, id) = if self.options.keep.hard_links {
             self.ops.identity(source)?
         } else {
@@ -1195,21 +1225,26 @@ impl<'a> Runner<'a> {
         // Kept permissions may not allow opening the copy again to flush it.
         let written = remove_source && self.options.keep.permissions;
         let result = self
-            .stage(source, &staged, before, written, other.as_deref())
+            .stage(source, &staged, before, written, other.as_deref(), &copied)
             .and_then(|losses| {
+                if in_place {
+                    return Ok(losses);
+                }
                 self.check_target(target, replace)?;
                 self.place(&staged, target, replace.is_some())?;
                 Ok(losses)
             });
         let losses = match result {
             Ok(losses) => losses,
+            // A file under that name is not known to be ours.
+            Err(halt) if in_place && !copied.get() => return Err(halt),
             Err(halt) => {
                 // A name this unique is ours even when the copy failed.
                 match self.ops.remove_file(&staged) {
                     // "Not found" says little when the whole drive is gone.
                     Err(error)
                         if error.kind() != io::ErrorKind::NotFound
-                            || !staged.parent().is_some_and(Path::is_dir) =>
+                            || !staged.parent().is_some_and(is_folder) =>
                     {
                         self.report.leftovers.push(staged);
                     }
@@ -1251,6 +1286,7 @@ impl<'a> Runner<'a> {
         before: Stamp,
         durable: bool,
         other: Option<&Path>,
+        copied: &Cell<bool>,
     ) -> Result<Losses, Halt> {
         let mut unlinked = None;
         if let Some(other) = other {
@@ -1268,13 +1304,14 @@ impl<'a> Runner<'a> {
                 self.shared.lock().progress.current_bytes = bytes.min(before.size);
                 !self.shared.cancelled()
             };
-            let copied = self
+            let result = self
                 .ops
                 .copy_file(source, staged, durable, keep, &mut progress);
+            copied.set(result.is_ok());
             if self.shared.cancelled() {
                 return Err(Halt::Cancelled);
             }
-            let mut losses = copied?;
+            let mut losses = result?;
             losses.details.extend(unlinked);
             losses
         };
@@ -1285,12 +1322,12 @@ impl<'a> Runner<'a> {
         if after != before {
             return Err(JobError::SourceChanged.into());
         }
-        let copy = real_stamp(&real_metadata(staged)?);
+        let copy = stamp_now(staged)?;
         if copy.size != before.size {
             return Err(JobError::Verify("the size differs").into());
         }
-        // An archive may give no time.
-        if before.modified.is_some() && !same_time(copy, before) {
+        // An archive may give no time, and many devices keep none.
+        if before.modified.is_some() && !device::is_on(staged) && !same_time(copy, before) {
             return Err(JobError::Verify("the modification time differs").into());
         }
         if self.options.verify == Verify::Contents && !self.same_contents(source, staged)? {
@@ -1335,6 +1372,24 @@ fn real_metadata(path: &Path) -> Result<std::fs::Metadata, JobError> {
         io::ErrorKind::NotFound => JobError::SourceGone,
         _ => error.into(),
     })
+}
+
+/// Size and date of a file, also of one on a device.
+fn stamp_now(path: &Path) -> Result<Stamp, JobError> {
+    if !device::is_on(path) {
+        return Ok(real_stamp(&real_metadata(path)?));
+    }
+    device::stamp(path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => JobError::SourceGone,
+        _ => error.into(),
+    })
+}
+
+fn is_folder(path: &Path) -> bool {
+    match device::is_on(path) {
+        true => matches!(device::stat(path), Ok(Some(entry)) if entry.is_dir()),
+        false => path.is_dir(),
+    }
 }
 
 fn real_stamp(metadata: &std::fs::Metadata) -> Stamp {

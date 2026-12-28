@@ -26,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::entry::Entry;
-use crate::loader::{Enumerator, Waker};
+use crate::loader::{Enumerator, Waker, online_only};
 use crate::mask::Mask;
 use crate::source::{Encoding, FileSource, Needle, Source};
 
@@ -420,6 +420,12 @@ impl Walker {
             return false;
         }
         let path = folder.join(entry.name());
+        if online_only(&path) {
+            // A search must not download a whole cloud drive or phone.
+            let why = "Only online; its contents were not searched.";
+            self.failed(&path, &io::Error::other(why));
+            return false;
+        }
         let result = FileSource::open(&path)
             .and_then(|mut source| text.found_in(&mut source, &self.shared.cancel));
         match result {
@@ -708,6 +714,28 @@ mod tests {
         let mut source = Memory(bytes);
         assert!(!query.found_in(&mut source, &cancel).unwrap());
         assert!(TextQuery::new("", false).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contents_that_are_only_online_are_not_fetched() {
+        let root = temp_dir("online");
+        for name in ["here.txt", "online.txt"] {
+            std::fs::write(root.join(name), "a needle").unwrap();
+        }
+        let marked = std::process::Command::new("attrib")
+            .arg("+O")
+            .arg(root.join("online.txt"))
+            .status();
+        assert!(marked.unwrap().success());
+        let text = TextQuery::new("needle", false);
+        let (found, summary) = run(&root, Query { text, ..query("") });
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(summary.unreadable, 1);
+        assert!(summary.first_error.unwrap().contains("Only online"));
+        // By name it is found as ever.
+        assert_eq!(run(&root, query("online")).0.len(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

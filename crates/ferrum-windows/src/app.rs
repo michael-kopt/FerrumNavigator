@@ -15,17 +15,19 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ferrum_core::Enumerator;
 use ferrum_core::archive::{Archives, Extracting, Format};
 use ferrum_core::branch::{self, Contents};
 use ferrum_core::compare::{self, Comparison, Listed};
+use ferrum_core::device;
 use ferrum_core::edit;
 use ferrum_core::fileops::{self, NewFolder};
 use ferrum_core::journal::Interrupted;
 use ferrum_core::keymap::{Action, Chord, Keymap};
+use ferrum_core::loader::online_only;
 use ferrum_core::pack::{LEVEL, Packing};
 use ferrum_core::plan::{self, Destination, Operation};
 use ferrum_core::rar::Locked;
@@ -37,7 +39,6 @@ use ferrum_core::settings::{
 };
 use ferrum_core::tuning::{self, Tuning};
 use ferrum_core::update::{self, Version};
-use ferrum_core::zip::Content;
 use ferrum_core::{
     BranchOptions, Command, Effects, Entry, Filter, Found, Navigator, Panel, Row, Side, SortKey,
     TabLock, TabState, TabTag, ViewChange, Waker, location, metrics, text,
@@ -114,6 +115,7 @@ use crate::find;
 use crate::format;
 use crate::fs_enum::FindFileEnumerator;
 use crate::icons::{IconCache, WM_APP_ICONS, destroy_list};
+use crate::lent;
 use crate::menu_bar;
 use crate::multi_rename;
 use crate::new_folder;
@@ -122,7 +124,7 @@ use crate::probe;
 use crate::settings_window::{self, Place};
 use crate::shell;
 use crate::shell_items;
-use crate::shell_ops::{self, DeleteMode, Outcome};
+use crate::shell_ops::{self, DeleteMode, Outcome, Watch};
 use crate::sync_window;
 use crate::transfer::{self, Finished, IntoArchive, Sources, Unpacking as FromArchive};
 use crate::update_check::{self, Checked, WM_APP_UPDATE};
@@ -138,6 +140,8 @@ const WM_APP_ERROR: u32 = WM_APP + 2;
 /// lParam is a `Box<(PathBuf, Vec<OsString>)>`: a folder and what was to be
 /// deleted from it.
 const WM_APP_DELETED: u32 = WM_APP + 4;
+/// wParam is how much is deleted, in percent.
+const WM_APP_DELETING: u32 = WM_APP + 90;
 /// lParam is a `Box<Unpacked>`.
 const WM_APP_UNPACKED: u32 = WM_APP + 5;
 /// lParam is a `Box<Compared>`.
@@ -171,6 +175,11 @@ pub fn run() -> Result<u8> {
     // SAFETY: called once on this thread before any window exists;
     // balanced by OleUninitialize below.
     let ole = unsafe { OleInitialize(None) };
+    crate::portable::register();
+    lent::sweep();
+    if let Some(folder) = drives::linked_folder() {
+        device::keep(folder);
+    }
     register_class(instance)?;
     editor::register_class()?;
     find::register_class()?;
@@ -296,14 +305,14 @@ fn to_show(panel: &Panel) -> Shown {
         Some(Row::Entry { entry, .. }) if entry.is_dir() => Shown::Folder {
             path: panel.location().unwrap_or(Path::new("")).join(entry.path()),
             modified: entry.modified(),
-            in_archive: panel.in_archive(),
+            in_archive: panel.needs_reading(),
         },
         Some(Row::Entry { entry, .. }) => match panel.cursor_file() {
             Some(path) => Shown::File {
                 path,
                 size: entry.size(),
                 modified: entry.modified(),
-                in_archive: panel.in_archive(),
+                in_archive: panel.needs_reading(),
             },
             None => Shown::Nothing,
         },
@@ -325,13 +334,15 @@ fn post_quick(main: usize, cancel: Arc<AtomicBool>, loaded: Opened) {
     }
 }
 
-/// Whether reading the file would fetch it from a cloud drive.
-fn online_only(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const OFFLINE: u32 = 0x1000;
-    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.file_attributes() & (OFFLINE | RECALL_ON_DATA_ACCESS) != 0)
+/// The devices in the menu of drives, whose items are their letters.
+const DEVICE_ITEMS: usize = 0x1000;
+
+/// A file on a device, for the viewer.
+fn read_from_device(path: &Path, cancel: &AtomicBool) -> std::io::Result<Subject> {
+    let most = tuning::numbers().archive_view_mb * 1024 * 1024;
+    let go_on = || !cancel.load(Ordering::Relaxed);
+    let bytes = device::read_whole(path, most, &go_on)?;
+    Ok(Subject::Read(path.to_path_buf(), bytes))
 }
 
 /// How a list of names gives an item: folders end in a backslash.
@@ -433,6 +444,8 @@ struct App {
     update_asked: Cell<bool>,
     /// The panels being compared.
     comparing: RefCell<Option<Background>>,
+    /// Deletions the shell is at, which Esc stops.
+    deleting: RefCell<Vec<(Arc<AtomicBool>, Side)>>,
     theme: RefCell<Theme>,
     dpi: Cell<u32>,
     split: Cell<f32>,
@@ -520,11 +533,13 @@ type Compared = (
 /// The path of an unpacked file, and its content or what went wrong.
 type Unpacked = (Arc<AtomicBool>, PathBuf, std::io::Result<Member>);
 
-/// A file out of an archive.
+/// A file out of an archive or a device.
 enum Member {
-    ToView(Content),
+    View(Subject),
     /// With the state it has there.
-    ToEdit(Vec<u8>, Option<edit::bytes::Stamp>),
+    Edit(Vec<u8>, Option<edit::bytes::Stamp>),
+    /// A copy for another program.
+    Open(PathBuf),
 }
 
 /// Preferences from the settings file that are not part of the session.
@@ -634,6 +649,7 @@ impl App {
             updating: Cell::default(),
             update_asked: Cell::default(),
             comparing: RefCell::new(None),
+            deleting: RefCell::default(),
             theme: RefCell::new(theme),
             dpi: Cell::new(dpi),
             split: Cell::new(0.5),
@@ -1291,6 +1307,10 @@ impl App {
             self.unpack(side, path, false);
         }
         if let Some(path) = effects.launch {
+            if device::is_on(&path) {
+                let side = self.nav.try_borrow().map_or(Side::Left, |nav| nav.active());
+                return self.lend(side, path);
+            }
             let target = self.hwnd.0 as usize;
             shell::open(path, move |message| post_error(target, message));
         }
@@ -1532,8 +1552,8 @@ impl App {
         }
         let Some((folder, names)) = self.nav.try_borrow().ok().and_then(|nav| {
             let panel = nav.panel(side);
-            // Other programs cannot reach files in an archive.
-            if panel.in_archive() {
+            // Other programs cannot reach files in an archive or on a device.
+            if panel.needs_reading() {
                 return None;
             }
             Some((panel.location()?.to_path_buf(), panel.drag_names(row)))
@@ -1575,7 +1595,7 @@ impl App {
         let Some(path) = self.cursor_file(side) else {
             return;
         };
-        if self.in_archive(side) {
+        if self.needs_reading(side) {
             self.unpack(side, path, false);
         } else {
             self.show_viewer(Subject::File(path));
@@ -1592,6 +1612,16 @@ impl App {
         self.nav
             .try_borrow()
             .is_ok_and(|nav| nav.panel(side).in_archive())
+    }
+
+    fn on_device(&self, side: Side) -> bool {
+        self.nav
+            .try_borrow()
+            .is_ok_and(|nav| nav.panel(side).on_device())
+    }
+
+    fn needs_reading(&self, side: Side) -> bool {
+        self.in_archive(side) || self.on_device(side)
     }
 
     /// Ctrl+Q: shows the file under the cursor in place of the panel that is
@@ -1717,7 +1747,9 @@ impl App {
         let started = std::thread::Builder::new()
             .name("quick-view".to_owned())
             .spawn(move || {
-                let loaded = if in_archive {
+                let loaded = if device::is_on(&path) {
+                    read_from_device(&path, &cancel).and_then(Opened::new)
+                } else if in_archive {
                     let content = archives.content(&path, &cancel);
                     content.and_then(|content| {
                         Opened::new(Subject::Member(path.clone(), Arc::new(content)))
@@ -1811,14 +1843,16 @@ impl App {
             .is_ok_and(|map| action(&map).is_some())
     }
 
-    /// Unpacks a file in an archive on a thread and then shows it, or opens
-    /// it in the editor. Esc stops; so does another file.
+    /// Reads a file in an archive or on a device on a thread and then shows
+    /// it, or opens it in the editor. Esc stops; so does another file.
     fn unpack(&self, side: Side, path: PathBuf, edit: bool) {
         self.stop_unpacking();
         let cancel = Arc::new(AtomicBool::new(false));
         let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let on_device = device::is_on(&path);
+        let doing = if on_device { "Reading" } else { "Unpacking" };
         self.view(side)
-            .show_message(&format!("Unpacking {name}\u{2026} (Esc stops)"));
+            .show_message(&format!("{doing} {name}\u{2026} (Esc stops)"));
         self.unpacking.replace(Some(Background {
             side,
             cancel: cancel.clone(),
@@ -1828,13 +1862,21 @@ impl App {
         let started = std::thread::Builder::new()
             .name("unpack".to_owned())
             .spawn(move || {
-                let content = if edit {
+                let content = if on_device {
+                    edit::on_device::stamp(&path).and_then(|stamp| {
+                        Ok(match read_from_device(&path, &cancel)? {
+                            Subject::Read(_, bytes) if edit => Member::Edit(bytes, stamp),
+                            subject => Member::View(subject),
+                        })
+                    })
+                } else if edit {
                     edit::archived::stamp(&archives, &path).and_then(|stamp| {
                         let bytes = archives.to_edit(&path, &cancel)?;
-                        Ok(Member::ToEdit(bytes, stamp))
+                        Ok(Member::Edit(bytes, stamp))
                     })
                 } else {
-                    archives.content(&path, &cancel).map(Member::ToView)
+                    let content = archives.content(&path, &cancel);
+                    content.map(|c| Member::View(Subject::Member(path.clone(), Arc::new(c))))
                 };
                 let unpacked: Unpacked = (cancel, path, content);
                 let raw = Box::into_raw(Box::new(unpacked));
@@ -1857,6 +1899,40 @@ impl App {
         if let Err(error) = started {
             self.stop_unpacking();
             self.warn(&format!("Cannot unpack the file:\n{error}"));
+        }
+    }
+
+    /// Copies a file from a device and opens the copy as Explorer would. Esc
+    /// stops; so does another file.
+    fn lend(&self, side: Side, path: PathBuf) {
+        self.stop_unpacking();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.view(side)
+            .show_message(&format!("Opening {name}\u{2026} (Esc stops)"));
+        self.unpacking.replace(Some(Background {
+            side,
+            cancel: cancel.clone(),
+        }));
+        let target = self.hwnd.0 as usize;
+        let started = std::thread::Builder::new()
+            .name("lend".to_owned())
+            .spawn(move || {
+                let copy = lent::lend(&path, &cancel).map(Member::Open);
+                let raw = Box::into_raw(Box::new((cancel, path, copy) as Unpacked));
+                // SAFETY: on success the main window takes ownership of the
+                // box; on failure it is reclaimed here.
+                unsafe {
+                    let main = Some(HWND(target as *mut _));
+                    let sent = PostMessageW(main, WM_APP_UNPACKED, WPARAM(0), LPARAM(raw as isize));
+                    if sent.is_err() {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+            });
+        if let Err(error) = started {
+            self.stop_unpacking();
+            self.warn(&format!("Cannot open the file:\n{error}"));
         }
     }
 
@@ -1906,16 +1982,20 @@ impl App {
             return;
         }
         match content {
-            Ok(Member::ToView(content)) => {
-                self.show_viewer(Subject::Member(path, Arc::new(content)));
+            Ok(Member::View(subject)) => self.show_viewer(subject),
+            Ok(Member::Open(copy)) => {
+                let target = self.hwnd.0 as usize;
+                shell::open(copy, move |message| post_error(target, message));
             }
-            Ok(Member::ToEdit(bytes, stamp)) => {
-                let Some(archive) = path.parent().and_then(|at| self.archives.archive_of(at))
-                else {
-                    return;
+            Ok(Member::Edit(bytes, stamp)) => {
+                let archive = path.parent().and_then(|at| self.archives.archive_of(at));
+                let way = match archive {
+                    Some(archive) => editor::Way::Archive(self.way_into(archive)),
+                    None if device::is_on(&path) => editor::Way::Device,
+                    None => return,
                 };
                 let packed = editor::Packed {
-                    way: self.way_into(archive),
+                    way,
                     main: self.hwnd,
                 };
                 if let Err(message) = editor::open_packed(&path, bytes, stamp, packed) {
@@ -1923,7 +2003,7 @@ impl App {
                 }
             }
             Err(error) if edit => self.warn(&editor::cannot_edit(&path, &error.to_string())),
-            Err(error) => self.warn(&format!("Cannot view {}:\n{error}", path.display())),
+            Err(error) => self.warn(&format!("Cannot open {}:\n{error}", path.display())),
         }
     }
 
@@ -1986,6 +2066,24 @@ impl App {
     }
 
     /// Returns whether there was anything to stop.
+    /// Stops the deletions that are running, if `all`; forgets those that have
+    /// ended. Whether there were any.
+    fn stop_deleting(&self, all: bool) -> bool {
+        let mut ended = Vec::new();
+        self.deleting.borrow_mut().retain(|(stop, side)| {
+            let gone = stop.load(Ordering::Relaxed) || all;
+            if gone {
+                stop.store(true, Ordering::Relaxed);
+                ended.push(*side);
+            }
+            !gone
+        });
+        for side in &ended {
+            self.restore_status(*side);
+        }
+        !ended.is_empty()
+    }
+
     fn stop_comparing(&self) -> bool {
         let Some(comparing) = self.comparing.take() else {
             return false;
@@ -2029,6 +2127,27 @@ impl App {
     /// Whether `action` cannot be done where the panel is; says so.
     fn refused_in_archive(&self, side: Side, action: Action) -> bool {
         use Action as A;
+        if self.on_device(side) {
+            let what = match action {
+                A::EditExternally => "The editor of this program (F4) opens files on a device.",
+                A::MultiRename => "Files on a device can only be renamed one at a time.",
+                A::Pack | A::Unpack => {
+                    "Archives on a device cannot be made or opened. Copy the files to a folder on \
+                     this computer first."
+                }
+                A::ContextMenu => "Explorer's menu does not work on a device.",
+                A::FindFiles => {
+                    "Searching on a device is not supported. The branch view lists the files of \
+                     all folders below this one, and the quick filter finds names in it."
+                }
+                _ => return false,
+            };
+            self.warn(&format!(
+                "{} is not available here.\n\n{what}",
+                action.label()
+            ));
+            return true;
+        }
         let what = match action {
             A::EditExternally => {
                 "The editor of this program (F4) opens files in ZIP and RAR archives."
@@ -2076,7 +2195,7 @@ impl App {
         };
         if external {
             self.edit_path(&path);
-        } else if self.in_archive(side) {
+        } else if self.needs_reading(side) {
             if editor::come_to(&path) {
                 return;
             }
@@ -2177,7 +2296,11 @@ impl App {
         };
         Typed::remember(&mut self.prefs.borrow_mut().new_folders, &typed);
         let failed = made.iter().find_map(|folder| {
-            let error = std::fs::create_dir_all(&folder.path).err()?;
+            let made = match device::is_on(&folder.path) {
+                true => device::make_folders(&folder.path),
+                false => std::fs::create_dir_all(&folder.path),
+            };
+            let error = made.err()?;
             Some(format!("Cannot create {}:\n{error}", folder.path.display()))
         });
         if let Some(focus) = made.into_iter().find_map(|folder| folder.focus) {
@@ -2206,7 +2329,7 @@ impl App {
             let panel = nav.panel(side);
             let location = panel.location()?;
             let other = nav.panel(side.other());
-            let other = other.location().filter(|_| !other.in_archive());
+            let other = other.location().filter(|_| !other.needs_reading());
             let (folder, names) = match self.archives.archive_of(location) {
                 Some(archive) => {
                     let name = archive.file_name()?.to_owned();
@@ -2257,7 +2380,7 @@ impl App {
             let names = panel.target_names();
             let name = transfer::archive_name(&folder, &names);
             let other = nav.panel(side.other());
-            let to = other.location().filter(|_| !other.in_archive());
+            let to = other.location().filter(|_| !other.needs_reading());
             let to = to.unwrap_or(&folder).join(&name).display().to_string();
             let sources = Sources {
                 operation: Operation::Copy,
@@ -2314,7 +2437,8 @@ impl App {
                                 .file_name()
                                 .is_some_and(ferrum_core::archive::can_change)
                     }
-                    None => !other.in_archive(),
+                    // Nothing goes straight from an archive to a device.
+                    None => !other.in_archive() && (packs || !other.on_device()),
                 })
                 .map(Path::to_path_buf);
             (!sources.names.is_empty()).then_some((sources, other))
@@ -2539,7 +2663,11 @@ impl App {
         }
         let to = folder.join(typed);
         let recase = typed.to_lowercase() == name.to_string_lossy().to_lowercase();
-        if !recase && std::fs::symlink_metadata(&to).is_ok() {
+        let there = || match device::is_on(&to) {
+            true => device::exists(&to),
+            false => std::fs::symlink_metadata(&to).is_ok(),
+        };
+        if !recase && there() {
             return Err(format!("{typed} already exists."));
         }
         let sources = Sources {
@@ -2582,6 +2710,24 @@ impl App {
         if let Some((archive, _)) = ferrum_core::archive::locate(&folder) {
             return self.delete_in_archive(&archive, folder, names, &what);
         }
+        if device::is_on(&folder) {
+            return self.delete_on_device(side, folder, names, &what);
+        }
+        if device::is_kept(&folder) {
+            let question = "Windows lets only Explorer delete files on a linked phone.\n\n\
+                            Show the files in Explorer, selected, to delete them there?";
+            if self.confirm(question, Weight::Plain) {
+                let target = self.hwnd.0 as usize;
+                // Explorer may take a while to answer.
+                drop(std::thread::Builder::new().spawn(move || {
+                    if let Err(error) = shell_items::show_in_explorer(&folder, &names) {
+                        let why = error.message();
+                        post_error(target, format!("Explorer did not show the files:\n{why}"));
+                    }
+                }));
+            }
+            return;
+        }
         let asked = match mode {
             DeleteMode::Recycle => self.confirm(
                 &format!("Move to the Recycle Bin?\n\n{what}"),
@@ -2597,7 +2743,32 @@ impl App {
         }
         let paths = names.iter().map(|name| folder.join(name)).collect();
         let target = self.hwnd.0 as usize;
-        shell_ops::delete(self.hwnd, paths, mode, move |outcome| {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.deleting.borrow_mut().push((stop.clone(), side));
+        // Most are done before there is anything to tell.
+        let (began, told) = (std::time::Instant::now(), AtomicU32::new(u32::MAX));
+        let tell = move |percent: u32| {
+            if began.elapsed().as_millis() < 500 || told.swap(percent, Ordering::Relaxed) == percent
+            {
+                return;
+            }
+            // SAFETY: carries no pointers.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    WM_APP_DELETING,
+                    WPARAM(percent as usize),
+                    LPARAM(0),
+                )
+            };
+        };
+        let watch = Watch {
+            stop: stop.clone(),
+            tell: Some(Box::new(tell)),
+        };
+        shell_ops::delete(self.hwnd, paths, mode, watch, move |outcome| {
+            // Tells the window that this one has ended.
+            stop.store(true, Ordering::Relaxed);
             let raw = Box::into_raw(Box::new((folder, names)));
             // SAFETY: on success the main window takes ownership of the box;
             // on failure it is reclaimed here.
@@ -2611,6 +2782,55 @@ impl App {
                 post_error(target, message);
             }
         });
+    }
+
+    /// The same on a device, which has no Recycle Bin.
+    fn delete_on_device(&self, side: Side, folder: PathBuf, names: Vec<OsString>, what: &str) {
+        let question = format!("Delete from the device? This cannot be undone.\n\n{what}");
+        if !self.confirm(&question, Weight::Final) {
+            return;
+        }
+        self.view(side).show_message("Deleting\u{2026}");
+        let target = self.hwnd.0 as usize;
+        let started = std::thread::Builder::new()
+            .name("device-delete".to_owned())
+            .spawn(move || {
+                let mut failed = Vec::new();
+                for name in &names {
+                    match device::remove(&folder.join(name)) {
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                            failed.push(format!("{}: {error}", Path::new(name).display()));
+                            // The others would not fare better.
+                            if error.kind() == std::io::ErrorKind::NotConnected {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let raw = Box::into_raw(Box::new((folder, names)));
+                // SAFETY: on success the main window takes ownership of the
+                // box; on failure it is reclaimed here.
+                unsafe {
+                    let main = Some(HWND(target as *mut _));
+                    if PostMessageW(main, WM_APP_DELETED, WPARAM(0), LPARAM(raw as isize)).is_err()
+                    {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+                if !failed.is_empty() {
+                    let more = failed.len().saturating_sub(10);
+                    failed.truncate(10);
+                    if more > 0 {
+                        failed.push(format!("and {more} more"));
+                    }
+                    post_error(target, format!("Not deleted:\n{}", failed.join("\n")));
+                }
+            });
+        if let Err(error) = started {
+            self.restore_status(side);
+            self.warn(&format!("Cannot delete:\n{error}"));
+        }
     }
 
     /// The same in an archive, where the Recycle Bin is no help.
@@ -2676,7 +2896,7 @@ impl App {
             VK_HOME => Command::Home,
             VK_END => Command::End,
             VK_ESCAPE => {
-                if self.stop_unpacking() || self.stop_comparing() {
+                if self.stop_unpacking() || self.stop_comparing() || self.stop_deleting(true) {
                     return true;
                 }
                 self.execute(Command::Activate(side));
@@ -3253,7 +3473,12 @@ impl App {
                 let item = self.renaming.borrow().clone();
                 if let Some((folder, name)) = item {
                     view.show_prompt("Rename:", &name.to_string_lossy());
-                    if !folder.join(&name).is_dir() {
+                    let path = folder.join(&name);
+                    let is_folder = match device::is_on(&path) {
+                        true => matches!(device::stat(&path), Ok(Some(entry)) if entry.is_dir()),
+                        false => path.is_dir(),
+                    };
+                    if !is_folder {
                         // Typing replaces the name and keeps the extension.
                         let stem = Path::new(&name).file_stem().unwrap_or(&name);
                         view.select_prompt(stem.encode_wide().count());
@@ -3393,6 +3618,9 @@ impl App {
             if ferrum_core::archive::locate(&asked).is_some() {
                 return Some(false);
             }
+            if device::is_on(&asked) {
+                return device::stat(&asked).ok()?.map(|entry| !entry.is_dir());
+            }
             std::fs::metadata(&asked).ok().map(|found| !found.is_dir())
         });
         if is_file.unwrap_or(Some(false))? {
@@ -3411,19 +3639,43 @@ impl App {
         }
     }
 
-    /// Alt+F1 / Alt+F2: the drives as a menu under the panel's drive button.
+    /// Alt+F1 / Alt+F2: the drives and connected devices as a menu under the panel's drive button.
     /// Each entry's letter is its mnemonic; the panel's drive starts
     /// selected.
     fn show_drive_menu(&self, side: Side) {
         let drives = drives::list();
+        // Those on a cable, then those linked with Phone Link.
+        let mut devices: Vec<(String, &str, PathBuf)> = probe::in_time(device::names)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| {
+                let root = device::root(&name);
+                (name, "Device", root)
+            })
+            .collect();
+        let phones = probe::in_time(drives::linked_phones).unwrap_or_default();
+        devices.extend(
+            phones
+                .into_iter()
+                .map(|(name, storage)| (name, "Phone Link", storage)),
+        );
         if drives.is_empty() {
             return;
         }
-        let current = self
+        let here = self
             .nav
             .try_borrow()
             .ok()
-            .and_then(|nav| nav.panel(side).location().and_then(location::drive_letter));
+            .and_then(|nav| Some(nav.panel(side).location()?.to_path_buf()));
+        let device_here = here.as_deref().and_then(|here| {
+            devices
+                .iter()
+                .position(|(_, _, root)| here.starts_with(root))
+        });
+        let current = here
+            .as_deref()
+            .filter(|_| device_here.is_none())
+            .and_then(location::drive_letter);
         let mut bar = RECT::default();
         // SAFETY: builds, shows and destroys a popup menu owned by this
         // thread; the path bar is a live window. No model borrow is held
@@ -3441,7 +3693,17 @@ impl App {
                 let text = HSTRING::from(drive.menu_text());
                 let _ = AppendMenuW(menu, flags, drive.letter as usize, &text);
             }
-            if let Some(index) = current.and_then(|c| drives.iter().position(|d| d.letter == c)) {
+            for (index, (name, kind, _)) in devices.iter().enumerate() {
+                let flags = if device_here == Some(index) {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let text = HSTRING::from(format!("{}\t{kind}", name.replace('&', "&&")));
+                let _ = AppendMenuW(menu, flags, DEVICE_ITEMS + index, &text);
+            }
+            let known = current.and_then(|c| drives.iter().position(|d| d.letter == c));
+            if let Some(index) = known.or(device_here.map(|index| drives.len() + index)) {
                 for _ in 0..=index {
                     let _ = PostMessageW(
                         Some(self.hwnd),
@@ -3464,6 +3726,14 @@ impl App {
             let _ = DestroyMenu(menu);
             chosen
         };
+        let device = (chosen as usize).checked_sub(DEVICE_ITEMS);
+        if let Some((_, _, root)) = device.and_then(|index| devices.get(index)) {
+            self.execute(Command::Activate(side));
+            self.edit_model(|nav| nav.navigate(side, root.clone(), None));
+            // SAFETY: moves focus to a live list of this thread.
+            let _ = unsafe { SetFocus(Some(self.view(side).list)) };
+            return;
+        }
         let Some(letter) = char::from_u32(chosen).filter(char::is_ascii_uppercase) else {
             return;
         };
@@ -4049,13 +4319,32 @@ impl App {
                 self.on_transferred(*finished);
                 Some(LRESULT(0))
             }
+            WM_APP_DELETING => {
+                let sides: Vec<Side> = self
+                    .deleting
+                    .borrow()
+                    .iter()
+                    .map(|(_, side)| *side)
+                    .collect();
+                for side in sides {
+                    let text = format!("Deleting\u{2026} {}%. Esc stops.", wparam.0);
+                    self.view(side).show_message(&text);
+                }
+                Some(LRESULT(0))
+            }
             WM_APP_DELETED => {
+                self.stop_deleting(false);
                 // SAFETY: posted only by `delete_targets`, which leaks the
                 // box into lParam; ownership returns here.
                 let (folder, names) =
                     *unsafe { Box::from_raw(lparam.0 as *mut (PathBuf, Vec<OsString>)) };
-                // Other panels watch their folders.
+                // Other panels watch their folders, but not on a device.
                 self.edit_model(|nav| nav.refresh_branches(&folder, &names, &[], None, None));
+                if device::is_on(&folder) {
+                    self.restore_status(Side::Left);
+                    self.restore_status(Side::Right);
+                    self.edit_model(|nav| nav.refresh_folder(&folder, &[], None));
+                }
                 Some(LRESULT(0))
             }
             transfer::WM_APP_INTERRUPTED => {
@@ -4343,6 +4632,7 @@ impl App {
                 multi_rename::close();
                 editor::close_all();
                 self.save_settings();
+                lent::take_back();
                 // SAFETY: posts WM_QUIT to this thread's queue.
                 unsafe { PostQuitMessage(0) };
                 Some(LRESULT(0))

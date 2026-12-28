@@ -11,6 +11,7 @@ pub mod encoding;
 pub mod find;
 mod hex;
 mod lines;
+pub mod on_device;
 mod pieces;
 mod rows;
 pub mod save;

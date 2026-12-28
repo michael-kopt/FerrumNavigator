@@ -2,6 +2,34 @@ FERRUM NAVIGATOR - RELEASE NOTES
 
 NEXT VERSION
 
+Phones, tablets and cameras
+  - Connected devices are at the end of the drive menu (Alt+F1, Alt+F2). An
+    Android phone has to be unlocked and set to "File transfer".
+  - Files and folders can be copied and moved both ways, renamed, viewed, edited
+    and deleted there. A device has no Recycle Bin: deleted is gone.
+  - Enter opens a file on a device in the program for such files. It gets a
+    read-only copy, so changes there do not come back to the device; F4 edits the
+    file itself.
+  - Not on a device: finding files, archives, multi-rename, synchronizing and
+    Explorer's menu. Copies from one device to another, or within one, need a
+    folder on a drive in between.
+  - A panel does not notice what the device changes by itself; Ctrl+R reads it
+    again.
+  - Phones linked with Phone Link are in the drive menu, too, if Windows shows
+    them in Explorer. Their files come over the network when they are opened or
+    copied. Windows lets only Explorer delete files there: F8 opens it with
+    the files selected, and F6 cannot move them away.
+
+Deleting
+  - The program could crash when files were deleted, in the progress window of
+    Windows. The progress is now in the status line, and Esc stops it.
+
+Finding files, sizes of folders
+  - Folders in the cloud (OneDrive) and on linked phones are searched and counted.
+    They were taken for links and left out.
+  - Searching for text leaves out files that are only online, and says so,
+    instead of downloading them all.
+
 Editor
   - F4 opens an editor of its own, for text and hexadecimal, in files of any
     size. It finds text and bytes, and reads and writes about 50 encodings; the
