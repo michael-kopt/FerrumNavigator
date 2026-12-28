@@ -1,6 +1,6 @@
 FERRUM NAVIGATOR - RELEASE NOTES
 
-NEXT VERSION
+VERSION 1.5
 
 Pictures
   - F3 and the quick view show pictures: JPEG, PNG, GIF, BMP, TIFF, ICO, DDS,
