@@ -307,11 +307,11 @@ $menu = [W]::GetMenu($main)
 Check 'a menu bar with six menus' ([W]::GetMenuItemCount($menu) -eq 6) "count=$([W]::GetMenuItemCount($menu))"
 $files = [W]::GetSubMenu($menu, 0)
 Check 'menu items show the remapped shortcut' ([W]::MenuText($files, 2) -eq "Go to folder`tAlt+D") "text='$([W]::MenuText($files, 2))'"
-Check 'Exit shows Alt+F4' ([W]::MenuText($files, 19) -eq "Exit`tAlt+F4") "text='$([W]::MenuText($files, 19))'"
+Check 'Exit shows Alt+F4' ([W]::MenuText($files, 20) -eq "Exit`tAlt+F4") "text='$([W]::MenuText($files, 20))'"
 Check 'Files has Find files with Alt+F7' ([W]::MenuText($files, 4) -eq "Find files`tAlt+F7") "text='$([W]::MenuText($files, 4))'"
-Check 'Files has Multi-rename with Ctrl+M' ([W]::MenuText($files, 12) -eq "Multi-rename`tCtrl+M") "text='$([W]::MenuText($files, 12))'"
-Check 'Files has Pack with Alt+F5' ([W]::MenuText($files, 13) -eq "Pack files`tAlt+F5") "text='$([W]::MenuText($files, 13))'"
-Check 'Files has Unpack with Alt+F9' ([W]::MenuText($files, 14) -eq "Unpack archive`tAlt+F9") "text='$([W]::MenuText($files, 14))'"
+Check 'Files has Multi-rename with Ctrl+M' ([W]::MenuText($files, 13) -eq "Multi-rename`tCtrl+M") "text='$([W]::MenuText($files, 13))'"
+Check 'Files has Pack with Alt+F5' ([W]::MenuText($files, 14) -eq "Pack files`tAlt+F5") "text='$([W]::MenuText($files, 14))'"
+Check 'Files has Unpack with Alt+F9' ([W]::MenuText($files, 15) -eq "Unpack archive`tAlt+F9") "text='$([W]::MenuText($files, 15))'"
 Check 'function-key bar: F3 View available, F5 Copy too' ((Visible (Button 25)) -and [W]::Text((Button 25)) -eq 'F3 View' -and [W]::IsWindowEnabled((Button 25)) -and [W]::Text((Button 27)) -eq 'F5 Copy' -and [W]::IsWindowEnabled((Button 27))) "text='$([W]::Text((Button 25)))'"
 Check 'function-key bar: Alt+F4 Exit, available' ([W]::Text((Button 24)) -eq 'Alt+F4 Exit' -and [W]::IsWindowEnabled((Button 24))) "text='$([W]::Text((Button 24)))'"
 Chord @(0x12) 0x44                                                  # Alt+D

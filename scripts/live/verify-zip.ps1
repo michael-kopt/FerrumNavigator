@@ -45,7 +45,8 @@ function Go([string]$path) {
 }
 function Enter { Key @(0x0D); Wait }
 function Viewer { [V]::FindWindowW('FerrumViewer', [IntPtr]::Zero) }
-function VStatus($part) { [V]::Part([W]::GetDlgItem((Viewer), 1), $part) }
+function Pos { [V]::GetScrollPos([W]::GetDlgItem((Viewer), 12), 2) }
+function VStatus($part) { [V]::Part([W]::GetDlgItem((Viewer), 10), $part) }
 function CloseViewer { $v = Viewer; if ($v -ne [IntPtr]::Zero) { [W]::SendMessage($v, 0x100, [IntPtr]0x1B, [IntPtr]1) | Out-Null; [void](WaitFor { (Viewer) -eq [IntPtr]::Zero }) } }
 function BoxText($d) { [W]::Text([W]::GetDlgItem($d, 0xFFFF)) }
 function Dismiss { $d = [W]::FindWindow('#32770', 'Ferrum Navigator'); if ($d -ne [IntPtr]::Zero) { [W]::PostMessage([W]::GetDlgItem($d, 2), 0x00F5, 0, 0) | Out-Null }; [void](WaitFor { [W]::FindWindow('#32770', 'Ferrum Navigator') -eq [IntPtr]::Zero }) }
@@ -73,9 +74,9 @@ Goto 'readme'; Key @(0x72)
 Check 'F3 shows a file in it' ((WaitFor { (Viewer) -ne [IntPtr]::Zero }) -and [V]::Title((Viewer)) -like '*pack.zip\docs\readme.txt - Viewer') "title='$([V]::Title((Viewer)))'"
 $v = Viewer
 [W]::SendMessage($v, 0x100, [IntPtr]0x76, [IntPtr]1) | Out-Null; $e = [W]::GetDlgItem($v, 3)
-[W]::SetText($e, 0x0C, [IntPtr]::Zero, 'line 45000 of') | Out-Null; [W]::SendMessage($e, 0x100, [IntPtr]0x0D, [IntPtr]1) | Out-Null
-$found = WaitFor { $at = [V]::GetScrollPos($v, 1); $at -gt 7300 -and $at -lt 7700 }
-Check 'and finds text in it' ($found -and (VStatus 0) -notmatch 'not found') "pos=$([V]::GetScrollPos($v, 1)) status='$(VStatus 0)'"
+[W]::SetText($e, 0x0C, [IntPtr]::Zero, 'line 45000 of') | Out-Null; [W]::SendMessage($v, 0x111, [IntPtr]1, [IntPtr]::Zero) | Out-Null
+$found = WaitFor { $at = (Pos); $at -gt 7300 -and $at -lt 7700 }
+Check 'and finds text in it' ($found -and (VStatus 0) -notmatch 'not found') "pos=$(Pos) status='$(VStatus 0)'"
 CloseViewer
 Enter
 Check 'Enter on a file views it too' (WaitFor { (Viewer) -ne [IntPtr]::Zero }) 'no viewer'
@@ -83,7 +84,7 @@ CloseViewer
 
 # Refused, with a reason
 $dir = PathText
-foreach ($a in @(@(28, 'Move'), @(26, 'Edit'), @(29, 'New folder'), @(34, 'Rename'), @(37, 'Multi-rename'), @(31, 'menu'), @(32, 'Find'))) {
+foreach ($a in @(@(28, 'Move'), @(78, 'The other editor'), @(29, 'New folder'), @(34, 'Rename'), @(37, 'Multi-rename'), @(31, 'menu'), @(32, 'Find'))) {
     Later $a[0]; $d = Dialog; $t = if ($d -ne [IntPtr]::Zero) { BoxText $d } else { '' }
     Check "$($a[1]) says why not" ($t -match 'not available here') "text='$t'"
     Dismiss

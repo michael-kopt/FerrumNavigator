@@ -7,7 +7,8 @@
 //! `IsDialogMessageW`, so Tab, Alt+letter, Enter and Esc work as in a
 //! dialog): Enter starts the search, or goes to the selected result when
 //! the list has the focus. Esc stops a running search, otherwise closes.
-//! In the list F3 views and F4 edits the selected file.
+//! In the list F3 views and F4 edits the selected file, Alt+F3 in the editor
+//! from the settings.
 //!
 //! Going to a result, editing one, and showing all of them in a panel are
 //! done by the main window: this window posts it the path or the list in a
@@ -62,7 +63,8 @@ use crate::viewer;
 /// To the main window: lParam is a `Box<PathBuf>`; show that file in the
 /// active panel.
 pub const WM_APP_GOTO: u32 = WM_APP + 30;
-/// To the main window: lParam is a `Box<PathBuf>`; open it in the editor.
+/// To the main window: lParam is a `Box<PathBuf>`; open it in the editor from
+/// the settings.
 pub const WM_APP_EDIT: u32 = WM_APP + 31;
 /// To the main window: lParam is a `Box<Found>`; list it in the active
 /// panel.
@@ -442,7 +444,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
-/// F3 and F4 in the results list.
+/// F3, F4 and Alt+F3 in the results list.
 extern "system" fn list_proc(
     hwnd: HWND,
     msg: u32,
@@ -454,16 +456,16 @@ extern "system" fn list_proc(
     if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
         // SAFETY: reads the keyboard state of the current message.
         let held = |vk: u16| unsafe { GetKeyState(i32::from(vk)) } < 0;
-        let plain = !held(VK_CONTROL.0) && !held(VK_SHIFT.0) && !held(VK_MENU.0);
-        let key = wparam.0 as u16;
+        let plain = !held(VK_CONTROL.0) && !held(VK_SHIFT.0);
+        let (key, alt) = (wparam.0 as u16, held(VK_MENU.0));
+        let ours = key == VK_F3.0 || (key == VK_F4.0 && !alt);
         if plain
-            && (key == VK_F3.0 || key == VK_F4.0)
+            && ours
             && let Some(finder) = finder_of(HWND(owner as *mut _))
         {
-            if key == VK_F3.0 {
-                finder.view_selected();
-            } else {
-                finder.post_selected(WM_APP_EDIT);
+            match (key == VK_F3.0, alt) {
+                (true, true) => finder.post_selected(WM_APP_EDIT),
+                (view, _) => finder.open_selected(view),
             }
             return LRESULT(0);
         }
@@ -906,7 +908,9 @@ impl Finder {
             }
         }
         if summary.found > 0 {
-            text.push_str(". Enter goes to the file, F3 views, F4 edits");
+            text.push_str(
+                ". Enter goes to the file, F3 views, F4 edits, Alt+F3 edits in the external editor",
+            );
         }
         text.push('.');
         text
@@ -975,14 +979,20 @@ impl Finder {
         self.hits.borrow().get(row).map(Hit::path)
     }
 
-    fn view_selected(&self) {
+    /// In the viewer or the editor.
+    fn open_selected(&self, view: bool) {
         let Some(path) = self.selected() else {
             return;
         };
         if path.is_dir() {
             return;
         }
-        if let Err(message) = viewer::open(viewer::Subject::File(path), self.hwnd) {
+        let opened = if view {
+            viewer::open(viewer::Subject::File(path), self.hwnd)
+        } else {
+            crate::editor::open(&path, self.hwnd)
+        };
+        if let Err(message) = opened {
             dialogs::warn(self.hwnd, "Find files", &message);
         }
     }

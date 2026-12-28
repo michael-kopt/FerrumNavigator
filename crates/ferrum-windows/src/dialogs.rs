@@ -328,6 +328,20 @@ pub fn ask(owner: HWND, title: &str, text: &str, weight: Weight) -> bool {
     message(owner, title, text, tone, &buttons, default) == ID_YES as isize
 }
 
+/// Asks whether to save. `None` is to cancel, also with Esc.
+pub fn ask_save(owner: HWND, title: &str, text: &str) -> Option<bool> {
+    let buttons = [
+        ("&Save", ID_YES),
+        ("Do&n't save", ID_NO),
+        ("Cancel", ID_CANCEL),
+    ];
+    match message(owner, title, text, Tone::Warning, &buttons, 0) {
+        id if id == ID_YES as isize => Some(true),
+        id if id == ID_NO as isize => Some(false),
+        _ => None,
+    }
+}
+
 /// Waits for the user to have done something.
 pub fn proceed(owner: HWND, title: &str, text: &str) -> bool {
     let buttons = [("OK", ID_OK), ("Cancel", ID_CANCEL)];

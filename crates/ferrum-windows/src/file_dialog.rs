@@ -126,3 +126,27 @@ fn ask(owner: HWND, save: bool, title: &str, (kind, ending): (&str, &str)) -> Re
         show(&dialog, owner)
     }
 }
+
+/// Another name for a file, starting with the one it has. Asks before one
+/// that is there is chosen. `None` when the user cancels, as above.
+pub fn ask_save_as(owner: HWND, path: &Path) -> Option<PathBuf> {
+    let kinds = [COMDLG_FILTERSPEC {
+        pszName: w!("All files"),
+        pszSpec: w!("*.*"),
+    }];
+    // SAFETY: COM runs on this thread; strings outlive the calls.
+    unsafe {
+        let dialog: IFileDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM;
+        dialog.SetOptions(options).ok()?;
+        dialog.SetFileTypes(&kinds).ok()?;
+        dialog.SetFileName(&HSTRING::from(path.file_name()?)).ok()?;
+        let folder: Result<IShellItem> =
+            SHCreateItemFromParsingName(&HSTRING::from(path.parent()?.as_os_str()), None);
+        if let Ok(folder) = folder {
+            let _ = dialog.SetFolder(&folder);
+        }
+        show(&dialog, owner).ok()
+    }
+}

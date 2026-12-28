@@ -18,7 +18,7 @@ $w = [IO.StreamWriter]::new($zip.CreateEntry('inside.txt').Open()); $w.Write('fr
 $ini = "$fx\fn.ini"; $oldFile = $env:FERRUM_SETTINGS; $env:FERRUM_SETTINGS = $ini
 [IO.File]::WriteAllText($ini, "version=1`ntheme=light`nend`n")
 function Quick { [W]::GetDlgItem($main, 190) }
-function Info([int]$part = 0) { [V]::Part([W]::GetDlgItem((Quick), 1), $part) }
+function Info([int]$part = 0) { [V]::Part([W]::GetDlgItem((Quick), 10), $part) }
 function Title([int]$side) { [W]::Text((Ctl 0 $side)) }
 function Info-Is($pattern) { WaitFor { (Info) -match $pattern } 3000 }
 function Focus { [W]::Focus($main) }
@@ -44,6 +44,10 @@ Key @(0x24, 0x0D); Wait
 Key @(0x24, 0x28, 0x28); [void](Info-Is 'Tab to'); Chord @() 0x09
 Check 'Tab goes into it' ((Focus) -eq (Quick) -and (Info) -match 'F7 find') "focus=$(Focus) quick=$(Quick) / $(Info)"
 Chord @() 0x23; Check 'End scrolls it, not the panel' ((Info 2) -eq '100%' -and (Focused) -eq 2) "$(Info 2) row=$(Focused)"
+Picture 'inside'
+[void][W]::PostMessage((Quick), 0x7B, (Quick), [IntPtr]-1); Start-Sleep -Milliseconds 400
+Check 'the right button shows a menu there' (([W]::Flags($main) -band 4) -ne 0) "flags=$([W]::Flags($main))"
+Picture 'menu'; Chord @() 0x1B; [void](WaitFor { (Focus) -eq (Quick) })
 Chord @() 0x57; Check 'W turns wrapping off' ((Info 1) -notmatch 'Wrap') (Info 1)
 Chord @() 0x09; Check 'Tab comes back' ((Focus) -eq $listL) "focus=$(Focus)"
 Key @(0x28, 0x28); [void](Info-Is '^10 bytes'); Check 'the next file is not wrapped either' ((Info 1) -match '^Text' -and (Info 1) -notmatch 'Wrap') (Info 1)

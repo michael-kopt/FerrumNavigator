@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 aes = { version = "0.9.4", default-features = false }
 bzip2 = "0.6.1"
+encoding_rs = "0.8.44"
 lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz", "optimization"] }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }

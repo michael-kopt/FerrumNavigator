@@ -1,10 +1,12 @@
-//! Puts text on the clipboard.
+//! Text to and from the clipboard.
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::core::{Error, Result};
 
@@ -34,5 +36,29 @@ pub fn set_text(owner: HWND, text: &str) -> Result<()> {
             let _ = GlobalFree(Some(memory));
         }
         given
+    }
+}
+
+/// The text on the clipboard, if there is any.
+pub fn text(owner: HWND) -> Option<String> {
+    // SAFETY: the memory belongs to the clipboard and is only read while that
+    // is open; its size says where it ends at the latest.
+    unsafe {
+        OpenClipboard(Some(owner)).ok()?;
+        let read = || {
+            let memory = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0.into()).ok()?.0);
+            let units = GlobalLock(memory).cast::<u16>();
+            if units.is_null() {
+                return None;
+            }
+            let all = std::slice::from_raw_parts(units, GlobalSize(memory) / size_of::<u16>());
+            let text = all.split(|&unit| unit == 0).next().unwrap_or_default();
+            let text = String::from_utf16_lossy(text);
+            let _ = GlobalUnlock(memory);
+            Some(text)
+        };
+        let text = read();
+        let _ = CloseClipboard();
+        text
     }
 }

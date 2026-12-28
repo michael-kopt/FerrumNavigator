@@ -25,8 +25,8 @@ use crate::entry::{Attributes, Entry, EntryKind};
 use crate::packed::{Files, GoOn, Item};
 use crate::plan::{Inside, NodeKind, Stamp, Step};
 use crate::rar_key::Password;
+use crate::source::Source;
 use crate::unzip::Compression;
-use crate::viewer::Source;
 use crate::{rar, seven, tar};
 
 /// Turns the time a clock on the wall shows (year, month, day, hour, minute,

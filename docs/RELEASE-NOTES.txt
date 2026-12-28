@@ -1,5 +1,30 @@
 FERRUM NAVIGATOR - RELEASE NOTES
 
+NEXT VERSION
+
+Editor
+  - F4 opens an editor of its own, for text and hexadecimal, in files of any
+    size. It finds text and bytes, and reads and writes about 50 encodings; the
+    menu Encoding converts files up to 32 MB from one to another.
+  - Alt+F3 opens the editor from Options > Settings > Programs, as F4 did
+    before; Notepad if there is none. A key set for "edit" in fn.ini opens the
+    new editor now; the external one is "edit_external".
+  - A file is saved to a new one first, which then takes its place. Changes by
+    another program are noticed and not overwritten without asking.
+  - After a file over 32 MB is saved, what was changed before cannot be undone.
+    The editor says so before it saves such a file for the first time.
+  - Ctrl+H replaces text or bytes, one place after the other or all at once,
+    which is undone as one step.
+  - F4 also edits files in ZIP and RAR archives, and saves them there. RAR needs
+    the program Rar. Files protected with a password can only be viewed, because
+    they would lose the password.
+
+Viewer
+  - F3 and the quick view read the same encodings as the editor, find bytes, too,
+    and copy what the mouse selects.
+  - The viewer has a menu. In the quick view the right mouse button shows it.
+
+
 VERSION 1.3
 
 Archives

@@ -49,8 +49,9 @@ if ('rename' -in $Names) { foreach ($n in 'rename-like-tc', 'rename-range', 'ren
 if ('look' -in $Names) { foreach ($n in 'light','dark','space','branch','branch-dark','pack-light','ask-dark','pack-dark','find-dark','rename-dark','sync-dark','transfers-dark','ask-light','find-light','rename-light','sync-light') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\look-$n.png" "$local\look-$n.png") } }
 if ('settings' -in $Names) { foreach ($n in 'display-dark','programs-dark','general-dark','colors-dark','icons-none','icons-original','display-light','menu-dark','menu-light') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\settings-$n.png" "$local\settings-$n.png") } }
 if ('menus' -in $Names) { foreach ($n in 'menus-mark', 'menus-view', 'menus-view-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
-if ('quick' -in $Names) { foreach ($n in 'quick-light', 'quick-folder', 'quick-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
+if ('quick' -in $Names) { foreach ($n in 'quick-light', 'quick-folder', 'quick-inside', 'quick-menu', 'quick-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
 if ('dialogs' -in $Names) { foreach ($n in 'folder', 'folder-menu', 'delete', 'conflict', 'separator', 'counting', 'folder-light', 'delete-light', 'forever', 'forever-light', 'told') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\dialogs-$n.png" "$local\dialogs-$n.png") } }
+if ('editor' -in $Names) { foreach ($n in 'text-dark', 'found-dark', 'replace-dark', 'forget-dark', 'ask-dark', 'hex-dark', 'viewer-dark', 'viewer-light', 'light') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\editor-$n.png" "$local\editor-$n.png") } }
 if ('mouse' -in $Names) { foreach ($n in 'mouse-rename', 'mouse-hidden', 'theme-light', 'theme-dark') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\$n.png" "$local\$n.png") } }
 foreach ($n in $Names) { [void](Guest 20 copyFileFromGuestToHost "$fn\out\$id\$n.log" "$local\$n.log") }
 "after $([int]$sw.Elapsed.TotalSeconds) s, logs in $local"; Get-Content $sum

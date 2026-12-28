@@ -450,6 +450,38 @@ impl Archives {
         Ok((steps, left))
     }
 
+    /// The file at `path` inside an archive, to be changed there.
+    pub fn to_edit(&self, path: &Path, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
+        let (archive, inside) = locate(path).ok_or_else(missing)?;
+        if !archive.file_name().is_some_and(can_change) {
+            return Err(io::Error::other(
+                "Files can only be changed in ZIP and RAR archives. F3 shows this one.",
+            ));
+        }
+        let (index, member, _) = self.find(&archive, &inside)?;
+        if let (Some(Files::Rar(files)), Some(order)) = (&index.packed, member.order)
+            && (files.are_hidden() || files.is_locked(order))
+        {
+            return Err(io::Error::other(
+                "This file is protected with a password, which it would lose when it is saved. \
+                 F3 shows it.",
+            ));
+        }
+        if member.size > tuning::numbers().archive_view_mb * 1024 * 1024 {
+            return Err(io::Error::other(
+                "This file is too large to be edited in an archive. Copy it to a folder first.",
+            ));
+        }
+        use crate::source::Source;
+        let content = Arc::new(self.content(path, cancel)?);
+        let mut source = content.open()?;
+        let mut bytes = vec![0; source.len() as usize];
+        if source.read_at(0, &mut bytes)? < bytes.len() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(bytes)
+    }
+
     /// Prepares reading the file at `path` inside an archive; see
     /// [`Content::prepare`].
     pub fn content(&self, path: &Path, cancel: &AtomicBool) -> io::Result<Content> {

@@ -1442,6 +1442,76 @@ mod tests {
         change_all("n.rar");
     }
 
+    /// Edits a file in an archive, and saves it there.
+    fn edit_in(name: &str) {
+        use crate::edit::bytes::Memory;
+        use crate::edit::save::{Failure, Progress};
+        use crate::edit::{Editor, archived};
+        let p = Place::new(&format!("edit-{name}"));
+        p.file("src/docs/a.txt", "one");
+        p.file("src/docs/b.txt", "other");
+        let steps = p
+            .plan(&["docs"], name)
+            .steps(&p.ops(|_, _| Ok(())))
+            .unwrap();
+        let report = p.run_steps(steps, name, p.ops(|_, _| Ok(())), &[]);
+        assert!(report.is_clean(), "{report:?}");
+        let archives = Arc::new(archives());
+        let way = archived::Way {
+            archives: archives.clone(),
+            ops: Arc::new(Extracting::new(ops(|_, _| Ok(())), archives.clone())),
+            packing: Packing {
+                archive: p.at(name),
+                local: |_| None,
+                clock: |_| None,
+                level: LEVEL,
+                remove_sources: false,
+                rar: archives.rar(),
+            },
+            temp: p.at(""),
+        };
+        let path = p.at(name).join("docs").join("a.txt");
+        let (go, progress) = (AtomicBool::new(false), Progress::default());
+        let old = archived::stamp(&archives, &path).unwrap();
+        let bytes = archives.to_edit(&path, &go).unwrap();
+        let mut editor = Editor::new(Arc::new(Memory(bytes)), None).unwrap();
+        editor.type_text("new ").unwrap();
+        archived::save(editor.content(), &path, old, &way, &progress).unwrap();
+        assert_eq!(archives.to_edit(&path, &go).unwrap(), b"new one");
+        let other = path.with_file_name("b.txt");
+        assert_eq!(archives.to_edit(&other, &go).unwrap(), b"other");
+        // What it was before is not there any more.
+        let again = archived::save(editor.content(), &path, old, &way, &progress);
+        assert_eq!(again, Err(Failure::Changed));
+        progress
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let again = archived::save(editor.content(), &path, None, &way, &progress);
+        assert_eq!(again, Err(Failure::Cancelled));
+        // Nothing else is left: the archive and the folder of the sources.
+        assert_eq!(std::fs::read_dir(p.at("")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_file_in_a_zip_archive_can_be_edited() {
+        edit_in("n.zip");
+    }
+
+    #[test]
+    #[ignore = "needs WinRAR; run with FERRUM_WINRAR set to its folder"]
+    fn a_file_in_a_rar_archive_can_be_edited() {
+        edit_in("n.rar");
+        let p = Place::new("edit-locked");
+        p.file("src/a.txt", "secret");
+        p.file("src/b.tar", "x");
+        rar(
+            &p,
+            &["a", "-cfg-", "-inul", "-psecret", "--", "../p.rar", "a.txt"],
+        );
+        let error = archives().to_edit(&p.at("p.rar").join("a.txt"), &AtomicBool::new(false));
+        assert!(error.unwrap_err().to_string().contains("password"));
+    }
+
     /// `Rar.exe` of the tests with `args`, in folder `src`.
     fn rar(p: &Place, args: &[&str]) {
         let folder = std::env::var("FERRUM_WINRAR").expect("the folder of WinRAR");

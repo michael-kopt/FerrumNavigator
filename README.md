@@ -30,7 +30,7 @@ gh attestation verify fn-1.3.0-windows-x64.zip --repo michael-kopt/FerrumNavigat
 |---|---|
 | Tab, Enter, Backspace | Other panel, open, go up |
 | Insert, Space, Ctrl+A | Mark; Space also adds up a folder; mark all |
-| F3, F4 | View, edit |
+| F3, F4, Alt+F3 | View, edit, edit in an external editor |
 | F5, F6, F7, F8 | Copy, move, new folder, Recycle Bin |
 | Alt+F5, Alt+F9 | Pack, unpack |
 | Alt+F7 | Find files |

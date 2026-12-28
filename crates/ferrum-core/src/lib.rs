@@ -10,6 +10,7 @@
 pub mod archive;
 pub mod branch;
 pub mod compare;
+pub mod edit;
 pub mod entry;
 pub mod fileops;
 pub mod icon_kind;
@@ -34,6 +35,7 @@ pub mod search;
 pub mod settings;
 mod seven;
 pub mod sort;
+pub mod source;
 pub mod sync;
 pub mod sync_memory;
 pub mod sync_plan;
@@ -42,7 +44,6 @@ pub mod text;
 pub mod tuning;
 mod unzip;
 pub mod update;
-pub mod viewer;
 pub mod zip;
 
 pub use branch::{BranchOptions, Found, Listing, Scan};

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::entry::Entry;
 use crate::loader::{Enumerator, Waker};
 use crate::mask::Mask;
-use crate::viewer::{Encoding, FileSource, Needle, Source};
+use crate::source::{Encoding, FileSource, Needle, Source};
 
 /// Bytes read at a time when looking for text.
 const CHUNK: usize = 1 << 20;
@@ -522,7 +522,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::loader::StdEnumerator;
-    use crate::viewer::Memory;
+    use crate::source::Memory;
     use std::collections::BTreeSet;
     use std::fs;
     use std::sync::mpsc;

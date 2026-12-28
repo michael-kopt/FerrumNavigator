@@ -32,6 +32,7 @@ function Enter { Key @(0x0D); Wait }
 function Later([int]$a) { [W]::PostMessage($script:main, 0x111, [IntPtr](3000 + $a), [IntPtr]::Zero) | Out-Null }
 function Viewer { [V]::FindWindowW('FerrumViewer', [IntPtr]::Zero) }
 function CloseViewer { $v = Viewer; if ($v -ne [IntPtr]::Zero) { [W]::SendMessage($v, 0x100, [IntPtr]0x1B, [IntPtr]1) | Out-Null; [void](WaitFor { (Viewer) -eq [IntPtr]::Zero }) } }
+function Ed { [V]::FindWindowW('FerrumEditor', [IntPtr]::Zero) }
 function BoxText($d) { if ($d -ne [IntPtr]::Zero) { [W]::Text([W]::GetDlgItem($d, 0xFFFF)) } }
 function Dismiss { $d = [W]::FindWindow('#32770', 'Ferrum Navigator'); if ($d -ne [IntPtr]::Zero) { [W]::PostMessage([W]::GetDlgItem($d, 2), 0x00F5, 0, 0) | Out-Null }; [void](WaitFor { [W]::FindWindow('#32770', 'Ferrum Navigator') -eq [IntPtr]::Zero }) }
 function To { [W]::Text((C 101)) }
@@ -112,7 +113,9 @@ Key @(0x08); Wait; Goto 'umlaut'; Key @(0x0D); [void](Asked); Give "gr$([char]0x
 Goto 'top'; Key @(0x72); $v = WaitFor { (Viewer) -ne [IntPtr]::Zero }; Check 'also with letters that are not English' $v "viewer=$v path='$(PathText)'"; CloseViewer; Key @(0x08); Wait
 Goto 'locked'; Enter; $quiet = (Pw) -eq [IntPtr]::Zero -and (Names) -contains 'top'; Goto 'top'; Key @(0x72); $asked = Asked; Give 'nein'; $wrong = WaitFor { (PwState) -match 'wrong' }; Give 'secret'; $v = WaitFor { (Viewer) -ne [IntPtr]::Zero }
 Check 'names that are not hidden are shown, and F3 asks for the password' ($quiet -and $asked -and $wrong -and $v) "quiet=$quiet asked=$asked wrong=$wrong viewer=$v"
-CloseViewer; Key @(0x08); Wait
+CloseViewer; Goto 'top'; Key @(0x73); $t = BoxText (Dialog); Dismiss
+Check 'F4 does not take the password off a file' ($t -match 'protected with a password' -and (Ed) -eq [IntPtr]::Zero) "text='$t'"
+Key @(0x08); Wait
 Check 'no password is written down' (-not ((Get-ChildItem "$($env:FERRUM_SETTINGS -replace '\.ini$')*" | Get-Content -Raw) -match 'geheim')) 'found'
 Goto 'pack'; Ask $PACK; SetTo "$fx\right\new.rar"; Click 1; [void](Closed)
 Check 'Rar packs a new RAR' ((WaitFor { Test-Path "$fx\right\new.rar" }) -and (Get-Item "$fx\right\new.rar").Length -gt 100) 'no archive'
@@ -135,6 +138,10 @@ Goto 'gone'; Key @(0x2D); Goto 'docs'; Key @(0x2D); Later 30; $t = BoxText (Dial
 [W]::PostMessage([W]::GetDlgItem((Dialog), 6), 0x00F5, 0, 0) | Out-Null
 Check 'F8 deletes a file and a folder in it' ($t -match 'cannot be undone' -and (WaitFor { -not ((InRar) -match 'docs|gone') }) -and (InRar) -contains 'top.txt' -and (InRar) -contains 'away\in.txt') "text='$t' $((InRar) -join ',')"
 Check 'both panels show that' (WaitFor { (Names) -notcontains 'gone' -and (RightNames) -notcontains 'gone' -and (Names) -contains 'away' }) "$((Names) -join ',') | $((RightNames) -join ',')"
+Goto 'top'; Key @(0x73); [void](WaitFor { (Ed) -ne [IntPtr]::Zero }); foreach ($c in 'mine '.ToCharArray()) { [void][W]::SendMessage((Ed), 0x102, [IntPtr][int]$c, [IntPtr]1) }
+[void][W]::SendMessage((Ed), 0x111, [IntPtr]100, [IntPtr]::Zero); $edited = [V]::Title((Ed)) -replace '^.*pack\.rar\\| - Editor$'; $said = WaitFor { [V]::Part([W]::GetDlgItem((Ed), 10), 0) -eq 'Saved' } 20000; [void][W]::PostMessage((Ed), 0x10, 0, 0); [void](WaitFor { (Ed) -eq [IntPtr]::Zero })
+$text = (& $rar p '-cfg-' -inul "$fx\left\pack.rar" $edited) -join ''
+Check 'F4 edits a file in it' ($said -and $text -match '^mine ' -and (InRar) -contains 'away\in.txt') "said=$said file='$edited' text='$text'"
 & $rar t '-cfg-' -inul "$fx\left\pack.rar"; $whole = $LASTEXITCODE -eq 0
 Check 'Rar finds it in order, and it keeps the mark of a download' ($whole -and (Get-Content -LiteralPath "$fx\left\pack.rar" -Stream Zone.Identifier -ErrorAction SilentlyContinue) -contains 'ZoneId=3') "whole=$whole"
 Check 'nothing temporary is left' ((Temps) -eq 0 -and -not (Get-ChildItem $fx -Recurse -Force -Filter '__rar*')) "$(Temps)"

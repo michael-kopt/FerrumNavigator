@@ -81,6 +81,7 @@ Ctrl+Shift+B            Branch view with depth and exclusions   branch_options
 
 F3                      View                                    view
 F4                      Edit                                    edit
+Alt+F3                  Edit in external editor                 edit_external
 F5                      Copy                                    copy
 F6                      Move                                    move
                         Background transfers                    background_transfers
@@ -134,14 +135,32 @@ With the mouse in the panels
 In the viewer (F3)
   H or 3, 1       Hexadecimal, text
   W               Wrap long lines
-  E               Next text encoding
-  F7, Ctrl+F      Find
+  E               Next of the usual encodings; the menu Encoding has all
+  F7, Ctrl+F      Find text, or bytes as 48 8B ??; ? is any digit
   F3, Shift+F3    Next, previous match
+  Ctrl+C, Ctrl+A  Copy what the mouse selected; select all
+  Ctrl+R          Read the file again
   Esc             Stop the search; close
+
+In the editor (F4)
+  Ctrl+1; Ctrl+3  Text; hexadecimal
+  Ctrl+F, F7      Find text, or bytes as 48 8B ??; ? is any digit
+  F3, Shift+F3    Next, previous match
+  Ctrl+H          Replace; Alt+R replaces one place, Alt+A all of them
+  Ctrl+S          Save; with Shift under another name
+  Ctrl+R          Read the file again
+  Ctrl+Z, Ctrl+Y  Undo, redo
+  Ctrl+X, C, V, A Cut, copy, paste, select all
+  Ctrl+W          Wrap long lines
+  Ins             Insert, or type over
+  Tab             In hexadecimal: from the digits to the characters and back
+  Esc             Stop searching or saving; close
+  The menu Encoding reads the file in another encoding, or converts it.
 
 In the quick view (Ctrl+Q), which takes the place of the other panel
   Tab             Into the quick view, to scroll and search with the keys of
                   the viewer, and back
+  Right click     Its menu, with all encodings
   Esc             Back to the panel
   Ctrl+Q          Close it; so does going to the other panel
 
@@ -170,6 +189,7 @@ In a panel that shows an archive
   F5, F6 in the other panel
                   Copy or move files into the archive (ZIP and RAR)
   F5              Copy files out of it
+  F4              Edit a file in it (ZIP and RAR)
   F8              Delete files in it, for good (ZIP and RAR)
 
   A RAR archive with a password asks for it when it is opened, viewed or
@@ -181,7 +201,8 @@ In the windows for finding, renaming and synchronizing
   Enter           Start; in the list of found files, go to the file
   F3              View the selected file (finding, synchronizing)
   Shift+F3        View the right one of the two files (synchronizing)
-  F4              Edit the selected file (finding)
+  F4, Alt+F3      Edit the selected file here, in the external editor
+                  (finding)
   Del, Ctrl+A     Propose to delete, select all (synchronizing)
   Click on the sign between the two sides
                   The next thing that can be done with it (synchronizing)

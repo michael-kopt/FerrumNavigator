@@ -221,6 +221,16 @@ impl Files {
         (self.solid || self.odd) && !self.any_locked()
     }
 
+    pub fn is_locked(&self, order: u32) -> bool {
+        let named = |name: &String| self.list.iter().find(|file| file.name == *name);
+        let file = self.list.get(order as usize);
+        let file = file.and_then(|file| match &file.state {
+            State::SameAs(name) => named(name),
+            _ => Some(file),
+        });
+        file.is_none_or(|file| matches!(file.state, State::Encrypted(_)))
+    }
+
     pub fn are_hidden(&self) -> bool {
         self.hidden
     }

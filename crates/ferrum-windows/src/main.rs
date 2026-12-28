@@ -18,6 +18,8 @@ mod drives;
 #[cfg(windows)]
 mod drop_target;
 #[cfg(windows)]
+mod editor;
+#[cfg(windows)]
 mod fidelity;
 mod file_dialog;
 mod find;

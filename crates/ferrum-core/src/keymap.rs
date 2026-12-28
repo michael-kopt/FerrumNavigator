@@ -97,10 +97,12 @@ pub enum Action {
     QuickView,
     MoveTabLeft,
     MoveTabRight,
+    /// In the editor from the settings.
+    EditExternally,
 }
 
 impl Action {
-    pub const ALL: [Action; 78] = [
+    pub const ALL: [Action; 79] = [
         Action::Open,
         Action::GoParent,
         Action::SwitchPanel,
@@ -180,6 +182,7 @@ impl Action {
         Action::QuickView,
         Action::MoveTabLeft,
         Action::MoveTabRight,
+        Action::EditExternally,
     ];
 
     /// The name used in the settings file (`key.<id>=…`).
@@ -237,6 +240,7 @@ impl Action {
             Action::Unpack => ("unpack", "Unpack archive"),
             Action::View => ("view", "View"),
             Action::Edit => ("edit", "Edit"),
+            Action::EditExternally => ("edit_external", "Edit in external editor"),
             Action::Copy => ("copy", "Copy"),
             Action::Move => ("move", "Move"),
             Action::NewFolder => ("new_folder", "New folder"),
@@ -510,6 +514,7 @@ impl Default for Keymap {
             (Chord::alt(0x74), A::Pack),
             (Chord::alt(0x78), A::Unpack),
             (Chord::new(0x73), A::Edit),
+            (Chord::alt(0x72), A::EditExternally),
             (Chord::new(0x74), A::Copy),
             (Chord::new(0x75), A::Move),
             (Chord::shift(0x75), A::Rename),

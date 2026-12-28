@@ -149,7 +149,7 @@ pub fn open(
             }
         }
         Event::Command(ID_EDITOR_BROWSE) => {
-            if let Some(path) = crate::file_dialog::ask_program(dialog, "Editor for F4") {
+            if let Some(path) = crate::file_dialog::ask_program(dialog, "External editor") {
                 set_text(dialog, ID_EDITOR, &format!("\"{}\"", path.display()));
             }
         }
@@ -611,7 +611,7 @@ fn draw_color(draw: &DRAWITEMSTRUCT, rules: &[ExtensionColor]) {
 
 fn build_programs(dialog: HWND, settings: &Settings) {
     let edit = ES_AUTOHSCROLL as u32 | WS_TABSTOP.0;
-    let text = "&Editor for F4 (empty: Notepad; %1 stands for the file):";
+    let text = "External &editor (Alt+F3). Empty: Notepad; %1 stands for the file:";
     label(dialog, ID_EDITOR - 1, text, [LEFT, 7, WIDTH, 9]);
     child(
         dialog,

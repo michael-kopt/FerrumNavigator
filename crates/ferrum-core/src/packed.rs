@@ -244,7 +244,7 @@ pub(crate) mod tests {
     use crate::job::{Answer, FileOps, Job, Options, Report, Verify};
     use crate::loader::{Enumerator, StdEnumerator};
     use crate::plan::{Choice, Destination, Links, Operation, Planner, Request, Unpack};
-    use crate::viewer::Source;
+    use crate::source::Source;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;

@@ -60,7 +60,7 @@ pub struct Settings {
     pub icons: Icons,
     /// Of the names. The last one that has an extension counts.
     pub extension_colors: Vec<ExtensionColor>,
-    /// Command line for F4; empty means Notepad. See [`editor_command`].
+    /// Command line for Alt+F3; empty means Notepad. See [`editor_command`].
     pub editor: String,
     /// The folder of UnRAR, which is free and unpacks RAR archives.
     pub unrar: String,

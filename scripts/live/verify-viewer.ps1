@@ -1,4 +1,4 @@
-# Slice 5: F3 viewer and F4 editor, driven through messages.
+# Slice 5: F3 viewer and the external editor, driven through messages.
 param([string]$Exe, [string]$Root)
 . (Join-Path $PSScriptRoot 'guard.ps1')
 Assert-TestPath $Root
@@ -51,6 +51,7 @@ public static class V {
     public static string Title(IntPtr h) { var b = new StringBuilder(512); GetWindowTextW(h, b, 512); return b.ToString(); }
 }
 "@
+Add-Type 'using System;using System.Runtime.InteropServices;public static class E{public struct RECT{public int L,T,R,B;}[DllImport("user32.dll")]public static extern bool GetWindowRect(IntPtr h,out RECT r);[DllImport("user32.dll")]public static extern bool GetClientRect(IntPtr h,out RECT r);[DllImport("user32.dll")]public static extern uint GetMenuItemID(IntPtr m,int p);}'
 $failures = 0
 $Fixture = Join-Path $Root 'viewer-fixture'
 Remove-Item $Fixture -Recurse -Force -ErrorAction SilentlyContinue
@@ -65,7 +66,8 @@ Set-Content $env:FERRUM_SETTINGS -Value "version=1`neditor=cmd.exe /c copy %1 ed
 Invoke-Expression $helpers
 Launch @("`"$Fixture`"")
 function Viewer { [V]::FindWindowW('FerrumViewer', [IntPtr]::Zero) }
-function Status($part) { [V]::Part([W]::GetDlgItem((Viewer), 1), $part) }
+function Pos { [V]::GetScrollPos([W]::GetDlgItem((Viewer), 12), 2) }
+function Status($part) { [V]::Part([W]::GetDlgItem((Viewer), 10), $part) }
 function VKey([int[]]$keys) { foreach ($k in $keys) { [W]::SendMessage((Viewer), 0x100, [IntPtr]$k, [IntPtr]1) | Out-Null }; Start-Sleep -Milliseconds 50 }
 function Goto($prefix) { Key @(0x24); Char $prefix; Start-Sleep -Milliseconds 100 }
 function CloseViewer { if ((Viewer) -ne [IntPtr]::Zero) { VKey @(0x1B); Start-Sleep -Milliseconds 200 } }
@@ -77,10 +79,10 @@ $v = Viewer
 Check 'F3 opens a viewer for the cursor file' ($v -ne [IntPtr]::Zero -and [V]::Title($v) -like '*text.txt - Viewer') "title='$([V]::Title($v))'"
 Check 'text is detected as UTF-8 and wrapped' ((Status 1) -eq 'Text · UTF-8 · Wrap') "status='$(Status 1)'"
 VKey @(0x23)  # End
-Check 'End shows the end of the file' ((Status 2) -eq '100%' -and [V]::GetScrollPos($v, 1) -gt 9000) "percent='$(Status 2)' pos=$([V]::GetScrollPos($v, 1))"
+Check 'End shows the end of the file' ((Status 2) -eq '100%' -and (Pos) -gt 9000) "percent='$(Status 2)' pos=$(Pos)"
 VKey @(0x24)
-Check 'Home returns to the start' ([V]::GetScrollPos($v, 1) -eq 0) "pos=$([V]::GetScrollPos($v, 1))"
-VKey @(0x22); $page = [V]::GetScrollPos($v, 1)
+Check 'Home returns to the start' ((Pos) -eq 0) "pos=$(Pos)"
+VKey @(0x22); $page = (Pos)
 Check 'PageDown scrolls' ($page -gt 0) "pos=$page"
 VKey @(0x48)
 Check 'H switches to hex' ((Status 1) -like 'Hex*') "status='$(Status 1)'"
@@ -88,25 +90,37 @@ VKey @(0x48, 0x45)
 Check 'E changes the encoding' ((Status 1) -like 'Text · UTF-16 LE*') "status='$(Status 1)'"
 VKey @(0x45, 0x45, 0x45, 0x57)
 Check 'W turns wrapping off' ((Status 1) -eq 'Text · UTF-8') "status='$(Status 1)'"
+function Rect($h) { $r = New-Object 'E+RECT'; [void][E]::GetWindowRect($h, [ref]$r); $r }
+$bars = 10, 11, 12 | ForEach-Object { Rect ([W]::GetDlgItem($v, $_)) }; $c = New-Object 'E+RECT'; [void][E]::GetClientRect($v, [ref]$c)
+Check 'the status bar is under both scroll bars, from edge to edge' ($bars[0].R - $bars[0].L -eq $c.R -and $bars[1].B -le $bars[0].T -and $bars[2].B -le $bars[1].T -and $bars[1].B -gt $bars[1].T) "status $($bars[0].L)..$($bars[0].R) of $($c.R), across $($bars[1].T)..$($bars[1].B), down ..$($bars[2].B)"
+$menu = [W]::GetMenu($v); $names = 0..([W]::GetMenuItemCount($menu) - 1) | ForEach-Object { [W]::MenuText($menu, $_) }
+$file = [W]::GetSubMenu($menu, 0); $items = 0..([W]::GetMenuItemCount($file) - 1) | ForEach-Object { [W]::MenuText($file, $_) }
+$encodings = [W]::GetSubMenu($menu, 3)
+Check 'it has a menu, without saving' (($names -join ',') -eq '&File,&Edit,&View,E&ncoding' -and ($items -join ',') -notmatch 'Save' -and [W]::MenuText($encodings, 0) -eq 'UTF-8') "$($names -join ',') / $($items -join ',')"
+$cyrillic = 0..([W]::GetMenuItemCount($encodings) - 1) | Where-Object { [W]::MenuText($encodings, $_) -match 'Cyrillic' } | Select-Object -First 1
+$id = [E]::GetMenuItemID([W]::GetSubMenu($encodings, $cyrillic), 0); [void][W]::SendMessage($v, 0x111, [IntPtr][int]$id, [IntPtr]::Zero)
+Check 'and reads in any encoding' ((Status 1) -match '^Text . (?!UTF)') (Status 1)
+[void][W]::SendMessage($v, 0x111, [IntPtr]200, [IntPtr]::Zero); [void][W]::SendMessage($v, 0x102, [IntPtr]120, [IntPtr]1); [void][W]::SendMessage($v, 0x111, [IntPtr]115, [IntPtr]::Zero)
+Check 'nothing can be typed or deleted' ([V]::Title($v) -notlike '``**' -and (Status 0) -match '^\d') "$([V]::Title($v)) $(Status 0)"
 VKey @(0x76)  # F7
 $edit = [W]::GetDlgItem($v, 3)
 Check 'F7 shows the find field' (Visible $edit) "visible=$(Visible $edit)"
 [W]::SetText($edit, 0x0C, [IntPtr]::Zero, 'LINE 4000') | Out-Null
-[W]::SendMessage($edit, 0x100, [IntPtr]0x0D, [IntPtr]1) | Out-Null; Start-Sleep -Milliseconds 100; WaitSearch
-$pos = [V]::GetScrollPos($v, 1)
+[W]::SendMessage((Viewer), 0x111, [IntPtr]1, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 100; WaitSearch
+$pos = (Pos)
 Check 'Enter finds the text, ignoring case, and scrolls to it' (-not (Visible $edit) -and $pos -gt 7500 -and $pos -lt 8200) "pos=$pos status='$(Status 0)'"
 VKey @(0x72); WaitSearch
-Check 'F3 past the last match continues from the start' ((Status 0) -eq 'Continued from the start' -and [V]::GetScrollPos($v, 1) -eq $pos) "status='$(Status 0)' pos=$([V]::GetScrollPos($v, 1))"
+Check 'F3 past the last match continues from the start' ((Status 0) -eq 'Continued from the start' -and (Pos) -eq $pos) "status='$(Status 0)' pos=$(Pos)"
 [W]::SendMessage($v, 0x100, [IntPtr]0x76, [IntPtr]1) | Out-Null
 [W]::SetText($edit, 0x0C, [IntPtr]::Zero, 'no such text') | Out-Null
-[W]::SendMessage($edit, 0x100, [IntPtr]0x0D, [IntPtr]1) | Out-Null; Start-Sleep -Milliseconds 100; WaitSearch
-Check 'missing text is reported' ((Status 0) -eq '“no such text” not found' -and [V]::GetScrollPos($v, 1) -eq $pos) "status='$(Status 0)'"
+[W]::SendMessage((Viewer), 0x111, [IntPtr]1, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 100; WaitSearch
+Check 'missing text is reported' ((Status 0) -eq '“no such text” not found' -and (Pos) -eq $pos) "status='$(Status 0)'"
 [W]::SendMessage($v, 0x100, [IntPtr]0x76, [IntPtr]1) | Out-Null
 [W]::SetText($edit, 0x0C, [IntPtr]::Zero, 'line 1') | Out-Null
-[W]::SendMessage($edit, 0x100, [IntPtr]0x0D, [IntPtr]1) | Out-Null; Start-Sleep -Milliseconds 100; WaitSearch
-$first = [V]::GetScrollPos($v, 1)
+[W]::SendMessage((Viewer), 0x111, [IntPtr]1, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 100; WaitSearch
+$first = (Pos)
 VKey @(0x72); WaitSearch; VKey @(0x72); WaitSearch
-Check 'F3 repeats the search forward' ([V]::GetScrollPos($v, 1) -ge $first -and (Status 0) -notmatch 'not found') "pos=$([V]::GetScrollPos($v, 1)) status='$(Status 0)'"
+Check 'F3 repeats the search forward' ((Pos) -ge $first -and (Status 0) -notmatch 'not found') "pos=$(Pos) status='$(Status 0)'"
 CloseViewer
 Check 'Esc closes the viewer' ((Viewer) -eq [IntPtr]::Zero) 'still open'
 Check 'the panel keeps its cursor' ((Focused) -eq $before) "focused=$(Focused) before=$before"
@@ -128,7 +142,7 @@ VKey @(0x24)
 $sw.Restart(); [W]::SendMessage((Viewer), 0x100, [IntPtr]0x76, [IntPtr]1) | Out-Null
 $edit = [W]::GetDlgItem((Viewer), 3)
 [W]::SetText($edit, 0x0C, [IntPtr]::Zero, 'needle-at-end') | Out-Null
-[W]::SendMessage($edit, 0x100, [IntPtr]0x0D, [IntPtr]1) | Out-Null; Start-Sleep -Milliseconds 50; WaitSearch
+[W]::SendMessage((Viewer), 0x111, [IntPtr]1, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 50; WaitSearch
 Check "search through the large file finds the end ($($sw.ElapsedMilliseconds) ms)" ((Status 2) -eq '100%' -and (Status 0) -notmatch 'not found|Search') "status='$(Status 0)' '$(Status 2)'"
 $grown = ((Get-Process -Id $p.Id).PrivateMemorySize64 - $ws) / 1MB
 Check 'memory stays bounded' ($grown -lt 40) "grew $([math]::Round($grown)) MB"
@@ -147,14 +161,14 @@ if ($dialog -ne [IntPtr]::Zero) { [W]::SendMessage($dialog, 0x0010, 0, 0) | Out-
 Check '...and keeps the cursor' ((Focused) -eq $before) "focused=$(Focused) before=$before"
 $lock.Close()
 
-Goto 'wide'; Key @(0x73)   # F4
+Goto 'wide'; [W]::PostMessage($main, 0x111, [IntPtr]3078, [IntPtr]::Zero) | Out-Null   # Alt+F3
 $sw.Restart(); while (-not (Test-Path "$Fixture\edited.copy") -and $sw.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 100 }
-Check 'F4 starts the configured editor with the file' ((Test-Path "$Fixture\edited.copy") -and (Get-FileHash "$Fixture\edited.copy").Hash -eq (Get-FileHash "$Fixture\wide.txt").Hash) 'no copy made'
+Check 'Alt+F3 starts the configured editor with the file' ((Test-Path "$Fixture\edited.copy") -and (Get-FileHash "$Fixture\edited.copy").Hash -eq (Get-FileHash "$Fixture\wide.txt").Hash) 'no copy made'
 Quit
 
 Set-Content $env:FERRUM_SETTINGS -Value "version=1`neditor=no-such-editor.exe`nend`n"
 Launch @("`"$Fixture`"")
-Goto 'wide'; [W]::PostMessage($listL, 0x100, [IntPtr]0x73, [IntPtr]1) | Out-Null
+Goto 'wide'; [W]::PostMessage($main, 0x111, [IntPtr]3078, [IntPtr]::Zero) | Out-Null
 $dialog = [IntPtr]::Zero; $sw.Restart()
 while ($dialog -eq [IntPtr]::Zero -and $sw.ElapsedMilliseconds -lt 5000) { $dialog = [W]::FindWindow('#32770', 'Ferrum Navigator'); Start-Sleep -Milliseconds 50 }
 Check 'a missing editor is reported' ($dialog -ne [IntPtr]::Zero) 'no dialog'

@@ -19,12 +19,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ferrum_core::Enumerator;
-use ferrum_core::archive::Archives;
+use ferrum_core::archive::{Archives, Extracting, Format};
 use ferrum_core::branch::{self, Contents};
 use ferrum_core::compare::{self, Comparison, Listed};
+use ferrum_core::edit;
 use ferrum_core::fileops::{self, NewFolder};
 use ferrum_core::journal::Interrupted;
 use ferrum_core::keymap::{Action, Chord, Keymap};
+use ferrum_core::pack::{LEVEL, Packing};
 use ferrum_core::plan::{self, Destination, Operation};
 use ferrum_core::rar::Locked;
 use ferrum_core::rename::{self, Preset, Typed};
@@ -106,8 +108,10 @@ use crate::dark;
 use crate::dialogs::{self, Weight};
 use crate::drives::{self, Space, WM_APP_SPACE};
 use crate::drop_target::{self, Dropped};
+use crate::editor;
 use crate::file_dialog;
 use crate::find;
+use crate::format;
 use crate::fs_enum::FindFileEnumerator;
 use crate::icons::{IconCache, WM_APP_ICONS, destroy_list};
 use crate::menu_bar;
@@ -168,7 +172,7 @@ pub fn run() -> Result<u8> {
     // balanced by OleUninitialize below.
     let ole = unsafe { OleInitialize(None) };
     register_class(instance)?;
-    viewer::register_class()?;
+    editor::register_class()?;
     find::register_class()?;
     multi_rename::register_class()?;
     sync_window::register_class()?;
@@ -514,7 +518,14 @@ type Compared = (
 );
 
 /// The path of an unpacked file, and its content or what went wrong.
-type Unpacked = (Arc<AtomicBool>, PathBuf, std::io::Result<Content>);
+type Unpacked = (Arc<AtomicBool>, PathBuf, std::io::Result<Member>);
+
+/// A file out of an archive.
+enum Member {
+    ToView(Content),
+    /// With the state it has there.
+    ToEdit(Vec<u8>, Option<edit::bytes::Stamp>),
+}
 
 /// Preferences from the settings file that are not part of the session.
 #[derive(Debug, Clone, Default)]
@@ -1277,7 +1288,7 @@ impl App {
         }
         if let Some(path) = effects.view {
             let side = self.nav.try_borrow().map_or(Side::Left, |nav| nav.active());
-            self.unpack(side, path);
+            self.unpack(side, path, false);
         }
         if let Some(path) = effects.launch {
             let target = self.hwnd.0 as usize;
@@ -1565,7 +1576,7 @@ impl App {
             return;
         };
         if self.in_archive(side) {
-            self.unpack(side, path);
+            self.unpack(side, path, false);
         } else {
             self.show_viewer(Subject::File(path));
         }
@@ -1593,7 +1604,7 @@ impl App {
         let hwnd = match viewer::create_quick(self.hwnd) {
             Ok(hwnd) => hwnd,
             Err(error) => {
-                return self.warn(&format!("Cannot open the quick view:\n{}", error.message()));
+                return self.warn(&format!("Cannot open the quick view:\n{error}"));
             }
         };
         let side = side.other();
@@ -1800,9 +1811,9 @@ impl App {
             .is_ok_and(|map| action(&map).is_some())
     }
 
-    /// Unpacks a file in an archive on a thread and then shows it. Esc
-    /// stops; so does another file.
-    fn unpack(&self, side: Side, path: PathBuf) {
+    /// Unpacks a file in an archive on a thread and then shows it, or opens
+    /// it in the editor. Esc stops; so does another file.
+    fn unpack(&self, side: Side, path: PathBuf, edit: bool) {
         self.stop_unpacking();
         let cancel = Arc::new(AtomicBool::new(false));
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -1817,14 +1828,27 @@ impl App {
         let started = std::thread::Builder::new()
             .name("unpack".to_owned())
             .spawn(move || {
-                let content = archives.content(&path, &cancel);
+                let content = if edit {
+                    edit::archived::stamp(&archives, &path).and_then(|stamp| {
+                        let bytes = archives.to_edit(&path, &cancel)?;
+                        Ok(Member::ToEdit(bytes, stamp))
+                    })
+                } else {
+                    archives.content(&path, &cancel).map(Member::ToView)
+                };
                 let unpacked: Unpacked = (cancel, path, content);
                 let raw = Box::into_raw(Box::new(unpacked));
                 // SAFETY: on success the main window takes ownership of the
                 // box; on failure it is reclaimed here.
                 unsafe {
                     let main = Some(HWND(target as *mut _));
-                    if PostMessageW(main, WM_APP_UNPACKED, WPARAM(0), LPARAM(raw as isize)).is_err()
+                    if PostMessageW(
+                        main,
+                        WM_APP_UNPACKED,
+                        WPARAM(edit.into()),
+                        LPARAM(raw as isize),
+                    )
+                    .is_err()
                     {
                         drop(Box::from_raw(raw));
                     }
@@ -1857,7 +1881,7 @@ impl App {
         }
     }
 
-    fn on_unpacked(&self, (cancel, path, content): Unpacked) {
+    fn on_unpacked(&self, (cancel, path, content): Unpacked, edit: bool) {
         // A stopped one may still arrive.
         let current = self
             .unpacking
@@ -1877,12 +1901,28 @@ impl App {
             && let Some(side) = side
         {
             if crate::password::unlock(self.hwnd, &self.archives, &archive, locked) {
-                self.unpack(side, path);
+                self.unpack(side, path, edit);
             }
             return;
         }
         match content {
-            Ok(content) => self.show_viewer(Subject::Member(path, Arc::new(content))),
+            Ok(Member::ToView(content)) => {
+                self.show_viewer(Subject::Member(path, Arc::new(content)));
+            }
+            Ok(Member::ToEdit(bytes, stamp)) => {
+                let Some(archive) = path.parent().and_then(|at| self.archives.archive_of(at))
+                else {
+                    return;
+                };
+                let packed = editor::Packed {
+                    way: self.way_into(archive),
+                    main: self.hwnd,
+                };
+                if let Err(message) = editor::open_packed(&path, bytes, stamp, packed) {
+                    self.warn(&message);
+                }
+            }
+            Err(error) if edit => self.warn(&editor::cannot_edit(&path, &error.to_string())),
             Err(error) => self.warn(&format!("Cannot view {}:\n{error}", path.display())),
         }
     }
@@ -1990,7 +2030,10 @@ impl App {
     fn refused_in_archive(&self, side: Side, action: Action) -> bool {
         use Action as A;
         let what = match action {
-            A::Edit | A::Move | A::Rename | A::MultiRename | A::NewFolder | A::Pack => {
+            A::EditExternally => {
+                "The editor of this program (F4) opens files in ZIP and RAR archives."
+            }
+            A::Move | A::Rename | A::MultiRename | A::NewFolder | A::Pack => {
                 "Files in an archive can only be copied to a folder (F5) or deleted (F8)."
             }
             A::ContextMenu => "Explorer's menu does not work inside an archive.",
@@ -2007,10 +2050,44 @@ impl App {
         refused
     }
 
-    /// F4: opens the cursor file in the configured editor.
-    fn edit_file(&self, side: Side) {
-        if let Some(path) = self.cursor_file(side) {
+    /// How the editor changes files in an archive.
+    fn way_into(&self, archive: PathBuf) -> edit::archived::Way {
+        let archives = self.archives.clone();
+        edit::archived::Way {
+            ops: Arc::new(Extracting::new(WindowsOps, archives.clone())),
+            packing: Packing {
+                archive,
+                local: format::from_clock,
+                clock: format::to_clock,
+                level: LEVEL,
+                remove_sources: false,
+                rar: archives.rar(),
+            },
+            archives,
+            temp: std::env::temp_dir(),
+        }
+    }
+
+    /// F4: opens the cursor file in the editor of this program, or in the
+    /// one from the settings.
+    fn edit_file(&self, side: Side, external: bool) {
+        let Some(path) = self.cursor_file(side) else {
+            return;
+        };
+        if external {
             self.edit_path(&path);
+        } else if self.in_archive(side) {
+            if editor::come_to(&path) {
+                return;
+            }
+            let archive = path.parent().and_then(|at| self.archives.archive_of(at));
+            let format = archive.and_then(|archive| Format::of(archive.file_name()?));
+            if format == Some(Format::Rar) && self.archives.rar().is_none() {
+                return self.warn(transfer::NEEDS_RAR);
+            }
+            self.unpack(side, path, true);
+        } else if let Err(message) = editor::open(&path, self.hwnd) {
+            post_error(self.hwnd.0 as usize, message);
         }
     }
 
@@ -2565,7 +2642,7 @@ impl App {
         }
     }
 
-    /// Opens `path` in the configured editor.
+    /// Opens `path` in the editor from the settings.
     fn edit_path(&self, path: &Path) {
         let (program, params) = editor_command(&self.prefs.borrow().editor, path);
         let target = self.hwnd.0 as usize;
@@ -2764,8 +2841,8 @@ impl App {
                 self.view_file(side);
                 return true;
             }
-            A::Edit => {
-                self.edit_file(side);
+            A::Edit | A::EditExternally => {
+                self.edit_file(side, action == A::EditExternally);
                 return true;
             }
             A::ContextMenu => {
@@ -3997,7 +4074,7 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
-                if self.may_close() {
+                if editor::may_close_all() && self.may_close() {
                     None
                 } else {
                     Some(LRESULT(0))
@@ -4054,7 +4131,7 @@ impl App {
                 // SAFETY: posted only by `unpack`, which leaks the box into
                 // lParam; ownership returns here.
                 let unpacked = unsafe { Box::from_raw(lparam.0 as *mut Unpacked) };
-                self.on_unpacked(*unpacked);
+                self.on_unpacked(*unpacked, wparam.0 != 0);
                 Some(LRESULT(0))
             }
             WM_APP_SPACE => {
@@ -4264,7 +4341,7 @@ impl App {
                 find::close();
                 sync_window::close();
                 multi_rename::close();
-                viewer::close_all();
+                editor::close_all();
                 self.save_settings();
                 // SAFETY: posts WM_QUIT to this thread's queue.
                 unsafe { PostQuitMessage(0) };
@@ -4816,6 +4893,7 @@ fn message_loop() -> Result<u8> {
                     || multi_rename::translate(&msg)
                     || transfer::translate(&msg)
                     || background::translate(&msg)
+                    || editor::translate(&msg)
                 {
                     continue;
                 }

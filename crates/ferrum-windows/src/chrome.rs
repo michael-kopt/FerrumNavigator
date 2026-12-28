@@ -138,6 +138,7 @@ pub fn build_menu(keymap: &Keymap, newer: Option<&str>) -> Result<HMENU> {
                 Separator,
                 Do(A::View),
                 Do(A::Edit),
+                Do(A::EditExternally),
                 Do(A::Copy),
                 Do(A::Move),
                 Do(A::BackgroundTransfers),
