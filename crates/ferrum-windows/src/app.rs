@@ -29,6 +29,7 @@ use ferrum_core::journal::Interrupted;
 use ferrum_core::keymap::{Action, Chord, Keymap};
 use ferrum_core::loader::online_only;
 use ferrum_core::pack::{LEVEL, Packing};
+use ferrum_core::picture;
 use ferrum_core::plan::{self, Destination, Operation};
 use ferrum_core::rar::Locked;
 use ferrum_core::rename::{self, Preset, Typed};
@@ -1598,12 +1599,16 @@ impl App {
         if self.needs_reading(side) {
             self.unpack(side, path, false);
         } else {
-            self.show_viewer(Subject::File(path));
+            let others = match self.nav.try_borrow() {
+                Ok(nav) if picture::is_named(&path) => nav.panel(side).pictures(),
+                _ => Vec::new(),
+            };
+            self.show_viewer(Subject::File(path), others);
         }
     }
 
-    fn show_viewer(&self, subject: Subject) {
-        if let Err(message) = viewer::open(subject, self.hwnd) {
+    fn show_viewer(&self, subject: Subject, others: Vec<PathBuf>) {
+        if let Err(message) = viewer::open(subject, others, self.hwnd) {
             post_error(self.hwnd.0 as usize, message);
         }
     }
@@ -1982,7 +1987,7 @@ impl App {
             return;
         }
         match content {
-            Ok(Member::View(subject)) => self.show_viewer(subject),
+            Ok(Member::View(subject)) => self.show_viewer(subject, Vec::new()),
             Ok(Member::Open(copy)) => {
                 let target = self.hwnd.0 as usize;
                 shell::open(copy, move |message| post_error(target, message));

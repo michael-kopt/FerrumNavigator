@@ -44,6 +44,10 @@ mod panel_view;
 #[cfg(windows)]
 mod password;
 #[cfg(windows)]
+mod picture;
+#[cfg(windows)]
+mod picture_view;
+#[cfg(windows)]
 mod portable;
 mod probe;
 #[cfg(windows)]

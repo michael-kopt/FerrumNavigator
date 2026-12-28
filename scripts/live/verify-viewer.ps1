@@ -96,7 +96,7 @@ Check 'the status bar is under both scroll bars, from edge to edge' ($bars[0].R 
 $menu = [W]::GetMenu($v); $names = 0..([W]::GetMenuItemCount($menu) - 1) | ForEach-Object { [W]::MenuText($menu, $_) }
 $file = [W]::GetSubMenu($menu, 0); $items = 0..([W]::GetMenuItemCount($file) - 1) | ForEach-Object { [W]::MenuText($file, $_) }
 $encodings = [W]::GetSubMenu($menu, 3)
-Check 'it has a menu, without saving' (($names -join ',') -eq '&File,&Edit,&View,E&ncoding' -and ($items -join ',') -notmatch 'Save' -and [W]::MenuText($encodings, 0) -eq 'UTF-8') "$($names -join ',') / $($items -join ',')"
+Check 'it has a menu, without saving' (($names -join ',') -eq '&File,&Edit,&View,E&ncoding,&Picture' -and ($items -join ',') -notmatch 'Save' -and [W]::MenuText($encodings, 0) -eq 'UTF-8') "$($names -join ',') / $($items -join ',')"
 $cyrillic = 0..([W]::GetMenuItemCount($encodings) - 1) | Where-Object { [W]::MenuText($encodings, $_) -match 'Cyrillic' } | Select-Object -First 1
 $id = [E]::GetMenuItemID([W]::GetSubMenu($encodings, $cyrillic), 0); [void][W]::SendMessage($v, 0x111, [IntPtr][int]$id, [IntPtr]::Zero)
 Check 'and reads in any encoding' ((Status 1) -match '^Text . (?!UTF)') (Status 1)

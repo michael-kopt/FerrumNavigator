@@ -17,21 +17,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use ferrum_core::edit::bytes::{Disk, Memory, Stamp};
+use ferrum_core::edit::bytes::{Disk, Memory, Source, Stamp};
 use ferrum_core::edit::document::Content;
 use ferrum_core::edit::editor::columns;
 use ferrum_core::edit::save::{self, Progress};
 use ferrum_core::edit::{Editor, Encoding, Failure, Files, Finder, Move, Region, View, encoding};
 use ferrum_core::edit::{archived, on_device};
+use ferrum_core::loader::online_only;
+use ferrum_core::picture::{Kind, Sight};
 use ferrum_core::text::group_digits;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Globalization::{
     GetLocaleInfoEx, LOCALE_IDEFAULTANSICODEPAGE, LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_RETURN_NUMBER,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
-    DeleteObject, ETO_CLIPPED, ETO_OPAQUE, EndPaint, ExtTextOutW, FillRect, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, PAINTSTRUCT, SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetTextColor,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
+    ETO_CLIPPED, ETO_OPAQUE, EndPaint, ExtTextOutW, FillRect, GetDC, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
@@ -45,15 +49,16 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F3, VK_F7, VK_HOME,
-    VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F3, VK_F7,
+    VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CheckMenuItem, CreateCaret, CreateMenu,
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyCaret, DestroyMenu, DestroyWindow,
     ES_AUTOHSCROLL, EnableMenuItem, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMenu, GetParent,
     GetScrollInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HMENU, HTCLIENT,
-    IDC_ARROW, IDC_IBEAM, IsChild, IsDialogMessageW, IsIconic, KillTimer, LoadCursorW,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, IsChild, IsDialogMessageW, IsIconic, KillTimer, LoadCursorW,
     MB_ICONWARNING, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MSG, MoveWindow, PostMessageW, RegisterClassExW, SB_CTL, SCROLLINFO,
     SIF_DISABLENOSCROLL, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SM_CXVSCROLL, SM_CYHSCROLL,
@@ -71,9 +76,10 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::dialogs;
 use crate::find::{checked, get_text, set_text};
+use crate::picture_view::{Outcome, Picture, TIMER_FIT, TIMER_LATE, WM_APP_PICTURE};
 use crate::transfer::{Finished, WM_APP_TRANSFERRED};
-use crate::viewer::Opened;
-use crate::{clipboard, file_dialog, menu_bar, skin};
+use crate::viewer::{Opened, Subject};
+use crate::{clipboard, file_dialog, menu_bar, shell, skin};
 
 const CLASS: PCWSTR = w!("FerrumEditor");
 const VIEWER_CLASS: PCWSTR = w!("FerrumViewer");
@@ -94,6 +100,8 @@ const WM_APP_LINES: u32 = WM_APP + 62;
 
 /// All places to replace are found: like `WM_APP_FOUND`, with a `Box<All>`.
 const WM_APP_ALL: u32 = WM_APP + 63;
+/// Something went wrong elsewhere: lParam is a `Box<String>`.
+const WM_APP_SAY: u32 = WM_APP + 65;
 /// A key the quick view has no use for, in wParam. Sent with lParam 0, the
 /// main window answers whether it means something there; posted with 1, it
 /// does it.
@@ -141,6 +149,16 @@ const REPLACE: u16 = 120;
 const VIEW_TEXT: u16 = 130;
 const VIEW_HEX: u16 = 131;
 const WRAP: u16 = 132;
+const VIEW_PICTURE: u16 = 133;
+const ZOOM_IN: u16 = 140;
+const ZOOM_OUT: u16 = 141;
+const TRUE_SIZE: u16 = 142;
+const TURN_LEFT: u16 = 143;
+const TURN_RIGHT: u16 = 144;
+const NEXT: u16 = 145;
+const PREVIOUS: u16 = 146;
+/// Shows in the Microsoft Store what is missing for a picture.
+const GET_DECODER: u16 = 147;
 /// And the number of an encoding.
 const READ_AS: u16 = 200;
 const CONVERT: u16 = 300;
@@ -244,6 +262,18 @@ struct Window {
     title: RefCell<String>,
     /// The first half of a character that comes in two.
     half: Cell<Option<u16>>,
+    /// The file as a picture, if it is one.
+    picture: RefCell<Option<Picture>>,
+    /// It is seen as one, not as text or hex.
+    pictured: Cell<bool>,
+    /// The height of the strip at the top that says why it is not.
+    strip: Cell<i32>,
+    /// The pictures to go on to.
+    others: RefCell<Vec<PathBuf>>,
+    /// Where the mouse holds the picture.
+    held_at: Cell<Option<(i32, i32)>>,
+    /// Turns of the wheel that are less than a step.
+    wheel: Cell<i32>,
 }
 
 pub fn register_class() -> Result<()> {
@@ -361,8 +391,20 @@ pub fn come_to(path: &Path) -> bool {
 }
 
 /// Opens a viewer over the area of `near`.
-pub fn open_viewer(opened: Opened, near: HWND) -> std::result::Result<(), String> {
-    create(Role::View, near, |_| Ok(opened.into())).map(drop)
+pub fn open_viewer(
+    mut opened: Opened,
+    others: Vec<PathBuf>,
+    near: HWND,
+) -> std::result::Result<(), String> {
+    let picture = opened.picture.take();
+    let start = |_| {
+        Ok(Start {
+            picture,
+            others,
+            ..opened.into()
+        })
+    };
+    create(Role::View, near, start).map(drop)
 }
 
 /// Makes an empty quick view in the main window, which places it.
@@ -385,6 +427,8 @@ struct Start {
     stamp: Option<Stamp>,
     packed: Option<Packed>,
     on_disk: bool,
+    picture: Option<(Kind, Arc<dyn Source>)>,
+    others: Vec<PathBuf>,
 }
 
 impl Start {
@@ -395,6 +439,8 @@ impl Start {
             stamp: None,
             packed: None,
             on_disk: true,
+            picture: None,
+            others: Vec::new(),
         }
     }
 }
@@ -567,11 +613,18 @@ fn create(
         message: RefCell::new(String::new()),
         title: RefCell::new(String::new()),
         half: Cell::new(None),
+        picture: RefCell::new(None),
+        pictured: Cell::new(false),
+        strip: Cell::new(0),
+        others: RefCell::new(start.others),
+        held_at: Cell::new(None),
+        wheel: Cell::new(0),
     });
     // SAFETY: the pointer stays valid until WM_NCDESTROY takes it back.
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(window) as isize) };
     OPEN.with_borrow_mut(|open| open.push(hwnd));
     if let Some(window) = window_of(hwnd) {
+        window.set_picture(start.picture, true);
         window.update_font();
     }
     skin::dress(hwnd);
@@ -587,6 +640,10 @@ fn create(
     unsafe {
         let _ = ShowWindow(hwnd, show);
         let _ = SetFocus(Some(hwnd));
+    }
+    // Now it has its size.
+    if let Some(window) = window_of(hwnd) {
+        window.with_picture(Picture::fetch);
     }
     Ok(hwnd)
 }
@@ -655,8 +712,23 @@ const FIND_ITEMS: &Items = &[
 const LOOK_ITEMS: &Items = &[
     (VIEW_TEXT, "&Text\t1"),
     (VIEW_HEX, "&Hex\tH, 3"),
+    (VIEW_PICTURE, "&Picture\t4"),
     (0, ""),
     (WRAP, "&Wrap long lines\tW"),
+];
+const PICTURE_ITEMS: &Items = &[
+    (ZOOM_IN, "Zoom &in\t+"),
+    (ZOOM_OUT, "Zoom &out\t-"),
+    (TRUE_SIZE, "&True size, or the whole picture\tEnter"),
+    (0, ""),
+    (TURN_LEFT, "Turn to the &left\tL"),
+    (TURN_RIGHT, "Turn to the &right\tR"),
+];
+/// Only in a window: a quick view follows the panel.
+const OTHER_ITEMS: &Items = &[
+    (0, ""),
+    (NEXT, "&Next picture\tN, Page Down"),
+    (PREVIOUS, "&Previous picture\tP, Page Up"),
 ];
 const COPY_ITEMS: &Items = &[
     (COPY, "&Copy\tCtrl+C"),
@@ -711,12 +783,15 @@ fn add_encodings(list: HMENU, base: u16) -> Result<()> {
 /// What the right mouse button shows in a quick view, which has no bar.
 fn build_popup() -> Result<HMENU> {
     // SAFETY: makes menus of this thread, which the caller destroys.
-    let (menu, encodings) = unsafe { (CreatePopupMenu()?, CreatePopupMenu()?) };
+    let (menu, picture, encodings) =
+        unsafe { (CreatePopupMenu()?, CreatePopupMenu()?, CreatePopupMenu()?) };
     for items in [LOOK_ITEMS, &[(0, "")], COPY_ITEMS, FIND_ITEMS, &[(0, "")]] {
         add(menu, items)?;
     }
     add_encodings(encodings, READ_AS)?;
     nest(menu, encodings, "&Encoding")?;
+    add(picture, PICTURE_ITEMS)?;
+    nest(menu, picture, "P&icture")?;
     Ok(menu)
 }
 
@@ -743,6 +818,10 @@ fn build_viewer_menu() -> Result<HMENU> {
         let encodings = CreatePopupMenu()?;
         add_encodings(encodings, READ_AS)?;
         nest(bar, encodings, "E&ncoding")?;
+        let picture = CreatePopupMenu()?;
+        add(picture, PICTURE_ITEMS)?;
+        add(picture, OTHER_ITEMS)?;
+        nest(bar, picture, "&Picture")?;
         Ok(bar)
     }
 }
@@ -839,6 +918,14 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
+/// Where the mouse is, by the parameter of its messages.
+fn place(at: LPARAM) -> (i32, i32) {
+    (
+        i32::from(at.0 as u16 as i16),
+        i32::from((at.0 >> 16) as u16 as i16),
+    )
+}
+
 fn beep() {
     // SAFETY: plays the system warning sound.
     let _ = unsafe { MessageBeep(MB_ICONWARNING) };
@@ -850,7 +937,7 @@ fn held(key: VIRTUAL_KEY) -> bool {
 }
 
 /// Gives a boxed value to a window; it is freed here if that is gone.
-fn post<T>(target: usize, msg: u32, number: usize, value: T) {
+pub fn post<T>(target: usize, msg: u32, number: usize, value: T) {
     let boxed = Box::into_raw(Box::new(value));
     // SAFETY: on success the window takes the box; otherwise nobody else has
     // it.
@@ -889,6 +976,21 @@ impl Window {
                 }
                 return None;
             }
+            WM_LBUTTONDOWN if self.in_strip(lparam) => self.command(GET_DECODER),
+            WM_LBUTTONDOWN if self.pictured.get() => {
+                // SAFETY: focuses this live window and follows the mouse
+                // until the button is let go.
+                unsafe {
+                    let _ = SetFocus(Some(self.hwnd));
+                    SetCapture(self.hwnd);
+                }
+                self.held_at.set(Some(place(lparam)));
+            }
+            WM_MOUSEMOVE if self.pictured.get() => self.drag_picture(lparam),
+            WM_LBUTTONDBLCLK if self.pictured.get() => {
+                self.look(|sight| sight.toggle(Some(self.on_picture_at(place(lparam)))));
+            }
+            WM_MOUSEWHEEL if self.pictured.get() => self.on_picture_wheel(wparam, lparam),
             WM_LBUTTONDOWN => {
                 // SAFETY: focuses this live window and follows the mouse
                 // until the button is let go.
@@ -906,10 +1008,24 @@ impl Window {
                 let _ = unsafe { ReleaseCapture() };
             }
             WM_CAPTURECHANGED => {
+                self.held_at.set(None);
                 // SAFETY: a timer of this live window.
                 let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_DRAG) };
             }
             WM_LBUTTONDBLCLK => drop(self.change(Editor::select_word)),
+            WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && self.missing().is_some() => {
+                let mut at = POINT::default();
+                // SAFETY: an out-parameter, a live window, a shared cursor.
+                unsafe {
+                    let _ = GetCursorPos(&mut at);
+                    let _ = ScreenToClient(self.hwnd, &mut at);
+                    if at.y >= self.strip.get() {
+                        return None;
+                    }
+                    let _ = LoadCursorW(None, IDC_HAND).map(|cursor| SetCursor(Some(cursor)));
+                }
+                return Some(LRESULT(1));
+            }
             WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && self.over_text() => {
                 // SAFETY: a shared system cursor.
                 unsafe {
@@ -948,6 +1064,16 @@ impl Window {
             }
             WM_TIMER if wparam.0 == TIMER_SAVE => self.update_status(),
             WM_TIMER if wparam.0 == TIMER_DRAG => self.drag_on(),
+            WM_TIMER if wparam.0 == TIMER_FIT => self.with_picture(Picture::fetch),
+            WM_TIMER if wparam.0 == TIMER_LATE => {
+                self.with_picture(Picture::late);
+                self.refresh();
+            }
+            WM_APP_PICTURE => {
+                // SAFETY: posted only by a picture's thread, which boxed it.
+                let outcome = unsafe { Box::from_raw(lparam.0 as *mut Outcome) };
+                self.on_picture(wparam.0, *outcome);
+            }
             WM_DPICHANGED => {
                 // SAFETY: lParam points at the suggested rectangle.
                 unsafe {
@@ -966,6 +1092,11 @@ impl Window {
             }
             WM_DPICHANGED_AFTERPARENT => self.update_font(),
             WM_APP_LINES => self.update_status(),
+            WM_APP_SAY => {
+                // SAFETY: posted only by `command`, which boxed it.
+                let text = unsafe { Box::from_raw(lparam.0 as *mut String) };
+                self.refuse(text.replace('\n', " "));
+            }
             WM_APP_FOUND => {
                 // SAFETY: posted only by `start_search`, which boxed it.
                 let found = unsafe { Box::from_raw(lparam.0 as *mut Found) };
@@ -1046,6 +1177,9 @@ impl Window {
     /// The width of the bar at the side and the height of that below, which
     /// is only there when it is of use.
     fn bars(&self) -> (i32, i32) {
+        if self.pictured.get() {
+            return (0, 0);
+        }
         // SAFETY: reads the DPI of this live window and sizes of Windows.
         let [width, height] = [SM_CXVSCROLL, SM_CYHSCROLL].map(|size| unsafe {
             GetSystemMetricsForDpi(size, GetDpiForWindow(self.hwnd).max(96))
@@ -1057,7 +1191,8 @@ impl Window {
     fn area(&self) -> (i32, i32) {
         let client = self.client();
         let (side, below) = self.bars();
-        let height = client.bottom - self.status_height() - self.bar_height() - below;
+        let height =
+            client.bottom - self.status_height() - self.bar_height() - below - self.strip.get();
         ((client.right - side).max(0), height.max(0))
     }
 
@@ -1070,6 +1205,7 @@ impl Window {
 
     fn layout(&self) {
         let client = self.client();
+        self.strip.set(self.strip_height(client.right));
         // SAFETY: places children of this live window.
         unsafe {
             SendMessageW(self.status, WM_SIZE, None, None);
@@ -1089,7 +1225,7 @@ impl Window {
             let (side, below) = self.bars();
             let (width, height) = self.area();
             let _ = MoveWindow(self.across, 0, top - below, width, below, true);
-            let _ = MoveWindow(self.down, width, 0, side, height, true);
+            let _ = MoveWindow(self.down, width, self.strip.get(), side, height, true);
             let row = self.row_height();
             let (pad, cell) = (self.scale(4), self.cell.get().0);
             let [label, first, second] = [9, 15, 21].map(|count| count * cell + 2 * pad);
@@ -1109,6 +1245,10 @@ impl Window {
                 }
             }
         }
+        let (width, height) = self.area();
+        if self.pictured.get() {
+            self.with_picture(|picture| picture.set_area((width as u32, height as u32)));
+        }
         let (columns, rows) = self.size();
         self.change(|editor| editor.set_size(columns, rows));
     }
@@ -1122,9 +1262,11 @@ impl Window {
     }
 
     fn refresh(&self) {
-        let wide = self.editor.try_borrow().is_ok_and(|editor| {
-            editor.view() == View::Text && !editor.wrap() || editor.scroll_width() > self.size().0
-        });
+        let wide = !self.pictured.get()
+            && self.editor.try_borrow().is_ok_and(|editor| {
+                editor.view() == View::Text && !editor.wrap()
+                    || editor.scroll_width() > self.size().0
+            });
         if self.wide.replace(wide) != wide {
             // SAFETY: a child of this live window.
             let _ = unsafe { ShowWindow(self.across, if wide { SW_SHOW } else { SW_HIDE }) };
@@ -1239,6 +1381,9 @@ impl Window {
         if self.path.borrow().as_os_str().is_empty() {
             return Default::default();
         }
+        if self.pictured.get() {
+            return self.picture_status(editor.len());
+        }
         let encoding = editor.reading().encoding.label();
         let mode = match editor.view() {
             View::Hex => format!("Hex · {encoding}"),
@@ -1334,6 +1479,7 @@ impl Window {
     fn paint(&self) {
         let mut ps = PAINTSTRUCT::default();
         let (width, height) = self.area();
+        let strip = self.strip.get();
         let cell = self.cell.get();
         let count = (height / cell.1 + 1) as usize;
         let (rows, left) = match self.editor.try_borrow() {
@@ -1347,6 +1493,12 @@ impl Window {
         // here is released before returning.
         unsafe {
             let dc = BeginPaint(self.hwnd, &mut ps);
+            if self.pictured.get() {
+                self.with_picture(|picture| picture.paint(dc, strip, palette.window));
+                self.paint_rest(dc, (width, height));
+                let _ = EndPaint(self.hwnd, &ps);
+                return;
+            }
             let memory = CreateCompatibleDC(Some(dc));
             let bitmap = CreateCompatibleBitmap(dc, width.max(1), height.max(1));
             let old_bitmap = SelectObject(memory, HGDIOBJ(bitmap.0));
@@ -1382,24 +1534,8 @@ impl Window {
                     line.draw(memory, y, marked);
                 }
             }
-            let _ = BitBlt(dc, 0, 0, width, height, Some(memory), 0, 0, SRCCOPY);
-            // What is between the controls, which are left out.
-            let ground = CreateSolidBrush(palette.bar);
-            let client = self.client();
-            for rest in [
-                RECT {
-                    top: height,
-                    ..client
-                },
-                RECT {
-                    left: width,
-                    bottom: height,
-                    ..client
-                },
-            ] {
-                FillRect(dc, &rest, ground);
-            }
-            let _ = DeleteObject(HGDIOBJ(ground.0));
+            let _ = BitBlt(dc, 0, strip, width, height, Some(memory), 0, 0, SRCCOPY);
+            self.paint_rest(dc, (width, height));
             SelectObject(memory, old_font);
             SelectObject(memory, old_bitmap);
             let _ = DeleteObject(HGDIOBJ(bitmap.0));
@@ -1408,9 +1544,236 @@ impl Window {
         }
     }
 
+    /// What is between the controls, which are left out, and the strip.
+    fn paint_rest(&self, dc: HDC, (width, height): (i32, i32)) {
+        let (palette, strip) = (skin::palette(), self.strip.get());
+        let client = self.client();
+        // SAFETY: a live DC of the caller; what is made here is released.
+        unsafe {
+            let ground = CreateSolidBrush(palette.bar);
+            for rest in [
+                RECT {
+                    bottom: strip,
+                    ..client
+                },
+                RECT {
+                    top: strip + height,
+                    ..client
+                },
+                RECT {
+                    left: width,
+                    top: strip,
+                    bottom: strip + height,
+                    ..client
+                },
+            ] {
+                FillRect(dc, &rest, ground);
+            }
+            let _ = DeleteObject(HGDIOBJ(ground.0));
+            if strip > 0 {
+                let pad = self.scale(6);
+                let mut inside = RECT {
+                    left: pad,
+                    top: pad,
+                    right: client.right - pad,
+                    bottom: strip - pad,
+                };
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, palette.warning);
+                self.draw_strip(dc, &mut inside, DRAW_TEXT_FORMAT(0));
+            }
+        }
+    }
+
+    /// Draws the words of the strip, or measures them with DT_CALCRECT.
+    fn draw_strip(&self, dc: HDC, area: &mut RECT, how: DRAW_TEXT_FORMAT) {
+        let mut text: Vec<u16> = self.strip_text().encode_utf16().collect();
+        // SAFETY: a live DC of the caller and a font of this window.
+        unsafe {
+            let old = SelectObject(dc, HGDIOBJ(self.font.get().0));
+            DrawTextW(dc, &mut text, area, DT_WORDBREAK | DT_NOPREFIX | how);
+            SelectObject(dc, old);
+        }
+    }
+
+    fn strip_text(&self) -> String {
+        let trouble = self.picture.borrow().as_ref().and_then(Picture::trouble);
+        match trouble {
+            Some(trouble) if trouble.store.is_some() => {
+                format!(
+                    "{} Click here or press G for the Microsoft Store.",
+                    trouble.text
+                )
+            }
+            Some(trouble) => trouble.text,
+            None => String::new(),
+        }
+    }
+
+    fn strip_height(&self, width: i32) -> i32 {
+        if self.strip_text().is_empty() {
+            return 0;
+        }
+        let pad = self.scale(6);
+        let mut area = RECT {
+            right: (width - 2 * pad).max(self.cell.get().0 * 10),
+            ..Default::default()
+        };
+        // SAFETY: the DC of this live window is given back.
+        unsafe {
+            let dc = GetDC(Some(self.hwnd));
+            self.draw_strip(dc, &mut area, DT_CALCRECT);
+            ReleaseDC(Some(self.hwnd), dc);
+        }
+        // Most of a low window is for the file.
+        (area.bottom + 2 * pad).min(self.client().bottom / 3)
+    }
+
+    // The file as a picture.
+
+    fn with_picture(&self, work: impl FnOnce(&Picture)) {
+        if let Ok(picture) = self.picture.try_borrow()
+            && let Some(picture) = picture.as_ref()
+        {
+            work(picture);
+        }
+    }
+
+    /// Takes the file as a picture, if it is one, to be shown as that if
+    /// `shown`.
+    fn set_picture(&self, new: Option<(Kind, Arc<dyn Source>)>, shown: bool) {
+        let before = self.picture.take().filter(|_| self.pictured.get());
+        let picture = new.map(|(kind, source)| Picture::new(self.hwnd, source, kind, before));
+        self.pictured.set(shown && picture.is_some());
+        self.picture.replace(picture);
+        self.held_at.set(None);
+        if self.pictured.get() {
+            self.stop_search();
+            self.hide_find();
+        }
+    }
+
+    fn on_picture(&self, number: usize, outcome: Outcome) {
+        let taken = self.picture.borrow().as_ref().map(|picture| {
+            let taken = picture.take(number, outcome);
+            (taken, picture.trouble().is_some())
+        });
+        match taken {
+            Some((true, true)) => {
+                self.pictured.set(false);
+                self.layout();
+            }
+            Some((true, false)) => self.refresh(),
+            _ => {}
+        }
+    }
+
+    /// The extension of Windows that the picture needs.
+    fn missing(&self) -> Option<&'static str> {
+        self.picture.borrow().as_ref()?.trouble()?.store
+    }
+
+    fn in_strip(&self, at: LPARAM) -> bool {
+        place(at).1 < self.strip.get() && self.missing().is_some()
+    }
+
+    fn on_picture_at(&self, (x, y): (i32, i32)) -> (f64, f64) {
+        (f64::from(x), f64::from(y - self.strip.get()))
+    }
+
+    /// Changes what is seen of the picture.
+    fn look(&self, work: impl FnOnce(&mut Sight)) {
+        self.message.borrow_mut().clear();
+        self.with_picture(|picture| {
+            picture.change(work);
+        });
+        self.refresh();
+    }
+
+    fn drag_picture(&self, at: LPARAM) {
+        let (x, y) = place(at);
+        let Some(from) = self.held_at.get() else {
+            return;
+        };
+        if from != (x, y) {
+            self.held_at.set(Some((x, y)));
+            self.look(|sight| sight.pan(f64::from(from.0 - x), f64::from(from.1 - y)));
+        }
+    }
+
+    fn on_picture_wheel(&self, wparam: WPARAM, lparam: LPARAM) {
+        const NOTCH: i32 = 120;
+        let turned = self.wheel.get() + i32::from((wparam.0 >> 16) as u16 as i16);
+        self.wheel.set(turned % NOTCH);
+        let (x, y) = place(lparam);
+        let mut at = POINT { x, y };
+        // SAFETY: a live window and a valid parameter.
+        let _ = unsafe { ScreenToClient(self.hwnd, &mut at) };
+        let at = self.on_picture_at((at.x, at.y));
+        for _ in 0..(turned / NOTCH).abs() {
+            self.look(|sight| sight.zoom(turned > 0, Some(at)));
+        }
+    }
+
+    fn picture_status(&self, len: u64) -> [String; 3] {
+        let (mut words, mut loading) = (Default::default(), false);
+        self.with_picture(|picture| {
+            words = picture.words();
+            loading = picture.is_loading();
+        });
+        let [mode, percent] = words;
+        let message = self.message.borrow().clone();
+        let size = group_digits(len, ",");
+        let info = match () {
+            _ if !message.is_empty() => message,
+            _ if loading => format!("{size} bytes · Loading\u{2026}"),
+            _ if self.role == Role::Quick && !self.has_focus() => {
+                format!("{size} bytes · Tab to zoom here")
+            }
+            _ => format!("{size} bytes · + - Enter zoom · L R turn · H hex"),
+        };
+        [info, mode, percent]
+    }
+
+    /// The other pictures of the folder, with the place of this one.
+    fn has_others(&self) -> bool {
+        self.others.borrow().len() > 1
+    }
+
+    /// Goes to the next picture that can be read, or the one before.
+    fn go_on(&self, forward: bool) {
+        let (others, now) = (self.others.borrow(), self.path.borrow().clone());
+        let at = others.iter().position(|path| *path == now);
+        let next = match (at, forward) {
+            (Some(at), true) => others.get(at + 1..),
+            (Some(at), false) => others.get(..at),
+            (None, _) => None,
+        };
+        let mut rest = next.unwrap_or_default().iter();
+        let opened = std::iter::from_fn(|| {
+            if forward {
+                rest.next()
+            } else {
+                rest.next_back()
+            }
+        })
+        // One that is only online is fetched when it is asked for itself.
+        .filter(|path| !online_only(path))
+        .find_map(|path| Opened::new(Subject::File(path.clone())).ok());
+        drop(others);
+        match opened {
+            Some(opened) => self.show(opened),
+            None if forward => self.refuse("This is the last picture".into()),
+            None => self.refuse("This is the first picture".into()),
+        }
+    }
+
     // The mouse.
 
     fn over_text(&self) -> bool {
+        if self.pictured.get() {
+            return false;
+        }
         let mut at = POINT::default();
         // SAFETY: an out-parameter, then a live window.
         unsafe {
@@ -1418,13 +1781,14 @@ impl Window {
             let _ = ScreenToClient(self.hwnd, &mut at);
         }
         let (width, height) = self.area();
-        at.x < width && at.y < height
+        let y = at.y - self.strip.get();
+        at.x < width && (0..height).contains(&y)
     }
 
     fn point(&self, at: LPARAM, select: bool) {
-        let x = i32::from(at.0 as u16 as i16) - self.scale(MARGIN);
-        let y = i32::from((at.0 >> 16) as u16 as i16);
-        if !select && y >= self.area().1 {
+        let (x, y) = place(at);
+        let (x, y) = (x - self.scale(MARGIN), y - self.strip.get());
+        if !select && !(0..self.area().1).contains(&y) {
             return;
         }
         let cell = self.cell.get();
@@ -1454,7 +1818,8 @@ impl Window {
             let _ = ScreenToClient(self.hwnd, &mut at);
         }
         let (width, height) = self.area();
-        if at.y < 0 || at.y >= height || at.x < 0 || at.x >= width {
+        let y = at.y - self.strip.get();
+        if y < 0 || y >= height || at.x < 0 || at.x >= width {
             let place = (at.x & 0xFFFF) as isize | ((at.y & 0xFFFF) as isize) << 16;
             self.point(LPARAM(place), true);
         }
@@ -1595,6 +1960,11 @@ impl Window {
             self.change(|editor| work(editor));
             true
         };
+        if self.pictured.get()
+            && let Some(done) = self.on_picture_key(key)
+        {
+            return done;
+        }
         let aside = |by: isize| {
             scroll(&|editor| editor.scroll_columns(editor.left().saturating_add_signed(by)))
         };
@@ -1622,7 +1992,20 @@ impl Window {
                 // meaning here.
                 (b'C', true) if !quick || !self.editor.borrow().selection().is_empty() => COPY,
                 (b'R', true) if !quick => RELOAD,
-                (b'H', false) if self.editor.borrow().view() == View::Hex => VIEW_TEXT,
+                (b'4', false) if self.can_be_seen() => VIEW_PICTURE,
+                // Also from one that cannot be shown.
+                (b'N', false) if self.has_others() => NEXT,
+                (b'P', false) if self.has_others() => PREVIOUS,
+                (b'G', false) if self.missing().is_some() => GET_DECODER,
+                (b'H', false)
+                    if !self.pictured.get() && self.editor.borrow().view() == View::Hex =>
+                {
+                    if self.can_be_seen() {
+                        VIEW_PICTURE
+                    } else {
+                        VIEW_TEXT
+                    }
+                }
                 (b'H' | b'3', false) => VIEW_HEX,
                 (b'1', false) => VIEW_TEXT,
                 (b'W', false) => WRAP,
@@ -1646,6 +2029,47 @@ impl Window {
         };
         self.command(id);
         true
+    }
+
+    /// Whether it is a picture that Windows can decode, as far as is known.
+    fn can_be_seen(&self) -> bool {
+        let picture = self.picture.borrow();
+        picture
+            .as_ref()
+            .is_some_and(|picture| picture.trouble().is_none())
+    }
+
+    /// The keys of a picture. `None` for those that mean the same as with
+    /// text, `false` for those without a meaning.
+    fn on_picture_key(&self, key: VIRTUAL_KEY) -> Option<bool> {
+        let mut beyond = (false, false);
+        self.with_picture(|picture| beyond = picture.beyond());
+        let window = self.role == Role::View;
+        let step = f64::from(self.scale(64));
+        let pan = |right: f64, down: f64| {
+            self.look(|sight| sight.pan(right * step, down * step));
+            Some(true)
+        };
+        let id = match key {
+            VK_LEFT if beyond.0 || !window => return pan(-1.0, 0.0),
+            VK_RIGHT if beyond.0 || !window => return pan(1.0, 0.0),
+            VK_UP => return pan(0.0, -1.0),
+            VK_DOWN => return pan(0.0, 1.0),
+            VK_NEXT | VK_SPACE | VK_RIGHT if window => NEXT,
+            VK_PRIOR | VK_BACK | VK_LEFT if window => PREVIOUS,
+            VK_ADD | VK_OEM_PLUS => ZOOM_IN,
+            VK_SUBTRACT | VK_OEM_MINUS => ZOOM_OUT,
+            VK_RETURN => TRUE_SIZE,
+            VK_ESCAPE => return None,
+            VIRTUAL_KEY(letter) => match (u8::try_from(letter).unwrap_or(0), held(VK_CONTROL)) {
+                (b'L', false) => TURN_LEFT,
+                (b'R', false) => TURN_RIGHT,
+                (b'R', true) | (b'H' | b'1' | b'3' | b'N' | b'P', false) => return None,
+                _ => return Some(false),
+            },
+        };
+        self.command(id);
+        Some(true)
     }
 
     /// Gives a key the quick view has no use for to the main window, if it
@@ -1795,6 +2219,10 @@ impl Window {
         if changes && self.role != Role::Edit {
             return;
         }
+        let of_text = matches!(id, COPY | SELECT_ALL..=FIND_PREVIOUS | WRAP | READ_AS..CONVERT);
+        if self.pictured.get() && of_text {
+            return beep();
+        }
         self.message.borrow_mut().clear();
         let table = |base: u16| {
             let number = usize::from(id.checked_sub(base)?);
@@ -1838,7 +2266,33 @@ impl Window {
             REPLACE => self.show_bar(Bar::Replace),
             FIND_NEXT => self.start_search(false),
             FIND_PREVIOUS => self.start_search(true),
+            VIEW_PICTURE => {
+                if !self.can_be_seen() {
+                    return beep();
+                }
+                self.stop_search();
+                self.hide_find();
+                self.pictured.set(true);
+                self.layout();
+                self.with_picture(Picture::fetch);
+            }
+            ZOOM_IN..=GET_DECODER if self.role == Role::Edit => {}
+            GET_DECODER => {
+                if let Some(product) = self.missing() {
+                    let page = format!("ms-windows-store://pdp/?ProductId={product}");
+                    let target = self.hwnd.0 as usize;
+                    shell::open(page.into(), move |error| post(target, WM_APP_SAY, 0, error));
+                }
+            }
+            ZOOM_IN..=TURN_RIGHT if !self.pictured.get() => beep(),
+            ZOOM_IN | ZOOM_OUT => self.look(|sight| sight.zoom(id == ZOOM_IN, None)),
+            TRUE_SIZE => self.look(|sight| sight.toggle(None)),
+            TURN_LEFT | TURN_RIGHT => self.look(|sight| sight.rotate(id == TURN_RIGHT)),
+            NEXT | PREVIOUS => self.go_on(id == NEXT),
             VIEW_TEXT | VIEW_HEX => {
+                if self.pictured.replace(false) {
+                    self.layout();
+                }
                 let view = if id == VIEW_TEXT {
                     View::Text
                 } else {
@@ -1885,6 +2339,7 @@ impl Window {
         let free = self.saving.borrow().is_none();
         let selected = !editor.selection().is_empty();
         let now = editor.reading().encoding;
+        let pictured = self.pictured.get();
         // SAFETY: changes a live menu; what it lacks is passed over.
         unsafe {
             for (id, on) in [
@@ -1894,9 +2349,22 @@ impl Window {
                 (UNDO, free && editor.can_undo()),
                 (REDO, free && editor.can_redo()),
                 (CUT, free && selected),
-                (COPY, selected),
+                (COPY, selected && !pictured),
                 (PASTE, free),
                 (DELETE, free),
+                (SELECT_ALL, !pictured),
+                (FIND, !pictured),
+                (FIND_NEXT, !pictured),
+                (FIND_PREVIOUS, !pictured),
+                (WRAP, !pictured),
+                (VIEW_PICTURE, self.can_be_seen()),
+                (ZOOM_IN, pictured),
+                (ZOOM_OUT, pictured),
+                (TRUE_SIZE, pictured),
+                (TURN_LEFT, pictured),
+                (TURN_RIGHT, pictured),
+                (NEXT, self.has_others()),
+                (PREVIOUS, self.has_others()),
             ] {
                 let state = if on { MF_ENABLED } else { MF_GRAYED };
                 let _ = EnableMenuItem(bar, u32::from(id), MF_BYCOMMAND | state);
@@ -1905,8 +2373,9 @@ impl Window {
                 let state = if on { MF_CHECKED } else { MF_UNCHECKED };
                 CheckMenuItem(bar, u32::from(id), (MF_BYCOMMAND | state).0);
             };
-            check(VIEW_TEXT, editor.view() == View::Text);
-            check(VIEW_HEX, editor.view() == View::Hex);
+            check(VIEW_TEXT, !pictured && editor.view() == View::Text);
+            check(VIEW_HEX, !pictured && editor.view() == View::Hex);
+            check(VIEW_PICTURE, pictured);
             check(WRAP, editor.wrap());
             for encoding in Encoding::ALL {
                 check(READ_AS + number_of(encoding), encoding == now);
@@ -2215,27 +2684,29 @@ impl Window {
 
     fn read_again(&self) -> io::Result<()> {
         let path = self.path.borrow().clone();
-        let (editor, stamp) = if self.role == Role::Edit {
-            let (editor, stamp) = read(&path, self.hwnd)?;
-            (editor, Some(stamp))
-        } else {
-            (Editor::new(Arc::new(Disk::view(&path)?), None)?, None)
-        };
+        if self.role != Role::Edit {
+            self.show(Opened::new(Subject::File(path))?);
+            return Ok(());
+        }
+        let (editor, stamp) = read(&path, self.hwnd)?;
         self.stop_search();
-        self.stamp.set(stamp);
+        self.stamp.set(Some(stamp));
         self.changed.set(false);
         self.editor.replace_with(|old| editor.like(old));
         self.refresh();
         Ok(())
     }
 
-    /// Shows something else in a quick view.
+    /// Shows something else in a viewer.
     fn show(&self, opened: Opened) {
         self.stop_search();
         self.message.borrow_mut().clear();
         let old = self.path.replace(opened.path);
         let same = !old.as_os_str().is_empty() && old == *self.path.borrow();
         self.on_disk.set(opened.on_disk);
+        // A picture that is looked at as hex stays that when it changes.
+        let as_hex = same && !self.pictured.get() && self.can_be_seen();
+        self.set_picture(opened.picture, !as_hex);
         self.editor.replace_with(|now| {
             let mut editor = opened.editor;
             if same {
@@ -2245,6 +2716,9 @@ impl Window {
             editor
         });
         self.layout();
+        if self.pictured.get() {
+            self.with_picture(Picture::fetch);
+        }
     }
 
     fn reload(&self) {

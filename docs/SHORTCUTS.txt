@@ -146,6 +146,17 @@ In the viewer (F3)
   Ctrl+R          Read the file again
   Esc             Stop the search; close
 
+With a picture in the viewer
+  +, -, wheel     Zoom in, out
+  Enter           The true size, or the whole picture; so does a double click
+  Arrows, mouse   Move what is seen of a large one
+  L, R            Turn to the left, right; the file is not changed
+  N, Page Down    Next picture of the folder; also Space, and Right when there is
+                  nothing more to the right
+  P, Page Up      Previous one
+  H or 3, 1, 4    Hexadecimal, text, picture
+  G               When Windows lacks something for it: the page in the Store
+
 In the editor (F4)
   Ctrl+1; Ctrl+3  Text; hexadecimal
   Ctrl+F, F7      Find text, or bytes as 48 8B ??; ? is any digit

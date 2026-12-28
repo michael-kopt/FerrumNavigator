@@ -1562,7 +1562,7 @@ impl SyncWindow {
     }
 
     fn view(&self, subject: viewer::Subject) {
-        if let Err(message) = viewer::open(subject, self.hwnd) {
+        if let Err(message) = viewer::open(subject, Vec::new(), self.hwnd) {
             self.warn(&message);
         }
     }

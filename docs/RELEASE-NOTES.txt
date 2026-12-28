@@ -1,5 +1,21 @@
 FERRUM NAVIGATOR - RELEASE NOTES
 
+NEXT VERSION
+
+Pictures
+  - F3 and the quick view show pictures: JPEG, PNG, GIF, BMP, TIFF, ICO, DDS,
+    JPEG XR, WebP, HEIC, AVIF, JPEG XL and the RAW files of cameras. Also those
+    in archives and on devices.
+  - Zoom with + and -, the wheel, or Enter for the true size; drag to move. L and
+    R turn what is shown, not the file. Page Down goes to the next picture of
+    the folder.
+  - Windows decodes them. HEIC, AVIF, WebP, JPEG XL and RAW need extensions of
+    Microsoft, many of which are part of Windows; the one for HEIC (HEVC) may
+    cost a little. If one is missing, a strip at the top says which, with the way
+    to the Store, and the file is shown in hexadecimal. So is a damaged one.
+  - Not supported: SVG and PSD. Of moving pictures and files with several pages
+    only the first one is shown.
+
 VERSION 1.4
 
 Phones, tablets and cameras

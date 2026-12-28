@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use ferrum_core::edit::Editor;
 use ferrum_core::edit::bytes::{Disk, Memory, Shared, Source};
+use ferrum_core::picture::{HEAD, Kind};
 use ferrum_core::zip::Content;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
@@ -34,6 +35,8 @@ pub struct Opened {
     /// It can be read again.
     pub on_disk: bool,
     pub editor: Editor,
+    /// What it is, if it is a picture, and its bytes.
+    pub picture: Option<(Kind, Arc<dyn Source>)>,
 }
 
 impl Opened {
@@ -46,6 +49,9 @@ impl Opened {
             Subject::Member(path, content) => (path, Arc::new(Shared::new(content.open()?)), false),
             Subject::Read(path, bytes) => (path, Arc::new(Memory(bytes)), false),
         };
+        let mut head = [0; HEAD];
+        let read = source.read_at(0, &mut head)?;
+        let picture = Kind::of(&head[..read], &path).map(|kind| (kind, source.clone()));
         let mut editor = Editor::new(source, None)?;
         editor.set_wrap(true);
         editor.rows(100);
@@ -53,6 +59,7 @@ impl Opened {
             path,
             on_disk,
             editor,
+            picture,
         })
     }
 
@@ -65,19 +72,21 @@ impl Opened {
             path: PathBuf::new(),
             on_disk: false,
             editor,
+            picture: None,
         }
     }
 }
 
-/// Opens a viewer for `subject` over the area of `near`. Fails with a readable
-/// message when the file cannot be opened.
-pub fn open(subject: Subject, near: HWND) -> Result<(), String> {
+/// Opens a viewer for `subject` over the area of `near`; from a picture it goes
+/// on to the `others`, in this order. Fails with a readable message when the
+/// file cannot be opened.
+pub fn open(subject: Subject, others: Vec<PathBuf>, near: HWND) -> Result<(), String> {
     let path = match &subject {
         Subject::File(path) | Subject::Member(path, _) | Subject::Read(path, _) => path.clone(),
     };
     let failed = |error: String| cannot_view(&path, &error);
     let opened = Opened::new(subject).map_err(|error| failed(error.to_string()))?;
-    crate::editor::open_viewer(opened, near).map_err(failed)
+    crate::editor::open_viewer(opened, others, near).map_err(failed)
 }
 
 fn cannot_view(path: &Path, error: &str) -> String {

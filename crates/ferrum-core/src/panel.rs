@@ -17,6 +17,7 @@ use crate::device;
 use crate::entry::Entry;
 use crate::mask::{Filter, Mask};
 use crate::metrics;
+use crate::picture;
 use crate::rename;
 use crate::sort::{Sort, SortKey};
 
@@ -1267,6 +1268,18 @@ impl Panel {
             Some(Row::Entry { entry, .. }) if !entry.is_dir() => Some(location.join(entry.path())),
             _ => None,
         }
+    }
+
+    /// The pictures in it, in their order, by their names.
+    pub fn pictures(&self) -> Vec<PathBuf> {
+        let Some(location) = &self.location else {
+            return Vec::new();
+        };
+        let entries = self.order.iter().map(|&at| &self.entries[at as usize]);
+        entries
+            .filter(|entry| !entry.is_dir() && picture::is_named(Path::new(entry.name())))
+            .map(|entry| location.join(entry.path()))
+            .collect()
     }
 
     /// What Enter does on the cursor row.

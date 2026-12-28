@@ -988,7 +988,7 @@ impl Finder {
             return;
         }
         let opened = if view {
-            viewer::open(viewer::Subject::File(path), self.hwnd)
+            viewer::open(viewer::Subject::File(path), Vec::new(), self.hwnd)
         } else {
             crate::editor::open(&path, self.hwnd)
         };

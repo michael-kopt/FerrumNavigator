@@ -9,6 +9,7 @@ A keyboard-driven file manager with two panels for Windows 11 (x64), written in 
 - Copy, move and rename with a preview of conflicts before anything is written
 - ZIP, TAR and 7z archives as folders; packs ZIP, 7z, TAR, TGZ and GZ; RAR with the command-line programs `UnRAR.exe` (free, unpacks) and `Rar.exe` (trial, packs), which are not included, also for archives with a password
 - Files on Android phones, tablets and cameras, connected by USB or linked with Phone Link
+- Pictures in the viewer and the quick view, also HEIC, WebP, AVIF and RAW, as far as Windows has the decoders
 - Multi-rename with undo, branch view, tabs, quick filter and file search
 - Compare panels, and synchronize folders one way or both ways
 - Quick with 100,000 files in a folder

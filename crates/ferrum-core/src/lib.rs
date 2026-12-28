@@ -27,6 +27,7 @@ pub mod pack;
 mod pack_new;
 mod packed;
 pub mod panel;
+pub mod picture;
 pub mod plan;
 pub mod rar;
 mod rar_key;

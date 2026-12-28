@@ -84,6 +84,7 @@ numbers! {
     same_time_seconds = 2, 0..=3600, "A copy may be this much older or newer than its source, in seconds";
     new_folders_most = 1000, 1..=100000, "Folders made at once with F7";
     preview_rows = 2000, 1..=1000000, "Multi-rename: more files than this are previewed after a pause";
+    picture_mb = 1024, 64..=16000, "Viewer: most memory for one picture; a larger one is shown less sharp, in MB";
     tab_width = 8, 1..=32, "Viewer: width of a tab character";
     update_hours = 24, 1..=8760, "Pause between looking for new versions, in hours";
 }
