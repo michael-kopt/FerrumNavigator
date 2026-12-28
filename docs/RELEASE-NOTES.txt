@@ -1,6 +1,6 @@
 FERRUM NAVIGATOR - RELEASE NOTES
 
-NEXT VERSION
+VERSION 1.4
 
 Phones, tablets and cameras
   - Connected devices are at the end of the drive menu (Alt+F1, Alt+F2). An

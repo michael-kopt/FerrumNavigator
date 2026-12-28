@@ -22,7 +22,7 @@ The program is not signed, so Windows may warn at the first start, and Smart App
 From version 1.1.0 on, the [GitHub CLI](https://cli.github.com) can also show that a ZIP was built by this repository's pipeline:
 
 ```powershell
-gh attestation verify fn-1.3.0-windows-x64.zip --repo michael-kopt/FerrumNavigator
+gh attestation verify fn-1.4.0-windows-x64.zip --repo michael-kopt/FerrumNavigator
 ```
 
 ## Main keys
