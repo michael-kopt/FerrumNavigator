@@ -3,7 +3,8 @@
 //! job: the user is told what state things are in, and decides.
 //!
 //! One text file per job, `<tag>.job`: a header, then a line when a step
-//! begins (`>`), and one when it was done (`+`) or left undone (`-`). Lines
+//! begins (`>`), and one when it was done (`+`) or left undone (`-`), each
+//! with the number of the step, as several can be under way. Lines
 //! go to the system as they are written, so they survive a crash of the
 //! program; only the header is also flushed to the disk, so after a power
 //! failure the last lines may be missing.
@@ -139,8 +140,8 @@ impl Journal {
         ))
     }
 
-    pub fn end(&mut self, done: bool) -> io::Result<()> {
-        self.line(if done { "+\n" } else { "-\n" })
+    pub fn end(&mut self, index: usize, done: bool) -> io::Result<()> {
+        self.line(&format!("{} {index:x}\n", if done { '+' } else { '-' }))
     }
 
     fn line(&mut self, text: &str) -> io::Result<()> {
@@ -174,7 +175,8 @@ pub struct Interrupted {
     pub header: Option<Header>,
     pub done: usize,
     pub undone: usize,
-    pub current: Option<Current>,
+    /// Several, when it copied several files at a time.
+    pub current: Vec<Current>,
     /// Unfinished copies of this job that are still there.
     pub temporary: Vec<PathBuf>,
     /// The finished steps of a multi-rename.
@@ -214,21 +216,26 @@ fn read(path: PathBuf) -> io::Result<Interrupted> {
     let text = String::from_utf8_lossy(&bytes);
     let mut lines = text.lines();
     let header = parse_header(&mut lines);
-    let (mut done, mut undone, mut current, mut last) = (0, 0, None, None);
+    let (mut done, mut undone, mut last) = (0, 0, None);
+    let mut open: Vec<(&str, Current)> = Vec::new();
     let mut renames = Vec::new();
     for line in lines {
         match line.split_at_checked(1) {
-            Some(("+", _)) => {
-                done += 1;
-                renames.extend(current.take().filter(|c: &Current| c.kind == "rename"));
-            }
-            Some(("-", _)) => {
-                undone += 1;
-                current = None;
+            Some((sign @ ("+" | "-"), index)) => {
+                // Records of older versions have no number here.
+                let is_it = |(step, _): &(&str, Current)| *step == index.trim();
+                let at = open.iter().position(is_it).or(open.len().checked_sub(1));
+                let step = at.map(|at| open.remove(at).1);
+                if sign == "+" {
+                    done += 1;
+                    renames.extend(step.filter(|step| step.kind == "rename"));
+                } else {
+                    undone += 1;
+                }
             }
             Some((">", rest)) => {
                 let fields: Vec<&str> = rest.split('\t').collect();
-                if let [_, kind, source, target, ref more @ ..] = fields[..] {
+                if let [index, kind, source, target, ref more @ ..] = fields[..] {
                     let step = Current {
                         kind: kind.to_owned(),
                         source: source.into(),
@@ -236,7 +243,7 @@ fn read(path: PathBuf) -> io::Result<Interrupted> {
                         known: more.first().and_then(|text| Known::parse(text)),
                     };
                     last = step.target.parent().map(Path::to_path_buf);
-                    current = Some(step);
+                    open.push((index.trim(), step));
                 }
             }
             _ => {}
@@ -249,7 +256,12 @@ fn read(path: PathBuf) -> io::Result<Interrupted> {
         && header.task != Task::Rename
     {
         let mut folders = vec![header.to.clone()];
-        folders.extend(last.filter(|folder| *folder != header.to));
+        let places = open.iter().filter_map(|(_, step)| step.target.parent());
+        for folder in places.map(Path::to_path_buf).chain(last) {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
         for folder in folders {
             if crate::device::is_on(&folder) {
                 continue;
@@ -269,7 +281,7 @@ fn read(path: PathBuf) -> io::Result<Interrupted> {
         header,
         done,
         undone,
-        current,
+        current: open.into_iter().map(|(_, step)| step).collect(),
         temporary,
         renames,
     })
@@ -336,7 +348,7 @@ impl Interrupted {
                 );
             }
             Task::Rename => {
-                let open = self.current.as_ref().filter(|c| c.kind == "rename");
+                let open = self.current.iter().find(|c| c.kind == "rename");
                 return Self::rename_text(renamed, open, header, &when);
             }
         };
@@ -355,7 +367,7 @@ impl Interrupted {
         if self.undone > 0 {
             text.push_str(&format!(" ({} failed or were skipped)", self.undone));
         }
-        if let Some(current) = &self.current {
+        for current in &self.current {
             text.push_str("\n\n");
             text.push_str(&self.describe(current));
         }
@@ -475,6 +487,10 @@ impl Interrupted {
                     target.shown()
                 )
             }
+            "recycle" if crate::device::is_on(target) => format!(
+                "This was being deleted there. Look what is left of it:\n{}",
+                target.shown()
+            ),
             "recycle" => format!(
                 "This was being moved to the Recycle Bin, and is {}:\n{}",
                 if there(target) {
@@ -634,7 +650,7 @@ mod tests {
         let mut journal = Journal::create(&record, "ab-1", 3).unwrap();
         fs::write(t.0.join("src").join("b"), "b").unwrap();
         journal.begin(0, &t.copy("a")).unwrap();
-        journal.end(true).unwrap();
+        journal.end(0, true).unwrap();
         journal.begin(1, &t.copy("b")).unwrap();
         let ours = t.0.join("dst").join(staged_name("ab-1", 1));
         let others = ["~fn-ab-12-1.tmp", "~fn-ab-1-zz.tmp", "~fn-ab-1-1.tmp.txt"];
@@ -665,6 +681,36 @@ mod tests {
         }
         assert!(interrupted(&record.dir).is_empty());
         assert!(t.0.join("src").join("b").exists());
+    }
+
+    #[test]
+    fn several_files_can_be_open() {
+        let t = Temp::new("several");
+        let record = t.record();
+        let mut journal = Journal::create(&record, "ab-1", 9).unwrap();
+        for (index, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            fs::write(t.0.join("src").join(name), name).unwrap();
+            journal.begin(index, &t.copy(name)).unwrap();
+        }
+        journal.end(2, true).unwrap();
+        journal.end(0, false).unwrap();
+        drop(journal);
+        let job = interrupted(&record.dir).remove(0);
+        assert_eq!((job.done, job.undone), (1, 1));
+        let names: Vec<_> = job.current.iter().map(|c| c.target.file_name()).collect();
+        assert_eq!(names, [Some("b".as_ref()), Some("d".as_ref())]);
+        let text = job.text(&[], when);
+        assert!(!text.contains(&t.0.join("src").join("c").display().to_string()));
+        // As written by earlier versions.
+        let mut journal = Journal::create(&record, "ab-2", 9).unwrap();
+        journal.begin(0, &t.copy("a")).unwrap();
+        journal.line("+\n").unwrap();
+        journal.begin(1, &t.copy("b")).unwrap();
+        drop(journal);
+        drop(job);
+        let jobs = interrupted(&record.dir);
+        let old = jobs.iter().find(|j| j.undone == 0).unwrap();
+        assert_eq!((old.done, old.current.len()), (1, 1));
     }
 
     #[test]

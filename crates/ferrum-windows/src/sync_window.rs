@@ -1812,8 +1812,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// Many files at a time to a server and, moved, back.
+    fn many_at_once(name: &str, there: &Path) {
+        use crate::copy_ops::tests::run_job;
+        use ferrum_core::plan::Operation;
+        let here = Here::new(&format!("{name}-many"));
+        let text = |number: usize| format!("{number} ").repeat(number * 50);
+        for number in 0..90 {
+            here.put(&format!("many/{}/{number}", number % 9), &text(number), 0);
+        }
+        fs::create_dir(here.0.join("back")).unwrap();
+        let names = ["many".into()];
+        let run = |operation, from: &Path, to: &Path| {
+            let started = Instant::now();
+            let what = (from, &names[..], to);
+            let report = run_job(operation, what, true, Options::default(), Answer::Stop);
+            let failed = (
+                &report.failed,
+                &report.kept,
+                &report.leftovers,
+                report.not_run,
+            );
+            assert_eq!(failed, (&vec![], &vec![], &vec![], 0), "{name}");
+            assert_eq!(report.done.files, 90);
+            started.elapsed()
+        };
+        let mut took = Vec::new();
+        for at_once in [1, 3] {
+            let mut tuning = ferrum_core::tuning::get().clone();
+            tuning.numbers.files_at_once = at_once;
+            ferrum_core::tuning::set(&tuning);
+            let up = run(Operation::Copy, &here.0.join("here"), there);
+            let down = run(Operation::Move, there, &here.0.join("back"));
+            assert!(!device::exists(&there.join("many")));
+            for number in 0..90 {
+                let path = here.0.join(format!("back/many/{}/{number}", number % 9));
+                assert_eq!(fs::read_to_string(path).unwrap(), text(number));
+            }
+            fs::remove_dir_all(here.0.join("back/many")).unwrap();
+            took.push((up, down));
+        }
+        println!(
+            "{name}: 90 files up and down {:?}, three at a time {:?}",
+            took[0], took[1]
+        );
+    }
+
     /// With a folder of a real server that is empty, and is so afterwards.
     pub(crate) fn with_a_real_server(name: &str, there: &Path) {
+        many_at_once(name, there);
         let started = Instant::now();
         let here = Here::new(name);
         here.put("top.txt", "top", 0);

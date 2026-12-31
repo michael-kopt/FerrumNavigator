@@ -79,6 +79,8 @@ const ID_COMPARE: u16 = 403;
 const ID_PROFILE: u16 = 406;
 const ID_PORTABLE: u16 = 407;
 const ID_FILE: u16 = 408;
+const ID_FILES_AT_ONCE: u16 = 412;
+const ID_TRANSFERS_AT_ONCE: u16 = 414;
 
 const COLORS: u16 = 500;
 const ID_RULES: u16 = 501;
@@ -716,6 +718,27 @@ fn build_general(dialog: HWND, settings: &Settings, place: &Place) {
     let text = "Shortcuts, the colors of the themes and much more are set in that file: \
                 Options > Edit fn.ini, then Reload fn.ini.";
     label(dialog, ID_FILE + 1, text, [LEFT, 114, WIDTH, 18]);
+
+    let numbers = &settings.tuning.numbers;
+    let place = [LEFT, 140, WIDTH, 48];
+    group(dialog, ID_FILES_AT_ONCE - 2, "From and to servers", place);
+    for (id, text, value, y) in [
+        (
+            ID_FILES_AT_ONCE,
+            "&Files copied at the same time (1 to 8):",
+            numbers.files_at_once,
+            153,
+        ),
+        (
+            ID_TRANSFERS_AT_ONCE,
+            "&Queued transfers at the same time (1 to 8):",
+            numbers.transfers_at_once,
+            170,
+        ),
+    ] {
+        label(dialog, id - 1, text, [LEFT + 10, y + 2, 160, 9]);
+        number(dialog, id, value, [LEFT + 175, y, 24, 14]);
+    }
 }
 
 fn show_place(dialog: HWND, place: &Place) {
@@ -795,6 +818,14 @@ fn read(dialog: HWND, before: &Settings) -> Settings {
     // An empty field changes nothing.
     let number = |id, old: u64| text(id).parse().unwrap_or(old);
     let theme = (0u16..).zip(THEMES).find(|(index, _)| is(ID_THEME + index));
+    let mut tuning = before.tuning.clone();
+    let numbers = &mut tuning.numbers;
+    for (id, value) in [
+        (ID_FILES_AT_ONCE, &mut numbers.files_at_once),
+        (ID_TRANSFERS_AT_ONCE, &mut numbers.transfers_at_once),
+    ] {
+        *value = number(id, *value).clamp(1, 8);
+    }
     Settings {
         theme: theme.map_or(before.theme, |(_, theme)| theme),
         font: font(
@@ -817,6 +848,7 @@ fn read(dialog: HWND, before: &Settings) -> Settings {
         unpack_ask_files: number(ID_ASK_FILES, before.unpack_ask_files),
         update_check: is(ID_UPDATES),
         compare_seconds: number(ID_COMPARE, before.compare_seconds),
+        tuning,
         ..before.clone()
     }
 }

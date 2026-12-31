@@ -73,10 +73,11 @@ Fill 305 ''; Fill 314 "$fx\files"; Start-Sleep -Milliseconds 400; $wrong = [W]::
 if ($WinRar) { Fill 314 $WinRar; Start-Sleep -Milliseconds 400; Check 'Rar alone does for both' ([W]::Text((Field 316)) -match '^Found' -and [W]::Text((Field 307)) -match 'Not needed') "unrar='$([W]::Text((Field 307)))' rar='$([W]::Text((Field 316)))'"
     Fill 305 $WinRar; Start-Sleep -Milliseconds 400; Check 'UnRAR is found' ([W]::Text((Field 307)) -match '^Found') "text='$([W]::Text((Field 307)))'" } else { Fill 314 '' }
 Fill 302 'my editor.exe'; Fill 309 '7'; Fill 311 ''; Picture (Settings) 'programs-dark'
-Page 0; Fill 403 '5'; Picture (Settings) 'general-dark'
+Page 0; Fill 403 '5'; Check 'how many at a time is there' ([W]::Text((Field 412)) -eq '3' -and [W]::Text((Field 414)) -eq '2') "files=$([W]::Text((Field 412))) transfers=$([W]::Text((Field 414)))"; Fill 412 '5'; Fill 414 '99'; Picture (Settings) 'general-dark'
 Check 'the place of the file is shown' ((Is 406) -and -not (Is 407) -and [W]::Text((Field 408)) -eq $ini) "file='$([W]::Text((Field 408)))'"
 Push 1
 Check 'OK closes and saves' ((Settings) -eq [IntPtr]::Zero -and (Ini) -match 'editor=my editor\.exe' -and (Ini) -match 'unpack_ask_gb=7' -and (Ini) -match 'compare_seconds=5' -and ((Ini) -match "(?m)^unrar=$([regex]::Escape($WinRar))\r?\nrar=$([regex]::Escape($WinRar))\r?$")) (Ini)
+Check 'the numbers at a time are saved, in their range' ((Ini) -match '(?m)^files_at_once=5\r?$' -and (Ini) -match '(?m)^transfers_at_once=8\r?$') (Ini)
 Check 'an empty number changes nothing' ((Ini) -match 'unpack_ask_files=100000') (Ini)
 Check 'the panel has the focus again' ([W]::Focus($main) -eq $listL) "focus=$([W]::Focus($main))"
 $dark = BarLight

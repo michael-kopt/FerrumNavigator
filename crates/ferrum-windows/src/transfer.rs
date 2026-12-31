@@ -33,6 +33,7 @@ use ferrum_core::job::{Answer, Failure, FileOps, Job, Keep, Options, Progress, R
 use ferrum_core::journal::{self, Interrupted, Record};
 use ferrum_core::mask::Mask;
 use ferrum_core::pack::{self, Packing};
+use ferrum_core::parallel::{self, Queued, Work};
 use ferrum_core::plan::{
     self, Choice, Conflict, Destination, Links, NodeKind, Operation, Overwrite, Plan, PlanError,
     Planner, Reason, Refusal, Request, Steps, Unpack,
@@ -654,19 +655,28 @@ pub fn cancel_all() {
     each(Transfer::stop);
 }
 
-/// Starts the first waiting transfer when those before it have ended.
+/// Starts the waiting transfers whose turn it is.
 fn start_next() {
     let open = OPEN.with_borrow(Clone::clone);
+    let (mut transfers, mut queue) = (Vec::new(), Vec::new());
     for transfer in open.into_iter().filter_map(transfer_of) {
-        let turn = match &*transfer.phase.borrow() {
+        let waiting = match &*transfer.phase.borrow() {
             Phase::Ask | Phase::Report => continue,
             Phase::Waiting => true,
             Phase::Working | Phase::Review(_) | Phase::Running(_) => false,
         };
-        if turn {
-            transfer.start_waiting();
-        }
+        transfers.push(transfer);
+        queue.push(Queued {
+            work: transfer.touches(),
+            waiting,
+        });
+    }
+    if !queue.iter().any(|one| one.waiting) {
         return;
+    }
+    let at_once = tuning::numbers().transfers_at_once as usize;
+    for index in parallel::next(&queue, at_once) {
+        transfers[index].start_waiting();
     }
 }
 
@@ -1714,6 +1724,31 @@ impl Transfer {
         }
     }
 
+    /// What this one reads and changes.
+    fn touches(&self) -> Work {
+        let folder = &self.sources.folder;
+        let target = self.target.borrow().clone();
+        let request = self.request.borrow();
+        let archive = self.into.borrow().clone();
+        let names = &self.sources.names;
+        let mut targets = match request.as_ref().map(|r| &r.destination) {
+            _ if self.sync || self.deletes.get() => vec![folder.clone(), target.clone()],
+            _ if archive.is_some() => archive.into_iter().collect(),
+            Some(Destination::As(path)) => vec![path.clone()],
+            // What is inside of an archive is not known yet.
+            _ if self.sources.unpacking.is_some() => vec![target.clone()],
+            _ => names.iter().map(|name| target.join(name)).collect(),
+        };
+        targets.dedup();
+        Work {
+            sources: names.iter().map(|name| folder.join(name)).collect(),
+            targets,
+            moves: self.sources.operation == Operation::Move
+                || self.sources.packs() && self.pack.get().1,
+            afar: device::is_server(folder) || device::is_server(&target),
+        }
+    }
+
     /// Waits for its turn. Nothing on the disk is looked at before.
     fn wait(&self, request: Request) {
         self.adopt(&request);
@@ -2288,6 +2323,9 @@ impl Transfer {
                 true => " through this computer",
                 false => " on the server",
             });
+        }
+        if progress.at_once > 1 {
+            headline.push_str(&format!(", {} files at a time", progress.at_once));
         }
         if paused {
             headline.push_str(": paused");

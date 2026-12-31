@@ -11,6 +11,11 @@ Servers and containers
     listed and left alone.
   - WebDAV servers often give a file the date of its arrival. Files that were
     synchronized are known to be the same all the same.
+  - Several files are copied at the same time from and to servers, which makes
+    many small ones arrive sooner. Two transfers of the queue run side by
+    side when they use servers, unless one needs what the other brings. How many
+    at a time: Options > Settings > General. Copies between disks go one after
+    the other as before.
   - Compare by contents works between a panel here and one on a server.
 
 VERSION 1.6

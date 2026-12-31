@@ -28,6 +28,7 @@ pub mod pack;
 mod pack_new;
 mod packed;
 pub mod panel;
+pub mod parallel;
 pub mod picture;
 pub mod plan;
 pub mod rar;

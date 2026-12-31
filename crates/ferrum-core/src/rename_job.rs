@@ -443,7 +443,7 @@ impl Runner<'_> {
             return Err("The connection was lost. It has its old name or the new one".to_owned());
         }
         if let Some(journal) = &mut self.journal {
-            let _ = journal.end(result.is_ok());
+            let _ = journal.end(self.step - 1, result.is_ok());
         }
         if result.is_ok() && !back {
             self.done.fetch_add(1, Ordering::Relaxed);
@@ -946,7 +946,7 @@ mod tests {
         let step = |from: &str, to: &str| (home.join(from), home.join(to));
         let (from, to) = step("a", "b");
         journal.begin_rename(0, &from, &to, None).unwrap();
-        journal.end(true).unwrap();
+        journal.end(0, true).unwrap();
         let (from, to) = step("c", "d");
         journal.begin_rename(1, &from, &to, None).unwrap();
         drop(journal);

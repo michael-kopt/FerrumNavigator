@@ -12,13 +12,17 @@
 //!    (such as extra data streams on a FAT drive). The next file is copied
 //!    while the disk is still busy with this one.
 //!
+//! Where the operations allow it, as with servers, several files are under
+//! way at a time, each on a thread of its own. Everything else, including the
+//! questions and the report, stays with the job's thread.
+//!
 //! A step that fails asks what to do through [`Job::question`]: retry, skip
 //! or stop. Steps that depend on a folder that could not be made are left
 //! out. Cancelling ends the current file's copy and removes its temporary
 //! file; what was completed stays.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::ops::ControlFlow;
@@ -34,6 +38,7 @@ use crate::device::Shown;
 use crate::entry::Entry;
 use crate::journal::{self, Journal, Record};
 use crate::loader::{Enumerator, Waker};
+use crate::parallel::Seat;
 use crate::plan::{Inside, NodeKind, Stamp, Step, Steps, Totals, kind_of};
 use crate::tuning;
 
@@ -95,6 +100,12 @@ pub trait FileOps: Enumerator {
     /// the first is run. Folders still come before their contents.
     fn arrange(&self, steps: &mut Vec<Step>) {
         let _ = steps;
+    }
+
+    /// How many of these files may be copied at a time.
+    fn at_once(&self, steps: &[Step]) -> usize {
+        let _ = steps;
+        1
     }
 
     /// The file's stamp when it is in an archive or on a device, where the
@@ -455,13 +466,18 @@ pub struct Progress {
     pub current: PathBuf,
     /// Where that goes; empty when it goes nowhere.
     pub target: PathBuf,
+    /// Of all files that are being copied now.
     pub current_bytes: u64,
     pub current_size: u64,
+    /// How many files are being copied now, if it is more than one.
+    pub at_once: usize,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct State {
     pub progress: Progress,
+    /// The bytes of each of them, by step.
+    flying: Vec<(usize, u64)>,
     question: Option<Failure>,
     answer: Option<Answer>,
     report: Option<Report>,
@@ -481,6 +497,16 @@ pub(crate) struct Shared {
 impl Shared {
     pub fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Notes how far the file of step `index` is.
+    fn fly(&self, index: usize, bytes: u64) {
+        let mut state = self.lock();
+        match state.flying.iter_mut().find(|(step, _)| *step == index) {
+            Some((_, now)) => *now = bytes,
+            None => return state.progress.current_bytes = bytes,
+        }
+        state.progress.current_bytes = state.flying.iter().map(|(_, bytes)| bytes).sum();
     }
 
     /// Whether to stop. Work asks this between any two pieces, so a paused
@@ -703,6 +729,13 @@ impl<'a> Runner<'a> {
     }
 
     fn run(mut self, steps: &[Step], record: Option<&Record>) -> Report {
+        // The names of one file have to be copied one after the other.
+        if !self.options.keep.hard_links {
+            let at_once = self.ops.at_once(steps);
+            if at_once > 1 {
+                return self.run_several(steps, record, at_once);
+            }
+        }
         let moves =
             |step: &Step| matches!(step, Step::CopyFile { remove_source, .. } if *remove_source);
         if !steps.iter().any(moves) {
@@ -779,12 +812,9 @@ impl<'a> Runner<'a> {
                 target: target.to_path_buf(),
                 current_bytes: 0,
                 current_size: size,
+                at_once: 0,
             };
-            if let Step::FinishFolder { source, .. } = step {
-                let next = steps.get(index + 1);
-                self.moving =
-                    matches!(next, Some(Step::RemoveFolder { source: gone }) if gone == source);
-            }
+            self.look_ahead(steps, index);
             if self.shared.cancelled() || !self.run_recorded(index, step) {
                 self.report.cancelled = true;
                 self.report.not_run += steps.len() - index;
@@ -805,6 +835,15 @@ impl<'a> Runner<'a> {
             journal.close();
         }
         self.report
+    }
+
+    /// Whether a folder about to be finished goes away.
+    fn look_ahead(&mut self, steps: &[Step], index: usize) {
+        if let Step::FinishFolder { source, .. } = &steps[index] {
+            let next = steps.get(index + 1);
+            self.moving =
+                matches!(next, Some(Step::RemoveFolder { source: gone }) if gone == source);
+        }
     }
 
     /// Whether the step depends on a folder that could not be made.
@@ -839,7 +878,7 @@ impl<'a> Runner<'a> {
         let go_on = self.run_step(index, step);
         let done = go_on && before == self.report.failed.len() + self.report.not_run;
         if let Some(journal) = &mut self.journal {
-            let _ = journal.end(done);
+            let _ = journal.end(index, done);
         }
         go_on
     }
@@ -852,16 +891,27 @@ impl<'a> Runner<'a> {
             return true;
         }
         loop {
-            let error = match self.execute(index, step) {
-                Ok(()) => return true,
-                Err(Halt::Cancelled) => return false,
-                // Stopped meanwhile: no news, and no question.
-                Err(Halt::Failed(_)) if self.shared.cancel.load(Ordering::Relaxed) => {
-                    self.drop_part();
-                    return false;
-                }
-                Err(Halt::Failed(error)) => error,
-            };
+            let result = self.execute(index, step);
+            if let ControlFlow::Break(go_on) = self.settle_step(step, result) {
+                return go_on;
+            }
+        }
+    }
+
+    /// Deals with how a step ended. Goes on when it shall be tried again;
+    /// otherwise whether the job goes on.
+    fn settle_step(&mut self, step: &Step, result: Result<(), Halt>) -> ControlFlow<bool> {
+        let error = match result {
+            Ok(()) => return ControlFlow::Break(true),
+            Err(Halt::Cancelled) => return ControlFlow::Break(false),
+            // Stopped meanwhile: no news, and no question.
+            Err(Halt::Failed(_)) if self.shared.cancel.load(Ordering::Relaxed) => {
+                self.drop_part();
+                return ControlFlow::Break(false);
+            }
+            Err(Halt::Failed(error)) => error,
+        };
+        {
             let (source, target) = match step {
                 Step::MakeFolder { source, target } => (source.clone(), target),
                 Step::CopyFile { source, target, .. }
@@ -885,7 +935,7 @@ impl<'a> Runner<'a> {
                 Answer::Skip | Answer::SkipAll => {
                     self.report.failed.push(failure);
                     self.unmade(step);
-                    return true;
+                    return ControlFlow::Break(true);
                 }
                 Answer::Stop => {
                     // Counted as failed, not as "not run", so step on.
@@ -893,9 +943,188 @@ impl<'a> Runner<'a> {
                     self.unmade(step);
                     self.shared.cancel.store(true, Ordering::Relaxed);
                     self.report.cancelled = true;
-                    return true;
+                    return ControlFlow::Break(true);
                 }
             }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Runs the steps with up to `at_once` files under way. Folders are made
+    /// meanwhile; one is finished when all steps before that are done. What
+    /// is neither waits for the files.
+    fn run_several(mut self, steps: &[Step], record: Option<&Record>, at_once: usize) -> Report {
+        self.journal = record.and_then(|r| Journal::create(r, &self.tag, steps.len()).ok());
+        let started = Instant::now();
+        let mut done = 0;
+        thread::scope(|scope| {
+            let (tell, landed) = mpsc::channel::<Landed>();
+            let mut flying: Vec<usize> = Vec::new();
+            let mut later: VecDeque<usize> = VecDeque::new();
+            // `None` starts nothing more, but lands what is under way.
+            let mut next = Some(0);
+            loop {
+                if self.shared.cancelled() {
+                    next = None;
+                    later.clear();
+                }
+                // Folders whose contents are done.
+                while let Some(&index) = later.front()
+                    && flying.iter().all(|&other| other > index)
+                {
+                    later.pop_front();
+                    self.look_ahead(steps, index);
+                    self.shared.lock().progress.current = steps[index].paths().0.to_path_buf();
+                    if !self.run_recorded(index, &steps[index]) {
+                        next = None;
+                        later.clear();
+                        break;
+                    }
+                    done += 1;
+                    self.count(&steps[index], done);
+                }
+                let mut seat = None;
+                let index = next.filter(|&index| match steps.get(index) {
+                    None => false,
+                    Some(Step::MakeFolder { .. }) => true,
+                    Some(Step::FinishFolder { .. } | Step::RemoveFolder { .. }) => true,
+                    Some(step @ Step::CopyFile { .. }) => {
+                        self.blocked(step)
+                            || flying.is_empty()
+                            || flying.len() < at_once && {
+                                seat = Seat::take(at_once);
+                                seat.is_some()
+                            }
+                    }
+                    Some(_) => flying.is_empty() && later.is_empty(),
+                });
+                if let Some(index) = index {
+                    next = Some(index + 1);
+                    let step = &steps[index];
+                    match step {
+                        Step::FinishFolder { .. } | Step::RemoveFolder { .. } => {
+                            later.push_back(index);
+                        }
+                        Step::CopyFile { .. } if !self.blocked(step) => {
+                            if let Some(journal) = &mut self.journal {
+                                let _ = journal.begin(index, step);
+                            }
+                            flying.push(index);
+                            self.take_off(step, index);
+                            let child = self.child(None);
+                            launch(scope, child, index, step, seat, tell.clone());
+                        }
+                        _ => {
+                            let (current, target, _) = step.paths();
+                            {
+                                let progress = &mut self.shared.lock().progress;
+                                progress.current = current.to_path_buf();
+                                progress.target = target.to_path_buf();
+                            }
+                            if self.run_recorded(index, step) {
+                                done += 1;
+                                self.count(step, done);
+                            } else {
+                                next = None;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if flying.is_empty() {
+                    if later.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                let Ok(land) = landed.recv() else {
+                    break;
+                };
+                let step = &steps[land.index];
+                self.part = land.part;
+                self.add(land.report);
+                match self.settle_step(step, land.result) {
+                    ControlFlow::Continue(()) => {
+                        let part = self.part.take();
+                        let child = self.child(part);
+                        launch(scope, child, land.index, step, land.seat, tell.clone());
+                    }
+                    ControlFlow::Break(go_on) => {
+                        flying.retain(|&index| index != land.index);
+                        self.land(land.index);
+                        if let Some(journal) = &mut self.journal {
+                            let _ = journal.end(land.index, land.succeeded);
+                        }
+                        if go_on {
+                            done += 1;
+                            self.count(step, done);
+                        } else {
+                            next = None;
+                            later.clear();
+                        }
+                    }
+                }
+            }
+        });
+        if done < steps.len() {
+            self.report.cancelled = true;
+            self.report.not_run += steps.len() - done;
+        }
+        self.report.elapsed = started.elapsed();
+        if let Some(journal) = self.journal.take() {
+            journal.close();
+        }
+        self.report
+    }
+
+    /// The same for one file of this job, on another thread.
+    fn child(&self, part: Option<PathBuf>) -> Runner<'a> {
+        Runner {
+            tag: self.tag.clone(),
+            part,
+            ..Runner::new(self.ops, self.options, self.shared, self.waker)
+        }
+    }
+
+    /// Adds what a child did.
+    fn add(&mut self, more: Report) {
+        let done = &mut self.report.done;
+        done.files += more.done.files;
+        done.bytes = done.bytes.saturating_add(more.done.bytes);
+        self.report.kept.extend(more.kept);
+        self.report.lost.extend(more.lost);
+        self.report.leftovers.extend(more.leftovers);
+    }
+
+    /// Shows that a file is being copied.
+    fn take_off(&self, step: &Step, index: usize) {
+        let (current, target, size) = step.paths();
+        let mut state = self.shared.lock();
+        state.flying.push((index, 0));
+        let progress = &mut state.progress;
+        progress.current = current.to_path_buf();
+        progress.target = target.to_path_buf();
+        progress.current_size += size;
+        progress.at_once += 1;
+    }
+
+    fn land(&self, index: usize) {
+        let mut state = self.shared.lock();
+        state.flying.retain(|(step, _)| *step != index);
+        state.progress.current_bytes = state.flying.iter().map(|(_, bytes)| bytes).sum();
+        state.progress.at_once = state.flying.len();
+    }
+
+    /// Counts a step that was dealt with.
+    fn count(&self, step: &Step, done: usize) {
+        let size = step.paths().2;
+        let mut state = self.shared.lock();
+        let progress = &mut state.progress;
+        progress.steps = done;
+        progress.items += step.items();
+        progress.bytes = progress.bytes.saturating_add(size);
+        if matches!(step, Step::CopyFile { .. }) {
+            progress.current_size = progress.current_size.saturating_sub(size);
         }
     }
 
@@ -1308,7 +1537,14 @@ impl<'a> Runner<'a> {
         let written = remove_source && self.options.keep.permissions;
         self.moving = remove_source;
         let result = self
-            .stage(source, &staged, before, written, other.as_deref(), &copied)
+            .stage(
+                index,
+                (source, &staged),
+                before,
+                written,
+                other.as_deref(),
+                &copied,
+            )
             .and_then(|mut losses| {
                 if in_place {
                     return Ok(losses);
@@ -1389,8 +1625,8 @@ impl<'a> Runner<'a> {
     /// copy of another name of the same file: a link to it will do.
     fn stage(
         &self,
-        source: &Path,
-        staged: &Path,
+        index: usize,
+        (source, staged): (&Path, &Path),
         before: Stamp,
         durable: bool,
         other: Option<&Path>,
@@ -1411,7 +1647,7 @@ impl<'a> Runner<'a> {
             // What is only moved to another disk of a server stays the same.
             keep.permissions |= self.moving && device::is_server(source);
             let mut progress = |bytes: u64| {
-                self.shared.lock().progress.current_bytes = bytes.min(before.size);
+                self.shared.fly(index, bytes.min(before.size));
                 !self.shared.cancelled()
             };
             let result = self
@@ -1479,6 +1715,37 @@ impl<'a> Runner<'a> {
             }
         }
     }
+}
+
+/// How the copy of a file on a thread of its own ended.
+struct Landed {
+    index: usize,
+    result: Result<(), Halt>,
+    succeeded: bool,
+    report: Report,
+    part: Option<PathBuf>,
+    seat: Option<Seat>,
+}
+
+fn launch<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    mut child: Runner<'scope>,
+    index: usize,
+    step: &'scope Step,
+    seat: Option<Seat>,
+    tell: mpsc::Sender<Landed>,
+) {
+    scope.spawn(move || {
+        let result = child.execute(index, step);
+        let _ = tell.send(Landed {
+            index,
+            succeeded: result.is_ok(),
+            result,
+            report: child.report,
+            part: child.part,
+            seat,
+        });
+    });
 }
 
 /// Reads the item itself rather than its folder's listing.
@@ -1566,6 +1833,7 @@ pub(crate) mod tests {
     pub(crate) struct Ops {
         hook: Hook,
         lose: bool,
+        at_once: usize,
     }
 
     impl Enumerator for Ops {
@@ -1582,6 +1850,9 @@ pub(crate) mod tests {
     }
 
     impl FileOps for Ops {
+        fn at_once(&self, _steps: &[Step]) -> usize {
+            self.at_once
+        }
         fn copy_file(
             &self,
             source: &Path,
@@ -1645,10 +1916,11 @@ pub(crate) mod tests {
         fn finish_folder(
             &self,
             _source: &Path,
-            _target: &Path,
+            target: &Path,
             _modified: Option<SystemTime>,
             _keep: Keep,
         ) -> io::Result<Losses> {
+            (self.hook)("finish", target)?;
             Ok(Losses::default())
         }
         fn remove_file(&self, path: &Path) -> io::Result<()> {
@@ -1736,6 +2008,8 @@ pub(crate) mod tests {
         Ops {
             hook: Box::new(hook),
             lose: false,
+            // To run all of these tests with several files at a time.
+            at_once: std::env::var("FERRUM_AT_ONCE").map_or(1, |n| n.parse().unwrap()),
         }
     }
 
@@ -1806,6 +2080,100 @@ pub(crate) mod tests {
             assert_eq!(t.at("src/a").exists(), operation == Copy);
             assert_eq!(t.list("dst/a"), ["b", "x.txt"], "no temporary files");
             assert!(report.failed.is_empty() && report.kept.is_empty() && report.is_clean());
+        }
+    }
+
+    /// Waits until `count` threads are here, or for a second.
+    fn meet(here: &AtomicU64, count: u64) -> bool {
+        here.fetch_add(1, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(1);
+        while here.load(Ordering::SeqCst) < count && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        here.load(Ordering::SeqCst) >= count
+    }
+
+    /// In one test, as the seats belong to the whole program.
+    #[test]
+    fn several_files_at_a_time() {
+        let names: Vec<String> = (0..12).map(|n| format!("src/a/d{n}/f{n}.txt")).collect();
+        let files: Vec<_> = names.iter().map(|name| (&**name, &**name)).collect();
+        for operation in [Copy, Move] {
+            let t = Temp::new("several", &files);
+            fs::create_dir(t.at("src/a/empty")).unwrap();
+            let steps = t.steps(operation, &["a"], false);
+            let expected = steps.totals;
+            // Files in different folders are under way together.
+            let (here, met) = (AtomicU64::new(0), Arc::new(AtomicBool::new(false)));
+            let (seen, finished) = (met.clone(), Arc::new(Mutex::new(Vec::new())));
+            let order = finished.clone();
+            let mut several = ops(move |what, path| {
+                if what == "copy" && !seen.load(Ordering::SeqCst) && meet(&here, 3) {
+                    seen.store(true, Ordering::SeqCst);
+                }
+                if what == "copied" || what == "finish" {
+                    order
+                        .lock()
+                        .unwrap()
+                        .push((what.to_owned(), path.to_path_buf()));
+                }
+                Ok(())
+            });
+            several.at_once = 3;
+            let report = run(steps, several, &[]);
+            assert!(met.load(Ordering::SeqCst), "one after the other");
+            assert!(report.is_clean(), "{}", report.details());
+            assert_eq!(report.done, expected);
+            for name in &names {
+                assert_eq!(t.read(&name.replace("src", "dst")).as_ref(), Some(name));
+            }
+            assert_eq!(t.at("src/a").exists(), operation == Copy);
+            // A folder gets its date after all that is in it.
+            let finished = finished.lock().unwrap();
+            for (at, (_, folder)) in finished.iter().enumerate().filter(|(_, e)| e.0 == "finish") {
+                let late =
+                    |(what, path): &(String, PathBuf)| what == "copied" && path.starts_with(folder);
+                assert!(!finished[at..].iter().any(late), "{folder:?}");
+            }
+            assert_eq!(finished.iter().filter(|e| e.0 == "finish").count(), 14);
+        }
+
+        // One fails, is tried again and skipped; the others arrive.
+        let t = Temp::new("several-fail", &files);
+        let steps = t.steps(Move, &["a"], false);
+        let mut faulty = ops(|what, path| match what {
+            "halfway" if named(path, "f5.txt") => Err(denied()),
+            _ => Ok(()),
+        });
+        faulty.at_once = 3;
+        let report = run(steps, faulty, &[Answer::Retry, Answer::Skip]);
+        assert_eq!((report.done.files, report.failed.len()), (11, 1));
+        assert_eq!((report.not_run, report.cancelled), (0, false));
+        assert_eq!(
+            t.read("src/a/d5/f5.txt").as_deref(),
+            Some("src/a/d5/f5.txt")
+        );
+        assert_eq!(t.list("src/a"), ["d5"]);
+        assert!(t.list("dst/a/d5").is_empty(), "no temporary files");
+
+        // Stopped: what is under way ends, and leaves nothing half done.
+        let t = Temp::new("several-stop", &files);
+        let steps = t.steps(Copy, &["a"], false);
+        let count = steps.steps.len();
+        let mut faulty = ops(|what, path| match what {
+            "halfway" if named(path, "f1.txt") => Err(denied()),
+            _ => Ok(()),
+        });
+        faulty.at_once = 3;
+        let report = run(steps, faulty, &[Answer::Stop]);
+        assert!(report.cancelled && report.not_run > 0 && report.not_run < count);
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.leftovers.is_empty());
+        for n in 0..12 {
+            let folder = t.at(&format!("dst/a/d{n}"));
+            for file in fs::read_dir(folder).into_iter().flatten().flatten() {
+                assert_eq!(file.file_name(), *format!("f{n}.txt"));
+            }
         }
     }
 

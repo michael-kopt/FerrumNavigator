@@ -121,6 +121,20 @@ Check 'a large file arrives whole all the same' ((Hash "$there\big.bin") -eq (Ha
 [void](WaitFor { (Part) -gt 9 } 20000); Click 2; [void](WaitFor { (Win) -eq [IntPtr]::Zero -or (Shown 122) } 15000); if (Shown 122) { Click 1 }
 Check 'Cancel leaves the old file' ((Read-Text "$there\big.bin") -eq 'old') 'changed'
 Check 'and nothing half done' (WaitFor { (Left-Over) -eq 0 } 8000) "$(Left-Over) left over"
+# Several at a time: files of one copy, then two copies of the queue
+foreach ($n in 'three', 'four') { [void][IO.Directory]::CreateDirectory("$fx\left\$n"); foreach ($i in 1..3) { $bytes = [byte[]]::new(120MB); [Random]::new($i).NextBytes($bytes); [IO.File]::WriteAllBytes("$fx\left\$n\$n$i.bin", $bytes) } }; $bytes = $null
+Type-Path "$fx\left"; Open 'three' 0x74; To "$home2/"; Click 1
+$many = WaitFor { (Shown 142) -and [W]::Text((C 121)) -match '3 files at a time' } 15000; $half = @(Get-ChildItem "$there\three" -Filter '~fn*').Count; Picture 'several'
+Check 'three files go at a time' ($many -and $half -eq 3) "text='$([W]::Text((C 121)))' half done=$half"
+[void](WaitFor { (Win) -eq [IntPtr]::Zero } 60000)
+Check 'and arrive whole' (@(1..3 | Where-Object { (Hash "$there\three\three$_.bin") -eq (Hash "$fx\left\three\three$_.bin") }).Count -eq 3) 'differ'
+[IO.Directory]::Delete("$there\three", $true)
+foreach ($n in 'three', 'four') { Open $n 0x74; To "$home2/"; Chord @() 0x71 (Win); Start-Sleep -Milliseconds 200 }
+$both = WaitFor { [IO.Directory]::Exists("$there\three") -and [IO.Directory]::Exists("$there\four") -and @(Get-ChildItem "$there\three" -Filter '~fn*').Count -and @(Get-ChildItem "$there\four" -Filter '~fn*').Count } 15000
+Check 'two of the queue go side by side' $both "$(Get-ChildItem "$there\three", "$there\four" -Name -ErrorAction Ignore)"
+$right = { @(foreach ($n in 'three', 'four') { 1..3 | Where-Object { [IO.File]::Exists("$there\$n\$n$_.bin") } }).Count -eq 6 }
+Check 'and end' ((WaitFor $right 60000) -and (WaitFor { (Left-Over) -eq 0 } 5000)) "$(Get-ChildItem "$there\three", "$there\four" -Name)"
+foreach ($n in 'three', 'four') { [IO.Directory]::Delete("$there\$n", $true); [IO.Directory]::Delete("$fx\left\$n", $true) }
 # And back, by moving
 Type-Path $home2; Open 'tree' 0x75; To "$fx\right\"; Click 1; [void](Closed)
 Check 'F6 moves a folder from there' (WaitFor { (Read-Text "$fx\right\tree\one.txt") -eq 'second' -and -not [IO.Directory]::Exists("$there\tree") }) 'not moved'

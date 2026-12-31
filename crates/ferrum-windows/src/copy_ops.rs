@@ -22,8 +22,9 @@ use std::time::SystemTime;
 
 use ferrum_core::device::{self, Duplicate, Modes};
 use ferrum_core::job::{FileId, FileOps, Keep, Losses};
-use ferrum_core::plan::Stamp;
+use ferrum_core::plan::{Stamp, Step};
 use ferrum_core::through::{self, Through};
+use ferrum_core::tuning;
 use ferrum_core::{Entry, Enumerator};
 use windows::Win32::Foundation::{
     ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
@@ -82,6 +83,19 @@ impl Enumerator for WindowsOps {
 }
 
 impl FileOps for WindowsOps {
+    fn at_once(&self, steps: &[Step]) -> usize {
+        let afar = |step: &Step| match step {
+            Step::CopyFile { source, target, .. } => {
+                device::is_server(source) || device::is_server(target)
+            }
+            _ => false,
+        };
+        match steps.iter().any(afar) {
+            true => tuning::numbers().files_at_once as usize,
+            false => 1,
+        }
+    }
+
     fn copy_file(
         &self,
         source: &Path,

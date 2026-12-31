@@ -78,6 +78,8 @@ numbers! {
     transfer_guard_ms = 600, 0..=5000, "Keys typed ahead do not answer a new question, in ms";
     transfer_problems = 8, 1..=100, "Problems listed in one message";
     transfer_settling = 4, 1..=64, "Moved files that are finished while the next one is copied";
+    files_at_once = 3, 1..=8, "Files copied at a time from and to servers";
+    transfers_at_once = 2, 1..=8, "Transfers of the queue at a time, if they go from or to servers";
     background_update_ms = 300, 20..=5000, "Update of the list of transfers, in ms";
     speed_seconds = 2, 1..=60, "The speed shown is the one of the last seconds";
     time_left_seconds = 12, 1..=600, "The time left is reckoned from the last seconds";
