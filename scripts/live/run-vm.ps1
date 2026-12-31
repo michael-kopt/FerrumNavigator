@@ -24,6 +24,7 @@ Add-Type 'using System.Runtime.InteropServices;public static class A{[DllImport(
 [void][A]::SetThreadExecutionState([uint32]2147483651)   # the screen stays on while this runs
 Expand-Archive "`$fn\scripts-$id.zip" `$fn -Force
 if (Test-Path "`$fn\docker.zip") { Remove-Item "`$fn\docker" -Recurse -Force -ErrorAction SilentlyContinue; Expand-Archive "`$fn\docker.zip" `$fn -Force; Remove-Item "`$fn\docker.zip" }
+if (Test-Path "`$fn\s3-tools.zip") { Remove-Item "`$fn\s3-tools" -Recurse -Force -ErrorAction SilentlyContinue; [void][IO.Directory]::CreateDirectory("`$fn\s3-tools"); tar.exe -xf "`$fn\s3-tools.zip" -C "`$fn\s3-tools"; Remove-Item "`$fn\s3-tools.zip" }
 . "`$fn\scripts\suites.ps1"
 Remove-Item "`$fn\work\*" -Recurse -Force -ErrorAction SilentlyContinue
 foreach(`$n in '$($Names -join "','")'){
@@ -40,6 +41,10 @@ foreach ($c in @("$local\scripts.zip", "$fn\scripts-$id.zip"), @("$local\go.ps1"
 if ('docker' -in $Names) {
   & "$PSScriptRoot\docker\pack.ps1" "$local\docker"; Compress-Archive "$local\docker" "$local\docker.zip"
   $r = Guest 60 copyFileFromHostToGuest "$local\docker.zip" "$fn\docker.zip"; if ($VmExit) { throw "copying docker.zip: $r" }
+}
+# weed.exe of SeaweedFS, and the unpacked AWS CLI in the folder aws; both stay in the machine.
+if ('s3' -in $Names -and (Test-Path "${LocalRoot}\s3-tools.zip") -and (Guest 20 fileExistsInGuest "$fn\s3-tools\weed.exe") -notmatch 'file exists') {
+  $r = Guest 120 copyFileFromHostToGuest "${LocalRoot}\s3-tools.zip" "$fn\s3-tools.zip"; if ($VmExit) { throw "copying s3-tools.zip: $r" }
 }
 # The server of the suites "server" and "docker" needs administrator rights, the suite does not.
 function Server([string]$More) {
@@ -77,6 +82,7 @@ if ('phonelink' -in $Names) { foreach ($n in 'menu', 'explorer', 'move') { [void
 if ('device' -in $Names) { foreach ($n in 'menu', 'panel', 'delete') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\device-$n.png" "$local\device-$n.png") } }
 if ('docker' -in $Names) { foreach ($n in 'window', 'bare', 'panel', 'delete', 'off', 'server', 'far', 'far-panel', 'sudo', 'root', 'root-ask', 'root-far', 'menu', 'new-file', 'properties', 'drives', 'disconnect', 'on-the-server', 'through-this-computer', 'command', 'locked') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\docker-$n.png" "$local\docker-$n.png") } }
 if ('webdav' -in $Names) { foreach ($n in 'certificate', 'password', 'works', 'panel', 'changed', 'plain', 'wrong') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\webdav-$n.png" "$local\webdav-$n.png") } }
+if ('s3' -in $Names) { foreach ($n in 'window', 'sso', 'works', 'panel', 'buckets', 'missing') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\s3-$n.png" "$local\s3-$n.png") } }
 if ('server' -in $Names) { foreach ($n in 'menu', 'trust', 'panel', 'password', 'wrong', 'window', 'terminal', 'quick', 'changed', 'names', 'lost', 'multi-rename', 'sync', 'several', 'permissions', 'delete', 'conflict', 'upload', 'upload2', 'exit', 'lost-edit', 'connections', 'new', 'command', 'test-2', 'test-3', 'test-4', 'test-6') { [void](Guest 30 copyFileFromGuestToHost "$fn\out\server-$n.png" "$local\server-$n.png") } }
 foreach ($n in $Names) { [void](Guest 20 copyFileFromGuestToHost "$fn\out\$id\$n.log" "$local\$n.log") }
 "after $([int]$sw.Elapsed.TotalSeconds) s, logs in $local"; Get-Content $sum

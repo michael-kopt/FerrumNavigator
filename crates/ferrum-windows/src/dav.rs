@@ -45,6 +45,7 @@ use crate::ssh::{self, Kinds, Testing};
 /// How long a download waits for a server that is gone.
 const PATIENCE: Duration = Duration::from_secs(60);
 const PIECE: usize = 256 * 1024;
+const LONGEST_REFUSAL: usize = 64 * 1024;
 /// How long a server may think, in milliseconds. After an upload it may have
 /// to look at all of it.
 const THINKING: i32 = 60_000;
@@ -80,9 +81,30 @@ impl Drop for Handle {
 }
 
 /// Dropped in this order.
-struct Link {
+pub struct Link {
     server: Handle,
     _session: Handle,
+}
+
+impl Link {
+    /// Nothing is sent yet.
+    pub fn new(host: &str, port: u16) -> windows::core::Result<Self> {
+        let none = PCWSTR::null();
+        let address = HSTRING::from(host);
+        // SAFETY: the strings outlive the calls, and the session outlives what
+        // is made from it.
+        unsafe {
+            let agent = w!("FerrumNavigator");
+            let proxy = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+            let session = Handle::new(WinHttpOpen(agent, proxy, none, none, 0))?;
+            WinHttpSetTimeouts(session.0, 10_000, 10_000, 60_000, THINKING)?;
+            let server = Handle::new(WinHttpConnect(session.0, &address, port, 0))?;
+            Ok(Self {
+                server,
+                _session: session,
+            })
+        }
+    }
 }
 
 struct Refusal {
@@ -195,7 +217,7 @@ fn host(path: &Path) -> io::Result<Arc<Host>> {
 }
 
 /// What the callback of a request has to know, and what it saw.
-struct Check {
+pub struct Check {
     /// The only certificate that will do.
     expected: Option<String>,
     seen: Option<String>,
@@ -261,6 +283,41 @@ fn fingerprint(request: *mut c_void) -> Option<String> {
     (length == 32).then(|| hash.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// What can be wrong with a request.
+pub enum Broken {
+    /// The certificate is not the known one.
+    Certificate,
+    /// See [`code`].
+    Network(Error),
+    /// A failure of who reads or writes here.
+    Ours(io::Error),
+}
+
+impl From<io::Error> for Broken {
+    fn from(error: io::Error) -> Self {
+        Self::Ours(error)
+    }
+}
+
+impl From<Error> for Broken {
+    fn from(error: Error) -> Self {
+        Self::Network(error)
+    }
+}
+
+/// The codes of WinHTTP, see winhttp.h.
+pub fn code(error: &Error) -> i32 {
+    error.code().0 & 0xFFFF
+}
+
+/// Whether Windows does not trust the certificate.
+pub fn is_untrusted(code: i32) -> bool {
+    matches!(
+        code,
+        12037 | 12038 | 12044 | 12045 | 12057 | 12169 | 12170 | 12175 | 12179
+    )
+}
+
 enum Fault {
     /// Windows does not trust the certificate, or it is not the known one.
     Certificate,
@@ -287,31 +344,14 @@ impl Host {
         if let Some(link) = &*link {
             return Ok(link.clone());
         }
-        let none = PCWSTR::null();
-        let address = HSTRING::from(&self.server.host);
-        // SAFETY: the strings outlive the calls, and the session outlives what
-        // is made from it.
-        let made = unsafe {
-            let agent = w!("FerrumNavigator");
-            let proxy = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-            let session = Handle::new(WinHttpOpen(agent, proxy, none, none, 0))?;
-            WinHttpSetTimeouts(session.0, 10_000, 10_000, 60_000, THINKING)?;
-            let server = Handle::new(WinHttpConnect(session.0, &address, self.server.port(), 0))?;
-            Link {
-                server,
-                _session: session,
-            }
-        };
+        let made = Link::new(&self.server.host, self.server.port())?;
         Ok(link.insert(Arc::new(made)).clone())
     }
 
     fn fault(&self, error: &Error) -> Fault {
-        // The codes of WinHTTP, see winhttp.h.
-        let code = error.code().0 & 0xFFFF;
+        let code = code(error);
         let (kind, text) = match code {
-            12037 | 12038 | 12044 | 12045 | 12057 | 12169 | 12170 | 12175 | 12179 => {
-                return Fault::Certificate;
-            }
+            code if is_untrusted(code) => return Fault::Certificate,
             12002 => (
                 ErrorKind::NotConnected,
                 "There is no answer. Check the address and the port, and whether the server is on.",
@@ -362,148 +402,14 @@ impl Host {
         each: &mut dyn FnMut(&Reply, &[u8]) -> io::Result<()>,
     ) -> Result<Reply, Fault> {
         let link = self.link().map_err(|e| self.fault(&e))?;
-        let secure = match self.server.protocol {
-            Protocol::WebdavPlain => WINHTTP_OPEN_REQUEST_FLAGS(0),
-            _ => WINHTTP_FLAG_SECURE,
-        };
-        let is_upload = matches!(request.body, Body::File(..));
-        let mut headers = String::new();
-        for (name, value) in &request.headers {
-            headers.push_str(&format!("{name}: {value}\r\n"));
-        }
-        if let Some(password) = password {
-            let words = dav::basic(&self.server.user, password);
-            headers.push_str(&format!("Authorization: {words}\r\n"));
-        }
-        if let Body::File(_, size) = &request.body {
-            // The call has only room for 4 GB.
-            headers.push_str(&format!("Content-Length: {size}\r\n"));
-        }
-        let (method, target) = (
-            HSTRING::from(request.method),
-            HSTRING::from(&request.target),
-        );
-        let none = PCWSTR::null();
-        let check = check.map(std::ptr::from_mut);
-        let stopped = || {
-            // SAFETY: the caller's `Check`, which nothing uses between calls.
-            check.is_some_and(|check| unsafe { (*check).stopped })
-        };
-        // SAFETY: the strings and buffers outlive the calls that use them.
-        let open = unsafe {
-            let raw = WinHttpOpenRequest(
-                link.server.0,
-                &method,
-                &target,
-                none,
-                none,
-                std::ptr::null(),
-                secure,
-            );
-            Handle::new(raw).map_err(|e| self.fault(&e))?
-        };
-        // SAFETY: as above; the callback gets a `Check` that outlives the
-        // request.
-        let sent = unsafe {
-            (|| {
-                let without = WINHTTP_DISABLE_COOKIES
-                    | WINHTTP_DISABLE_REDIRECTS
-                    | WINHTTP_DISABLE_AUTHENTICATION;
-                let without = without.to_ne_bytes();
-                WinHttpSetOption(Some(open.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&without))?;
-                if is_upload {
-                    WinHttpSetTimeouts(open.0, 10_000, 10_000, 60_000, STORING)?;
-                }
-                let mut context = 0;
-                if let Some(check) = check {
-                    let any = SECURITY_FLAG_IGNORE_UNKNOWN_CA
-                        | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
-                        | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
-                        | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-                    let any = any.to_ne_bytes();
-                    WinHttpSetStatusCallback(open.0, Some(before_sending), BEFORE_SENDING, 0);
-                    WinHttpSetOption(Some(open.0), WINHTTP_OPTION_SECURITY_FLAGS, Some(&any))?;
-                    context = check as usize;
-                }
-                if !headers.is_empty() {
-                    WinHttpAddRequestHeaders(open.0, &wide(&headers), WINHTTP_ADDREQ_FLAG_ADD)?;
-                }
-                let text = match &request.body {
-                    Body::Text(text) => text.as_bytes(),
-                    _ => &[],
-                };
-                let length = text.len() as u32;
-                let at = (!text.is_empty()).then(|| text.as_ptr().cast());
-                WinHttpSendRequest(open.0, None, at, length, length, context)
-            })()
-        };
-        if stopped() {
-            // The callback has closed it.
-            std::mem::forget(open);
-            return Err(Fault::Certificate);
-        }
-        sent.map_err(|e| self.fault(&e))?;
-        let mut broken = None;
-        if let Body::File(from, size) = &mut request.body {
-            from.seek(SeekFrom::Start(0))?;
-            broken = self.upload(&open, *from, *size)?;
-        }
-        // SAFETY: a request that was sent.
-        let received = unsafe { WinHttpReceiveResponse(open.0, std::ptr::null_mut()) };
-        if let Err(error) = received {
-            // A server that has refused an upload may have said why, or not.
-            return Err(self.fault(&broken.unwrap_or(error)));
-        }
-        let reply = reply_of(&open).map_err(|e| self.fault(&e))?;
-        if let Some(error) = broken.filter(|_| reply.status < 300) {
-            return Err(self.fault(&error));
-        }
-        if !(200..300).contains(&reply.status) {
-            return Ok(reply);
-        }
-        let mut piece = vec![0u8; PIECE];
-        loop {
-            let mut count = 0u32;
-            let (to, room) = (piece.as_mut_ptr().cast(), piece.len() as u32);
-            // SAFETY: the buffer has the size that is given.
-            let read = unsafe { WinHttpReadData(open.0, to, room, &mut count) };
-            read.map_err(|e| self.fault(&e))?;
-            match count {
-                0 => return Ok(reply),
-                _ => each(&reply, &piece[..count as usize])?,
-            }
-        }
-    }
-
-    /// Sends what is in a file. Gives the error when the server took no more.
-    fn upload(
-        &self,
-        open: &Handle,
-        from: &mut dyn Contents,
-        size: u64,
-    ) -> io::Result<Option<Error>> {
-        let mut piece = vec![0u8; PIECE];
-        let mut left = size;
-        while left > 0 {
-            let most = piece.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-            let count = from.read(&mut piece[..most])?;
-            if count == 0 {
-                return Err(io::Error::other("The file is shorter than before."));
-            }
-            left -= count as u64;
-            let mut at = 0;
-            while at < count {
-                let mut written = 0u32;
-                let (start, length) = (piece[at..].as_ptr().cast(), (count - at) as u32);
-                // SAFETY: the buffer has at least that many bytes.
-                let sent = unsafe { WinHttpWriteData(open.0, Some(start), length, &mut written) };
-                if let Err(error) = sent {
-                    return Ok(Some(error));
-                }
-                at += written as usize;
-            }
-        }
-        Ok(None)
+        let secure = self.server.protocol != Protocol::WebdavPlain;
+        let proof = password.map(|password| dav::basic(&self.server.user, password));
+        let done = exchange(&link, secure, request, proof, check, false, each);
+        done.map_err(|broken| match broken {
+            Broken::Certificate => Fault::Certificate,
+            Broken::Network(error) => self.fault(&error),
+            Broken::Ours(error) => Fault::Other(error),
+        })
     }
 
     /// Asks the user, unless someone else just did or it makes no sense.
@@ -701,6 +607,162 @@ impl Host {
     }
 }
 
+/// Makes a request once. With `check` only one certificate will do; with
+/// `words` a refusal comes with its text.
+pub fn exchange(
+    link: &Link,
+    secure: bool,
+    request: &mut Request,
+    proof: Option<String>,
+    check: Option<&mut Check>,
+    words: bool,
+    each: &mut dyn FnMut(&Reply, &[u8]) -> io::Result<()>,
+) -> Result<Reply, Broken> {
+    let flags = match secure {
+        true => WINHTTP_FLAG_SECURE,
+        false => WINHTTP_OPEN_REQUEST_FLAGS(0),
+    };
+    let is_upload = matches!(request.body, Body::File(..));
+    let mut headers = String::new();
+    for (name, value) in &request.headers {
+        headers.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if let Some(proof) = proof {
+        headers.push_str(&format!("Authorization: {proof}\r\n"));
+    }
+    if let Body::File(_, size) = &request.body {
+        // The call has only room for 4 GB.
+        headers.push_str(&format!("Content-Length: {size}\r\n"));
+    }
+    let (method, target) = (
+        HSTRING::from(request.method),
+        HSTRING::from(&request.target),
+    );
+    let none = PCWSTR::null();
+    let check = check.map(std::ptr::from_mut);
+    let stopped = || {
+        // SAFETY: the caller's `Check`, which nothing uses between calls.
+        check.is_some_and(|check| unsafe { (*check).stopped })
+    };
+    // SAFETY: the strings and buffers outlive the calls that use them.
+    let open = unsafe {
+        let raw = WinHttpOpenRequest(
+            link.server.0,
+            &method,
+            &target,
+            none,
+            none,
+            std::ptr::null(),
+            flags,
+        );
+        Handle::new(raw)?
+    };
+    // SAFETY: as above; the callback gets a `Check` that outlives the
+    // request.
+    let sent = unsafe {
+        (|| {
+            let without = WINHTTP_DISABLE_COOKIES
+                | WINHTTP_DISABLE_REDIRECTS
+                | WINHTTP_DISABLE_AUTHENTICATION;
+            let without = without.to_ne_bytes();
+            WinHttpSetOption(Some(open.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&without))?;
+            if is_upload {
+                WinHttpSetTimeouts(open.0, 10_000, 10_000, 60_000, STORING)?;
+            }
+            let mut context = 0;
+            if let Some(check) = check {
+                let any = SECURITY_FLAG_IGNORE_UNKNOWN_CA
+                    | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+                    | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
+                    | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+                let any = any.to_ne_bytes();
+                WinHttpSetStatusCallback(open.0, Some(before_sending), BEFORE_SENDING, 0);
+                WinHttpSetOption(Some(open.0), WINHTTP_OPTION_SECURITY_FLAGS, Some(&any))?;
+                context = check as usize;
+            }
+            if !headers.is_empty() {
+                WinHttpAddRequestHeaders(open.0, &wide(&headers), WINHTTP_ADDREQ_FLAG_ADD)?;
+            }
+            let text = match &request.body {
+                Body::Text(text) => text.as_bytes(),
+                _ => &[],
+            };
+            let length = text.len() as u32;
+            let at = (!text.is_empty()).then(|| text.as_ptr().cast());
+            WinHttpSendRequest(open.0, None, at, length, length, context)
+        })()
+    };
+    if stopped() {
+        // The callback has closed it.
+        std::mem::forget(open);
+        return Err(Broken::Certificate);
+    }
+    sent?;
+    let mut broken = None;
+    if let Body::File(from, size) = &mut request.body {
+        from.seek(SeekFrom::Start(0))?;
+        broken = upload(&open, *from, *size)?;
+    }
+    // SAFETY: a request that was sent.
+    let received = unsafe { WinHttpReceiveResponse(open.0, std::ptr::null_mut()) };
+    if let Err(error) = received {
+        // A server that has refused an upload may have said why, or not.
+        return Err(broken.unwrap_or(error).into());
+    }
+    let mut reply = reply_of(&open)?;
+    if let Some(error) = broken.filter(|_| reply.status < 300) {
+        return Err(error.into());
+    }
+    let refused = !(200..300).contains(&reply.status);
+    if refused && !words {
+        return Ok(reply);
+    }
+    let mut piece = vec![0u8; PIECE];
+    loop {
+        let mut count = 0u32;
+        let (to, room) = (piece.as_mut_ptr().cast(), piece.len() as u32);
+        // SAFETY: the buffer has the size that is given.
+        let read = unsafe { WinHttpReadData(open.0, to, room, &mut count) };
+        read?;
+        match count {
+            0 => return Ok(reply),
+            _ if refused => {
+                reply.text.extend_from_slice(&piece[..count as usize]);
+                if reply.text.len() > LONGEST_REFUSAL {
+                    return Ok(reply);
+                }
+            }
+            _ => each(&reply, &piece[..count as usize])?,
+        }
+    }
+}
+
+/// Sends what is in a file. Gives the error when the server took no more.
+fn upload(open: &Handle, from: &mut dyn Contents, size: u64) -> io::Result<Option<Error>> {
+    let mut piece = vec![0u8; PIECE];
+    let mut left = size;
+    while left > 0 {
+        let most = piece.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let count = from.read(&mut piece[..most])?;
+        if count == 0 {
+            return Err(io::Error::other("The file is shorter than before."));
+        }
+        left -= count as u64;
+        let mut at = 0;
+        while at < count {
+            let mut written = 0u32;
+            let (start, length) = (piece[at..].as_ptr().cast(), (count - at) as u32);
+            // SAFETY: the buffer has at least that many bytes.
+            let sent = unsafe { WinHttpWriteData(open.0, Some(start), length, &mut written) };
+            if let Err(error) = sent {
+                return Ok(Some(error));
+            }
+            at += written as usize;
+        }
+    }
+    Ok(None)
+}
+
 /// The status and headers of an answer.
 fn reply_of(open: &Handle) -> windows::core::Result<Reply> {
     let none = PCWSTR::null();
@@ -733,6 +795,7 @@ fn reply_of(open: &Handle) -> windows::core::Result<Reply> {
         headers: headers
             .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
             .collect(),
+        text: Vec::new(),
     })
 }
 
@@ -829,6 +892,55 @@ fn put(
     written
 }
 
+/// Reads with `read` from a place in a file. When the connection is lost, it
+/// waits for the server to come back and goes on.
+pub fn patiently(
+    waiting: &AtomicUsize,
+    signed_in: &AtomicBool,
+    from: u64,
+    each: &mut Sink,
+    read: &mut dyn FnMut(u64, &mut Sink) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut at = from;
+    let mut lost: Option<Instant> = None;
+    let mut ours = false;
+    let result = loop {
+        let before = at;
+        let read = read(at, &mut |piece| {
+            each(piece).inspect_err(|_| ours = true)?;
+            at += piece.len() as u64;
+            Ok(())
+        });
+        let error = match read {
+            Err(error) if is_lost(&error) && !ours => error,
+            done => break done,
+        };
+        if lost.is_none() {
+            waiting.fetch_add(1, Ordering::Relaxed);
+        }
+        let since = match lost {
+            Some(since) if at == before => since,
+            _ => Instant::now(),
+        };
+        lost = Some(since);
+        // The window must not hang, and nothing comes back after the user
+        // has disconnected.
+        let left = !signed_in.load(Ordering::Relaxed);
+        if left || ssh::is_window_thread() || since.elapsed() >= PATIENCE {
+            break Err(error);
+        }
+        // Whoever reads can stop the wait here.
+        if let Err(stopped) = each(&[]) {
+            break Err(stopped);
+        }
+        thread::sleep(Duration::from_secs(1));
+    };
+    if lost.is_some() {
+        waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+    result
+}
+
 impl Devices for Webs {
     fn names(&self) -> Vec<String> {
         let own = lock(&WEB.own);
@@ -863,46 +975,13 @@ impl Devices for Webs {
 
     fn read_from(&self, path: &Path, from: u64, each: &mut Sink) -> io::Result<()> {
         let host = host(path)?;
-        let (mut at, mut tag) = (from, None);
-        let mut lost: Option<Instant> = None;
-        let mut ours = false;
-        let result = loop {
-            let before = at;
-            let read = with(path, |client, remote| {
-                client.read(remote, at, &mut tag, &mut |piece| {
-                    each(piece).inspect_err(|_| ours = true)?;
-                    at += piece.len() as u64;
-                    Ok(())
-                })
-            });
-            let error = match read {
-                Err(error) if is_lost(&error) && !ours => error,
-                done => break done,
-            };
-            if lost.is_none() {
-                host.waiting.fetch_add(1, Ordering::Relaxed);
-            }
-            let since = match lost {
-                Some(since) if at == before => since,
-                _ => Instant::now(),
-            };
-            lost = Some(since);
-            // The window must not hang, and nothing comes back after the user
-            // has disconnected.
-            let left = !host.signed_in.load(Ordering::Relaxed);
-            if left || ssh::is_window_thread() || since.elapsed() >= PATIENCE {
-                break Err(error);
-            }
-            // Whoever reads can stop the wait here.
-            if let Err(stopped) = each(&[]) {
-                break Err(stopped);
-            }
-            thread::sleep(Duration::from_secs(1));
+        let mut tag = None;
+        let mut read = |from: u64, each: &mut Sink| {
+            with(path, |client, remote| {
+                client.read(remote, from, &mut tag, each)
+            })
         };
-        if lost.is_some() {
-            host.waiting.fetch_sub(1, Ordering::Relaxed);
-        }
-        result
+        patiently(&host.waiting, &host.signed_in, from, each, &mut read)
     }
 
     fn write(
@@ -974,7 +1053,7 @@ impl Devices for Webs {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::io::Cursor;
 
@@ -996,6 +1075,7 @@ mod tests {
         };
         let secure = server(Protocol::Webdav, "secure", known[0]);
         let plain = server(Protocol::WebdavPlain, "plain", known[1]);
+        register();
         set_own(&[secure.clone(), plain.clone()]);
         let sign = |server: &Server, password: &str| {
             let host = host(&server.root()).unwrap();
@@ -1035,7 +1115,7 @@ mod tests {
     }
 
     /// Both are the same folder.
-    fn copies_there(one: &Path, other: &Path) {
+    pub fn copies_there(one: &Path, other: &Path) {
         use crate::copy_ops::tests::run_job;
         use ferrum_core::job::{Answer, Options};
         use ferrum_core::plan::Operation;
@@ -1073,7 +1153,7 @@ mod tests {
         }
     }
 
-    fn files_go_there_and_back(start: &Path) {
+    pub fn files_go_there_and_back(start: &Path) {
         let names = |folder: &Path| {
             let mut names = Vec::new();
             let listed = device::enumerate(folder, &mut |entry| {
@@ -1084,7 +1164,6 @@ mod tests {
             names.sort();
             names
         };
-        device::register_webs(Arc::new(Webs));
         assert_eq!(names(start), Vec::<String>::new());
         let folder = start.join("new Übung #1");
         device::make_folder(&folder).unwrap();

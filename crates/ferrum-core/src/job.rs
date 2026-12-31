@@ -1519,7 +1519,8 @@ impl<'a> Runner<'a> {
         }
         // Some devices cannot rename, and an unfinished file does not stay
         // there anyway.
-        let in_place = on_device && replace.is_none() && !device::is_server(target);
+        let whole = !device::is_server(target) || device::appears_whole(target);
+        let in_place = on_device && replace.is_none() && whole;
         let staged = match in_place {
             true => target.to_path_buf(),
             false => target.with_file_name(journal::staged_name(&self.tag, index)),

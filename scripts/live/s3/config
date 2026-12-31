@@ -1,0 +1,44 @@
+# Profiles for tests only. The keys protect nothing: see users.
+[profile test]
+region = us-east-1
+endpoint_url = http://127.0.0.1:PORT
+aws_access_key_id = fntestann
+aws_secret_access_key = protects/nothing+1
+[profile expiring]
+region = us-east-1
+endpoint_url = http://127.0.0.1:PORT/
+credential_process = cmd /c type "WORK\keys.json"
+[profile reader]
+region = us-east-1
+endpoint_url = http://127.0.0.1:PORT
+aws_access_key_id = fntestreader
+aws_secret_access_key = protects/nothing+2
+[profile wrong]
+region = us-east-1
+endpoint_url = http://127.0.0.1:PORT
+aws_access_key_id = fntestann
+aws_secret_access_key = no
+[profile gone]
+region = us-east-1
+endpoint_url = http://127.0.0.1:1
+aws_access_key_id = a
+aws_secret_access_key = b
+[profile nested]
+region = us-east-1
+services = own
+aws_access_key_id = a
+aws_secret_access_key = b
+[services own]
+s3 =
+  endpoint_url = http://127.0.0.1:PORT
+[profile bare]
+region = us-east-1
+[profile sso]
+sso_session = corp
+sso_account_id = 111122223333
+sso_role_name = Reader
+region = us-east-1
+[sso-session corp]
+sso_region = us-east-1
+sso_start_url = https://example.awsapps.com/start
+sso_registration_scopes = sso:account:access

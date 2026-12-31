@@ -28,6 +28,8 @@ pub use crate::sftp::{GoOn, Modes};
 const START: &str = r"\\device:\";
 const SERVER: &str = r"\\ssh:\";
 const WEB: &str = r"\\dav:\";
+/// The same for S3 and services like it.
+const S3: &str = r"\\s3:\";
 const CONTAINER: &str = r"\\docker:\";
 const SERVER_AS_ROOT: &str = r"\\ssh-root:\";
 const CONTAINER_AS_ROOT: &str = r"\\docker-root:\";
@@ -219,6 +221,7 @@ pub fn is_kept(path: &Path) -> bool {
 static DEVICES: OnceLock<Arc<dyn Devices>> = OnceLock::new();
 static SERVERS: OnceLock<Arc<dyn Devices>> = OnceLock::new();
 static WEBS: OnceLock<Arc<dyn Devices>> = OnceLock::new();
+static STORES: OnceLock<Arc<dyn Devices>> = OnceLock::new();
 static CONTAINERS: OnceLock<Arc<dyn Devices>> = OnceLock::new();
 
 /// Sets what talks to devices, once for the whole program.
@@ -229,6 +232,11 @@ pub fn register(devices: Arc<dyn Devices>) {
 /// The same for servers with WebDAV.
 pub fn register_webs(webs: Arc<dyn Devices>) {
     let _ = WEBS.set(webs);
+}
+
+/// The same for S3.
+pub fn register_stores(stores: Arc<dyn Devices>) {
+    let _ = STORES.set(stores);
 }
 
 /// The same for containers.
@@ -253,6 +261,7 @@ fn at(path: &Path) -> io::Result<&'static dyn Devices> {
     }
     let servers = match path {
         _ if is_web(path) => &WEBS,
+        _ if is_s3(path) => &STORES,
         _ if is_container(path) => &CONTAINERS,
         _ => &SERVERS,
     };
@@ -272,7 +281,7 @@ pub fn is_on(path: &Path) -> bool {
 
 /// Whether the path is a server, or on one. A container is one, too.
 pub fn is_server(path: &Path) -> bool {
-    is_ssh(path) || is_web(path) || is_container(path)
+    is_ssh(path) || is_web(path) || is_s3(path) || is_container(path)
 }
 
 /// Whether the path is a container, or in one.
@@ -324,6 +333,17 @@ pub fn is_web(path: &Path) -> bool {
     starts_with(path, WEB)
 }
 
+/// The same for the buckets of S3 and services like it.
+pub fn is_s3(path: &Path) -> bool {
+    starts_with(path, S3)
+}
+
+/// Whether a file there is seen only when all of it has arrived, and one that
+/// is replaced stays whole until then.
+pub fn appears_whole(path: &Path) -> bool {
+    is_s3(path)
+}
+
 /// The address of a device.
 pub fn root(name: &str) -> PathBuf {
     PathBuf::from(format!("{START}{name}\\"))
@@ -332,6 +352,11 @@ pub fn root(name: &str) -> PathBuf {
 /// The address of a server with WebDAV.
 pub fn web_root(name: &str) -> PathBuf {
     PathBuf::from(format!("{WEB}{name}\\"))
+}
+
+/// The address of a connection to S3. Its folders are the buckets.
+pub fn s3_root(name: &str) -> PathBuf {
+    PathBuf::from(format!("{S3}{name}\\"))
 }
 
 /// The address of a container.
@@ -344,6 +369,7 @@ pub fn root_of(path: &Path) -> PathBuf {
     let name = name_of(path).unwrap_or_default();
     match path {
         _ if is_web(path) => web_root(&name),
+        _ if is_s3(path) => s3_root(&name),
         _ if is_container(path) => as_root(&container_root(&name), is_as_root(path)),
         _ if is_server(path) => as_root(&server_root(&name), is_as_root(path)),
         _ => root(&name),
@@ -362,12 +388,13 @@ pub fn server_root(name: &str) -> PathBuf {
 }
 
 /// How addresses are shown and typed, and how they are inside of the program.
-const SCHEMES: [(&str, &str); 5] = [
+const SCHEMES: [(&str, &str); 6] = [
     ("ssh://", SERVER),
     ("ssh-root://", SERVER_AS_ROOT),
     ("docker://", CONTAINER),
     ("docker-root://", CONTAINER_AS_ROOT),
     ("dav://", WEB),
+    ("s3://", S3),
 ];
 
 /// Paths as the user reads them.
@@ -416,6 +443,7 @@ pub fn name_of(path: &Path) -> Option<String> {
     let text = path.to_string_lossy();
     let start = match path {
         _ if is_web(path) => WEB,
+        _ if is_s3(path) => S3,
         _ if starts_with(path, CONTAINER_AS_ROOT) => CONTAINER_AS_ROOT,
         _ if starts_with(path, SERVER_AS_ROOT) => SERVER_AS_ROOT,
         _ if is_container(path) => CONTAINER,

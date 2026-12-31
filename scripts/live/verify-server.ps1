@@ -124,7 +124,7 @@ Check 'and nothing half done' (WaitFor { (Left-Over) -eq 0 } 8000) "$(Left-Over)
 # Several at a time: files of one copy, then two copies of the queue
 foreach ($n in 'three', 'four') { [void][IO.Directory]::CreateDirectory("$fx\left\$n"); foreach ($i in 1..3) { $bytes = [byte[]]::new(120MB); [Random]::new($i).NextBytes($bytes); [IO.File]::WriteAllBytes("$fx\left\$n\$n$i.bin", $bytes) } }; $bytes = $null
 Type-Path "$fx\left"; Open 'three' 0x74; To "$home2/"; Click 1
-$many = WaitFor { (Shown 142) -and [W]::Text((C 121)) -match '3 files at a time' } 15000; $half = @(Get-ChildItem "$there\three" -Filter '~fn*').Count; Picture 'several'
+$many = WaitFor { (Shown 142) -and [W]::Text((C 121)) -match '3 files at a time' -and ($script:half = @(Get-ChildItem "$there\three" -Filter '~fn*').Count) -eq 3 } 15000; Picture 'several'
 Check 'three files go at a time' ($many -and $half -eq 3) "text='$([W]::Text((C 121)))' half done=$half"
 [void](WaitFor { (Win) -eq [IntPtr]::Zero } 60000)
 Check 'and arrive whole' (@(1..3 | Where-Object { (Hash "$there\three\three$_.bin") -eq (Hash "$fx\left\three\three$_.bin") }).Count -eq 3) 'differ'

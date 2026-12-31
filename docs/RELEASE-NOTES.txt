@@ -2,6 +2,22 @@ FERRUM NAVIGATOR - RELEASE NOTES
 
 NEXT VERSION
 
+S3
+  - Buckets of Amazon S3, and of services that work like it, open in a panel:
+    s3://name/bucket/folder. New connection has the protocol S3. Choose a profile
+    of the AWS CLI and type the bucket, or paste s3://bucket/folder. Without a
+    bucket all of them are shown.
+  - The AWS CLI (version 2, aws.amazon.com/cli) signs in, also with SSO and
+    roles. It is needed, and not included. Its files are never read here, and
+    keys are kept in memory only.
+  - For another service, write its address into the profile as endpoint_url.
+  - View, edit, copy and move both ways, rename, delete, multi-rename and
+    synchronizing work as on other servers. Large files go up in parts, and
+    copies within S3 are made there. Buckets are not made or deleted here.
+  - S3 has no real folders and cannot rename: every file is copied and the old
+    one deleted. That may take long for a large folder and counts as requests.
+    A file always has the date of its upload.
+
 Servers and containers
   - Multi-rename works on servers and in containers, with preview and Undo. Names
     may have there what the server allows, and "a" and "A" are two names.

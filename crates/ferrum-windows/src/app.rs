@@ -190,6 +190,7 @@ pub fn run() -> Result<u8> {
     crate::portable::register();
     ssh::register();
     dav::register();
+    crate::s3::register();
     containers::register();
     lent::sweep();
     if let Some(folder) = drives::linked_folder() {

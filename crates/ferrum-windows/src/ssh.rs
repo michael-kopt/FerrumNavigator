@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ferrum_core::Entry;
 use ferrum_core::device::{self, Contents, Devices, Duplicate, Failed, GoOn, Modes, Sink};
-use ferrum_core::servers::{self, Server};
+use ferrum_core::servers::{self, Protocol, Server};
 use ferrum_core::sftp::carry::{self, Line};
 use ferrum_core::sftp::{Attrs, Change, Client, Item, Kind};
 use ferrum_core::shell_files;
@@ -570,7 +570,8 @@ pub fn set_window(main: HWND) {
 /// any more.
 pub fn set_own(servers: &[Server]) {
     crate::dav::set_own(servers);
-    let ssh = servers.iter().filter(|server| !server.protocol.is_web());
+    crate::s3::set_own(servers);
+    let ssh = servers.iter().filter(|s| s.protocol == Protocol::Sftp);
     let servers = &ssh.cloned().collect::<Vec<_>>()[..];
     let mut own = lock(&REMOTE.own);
     if *own != servers {
@@ -727,6 +728,9 @@ pub fn connect(server: &Server) -> io::Result<PathBuf> {
     if server.protocol.is_web() {
         return crate::dav::connect(server);
     }
+    if server.protocol == Protocol::S3 {
+        return crate::s3::connect(server);
+    }
     let root = device::server_root(&server.name);
     let home = home(&root).map_err(told_already)?;
     Ok(server.start().unwrap_or(home))
@@ -781,6 +785,9 @@ fn give_up(host: &Arc<Host>) {
 pub fn test(server: Server) -> io::Result<Testing> {
     if server.protocol.is_web() {
         return crate::dav::test(server);
+    }
+    if server.protocol == Protocol::S3 {
+        return crate::s3::test(server);
     }
     let host = Arc::new(Host {
         name: server.name.clone(),
@@ -1879,6 +1886,9 @@ pub fn reach(path: &Path) -> io::Result<()> {
     if device::is_web(path) {
         return crate::dav::reach(path);
     }
+    if device::is_s3(path) {
+        return crate::s3::reach(path);
+    }
     either!(
         path,
         REMOTE.on(path, true, &Cell::new(false), &mut |client, _| {
@@ -1901,6 +1911,9 @@ fn from_there(path: &Path, failed: ferrum_core::sftp::Failed) -> Failed {
 pub fn is_waiting(path: &Path) -> bool {
     if device::is_web(path) {
         return crate::dav::is_waiting(path);
+    }
+    if device::is_s3(path) {
+        return crate::s3::is_waiting(path);
     }
     device::is_ssh(path) && REMOTE.host(path).waiting.load(Ordering::Relaxed) > 0
 }

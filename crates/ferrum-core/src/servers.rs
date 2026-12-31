@@ -24,13 +24,16 @@ pub enum Protocol {
     Webdav,
     /// WebDAV over HTTP, where everyone on the way can read along.
     WebdavPlain,
+    /// Buckets of S3 and services like it. The host is the bucket, and the user
+    /// the profile of the AWS CLI; both may be empty.
+    S3,
 }
 
 impl Protocol {
-    pub const ALL: [Self; 3] = [Self::Sftp, Self::Webdav, Self::WebdavPlain];
+    pub const ALL: [Self; 4] = [Self::Sftp, Self::Webdav, Self::WebdavPlain, Self::S3];
 
     pub fn is_web(self) -> bool {
-        self != Self::Sftp
+        matches!(self, Self::Webdav | Self::WebdavPlain)
     }
 
     /// In the settings file.
@@ -39,6 +42,7 @@ impl Protocol {
             Self::Sftp => "sftp",
             Self::Webdav => "webdav",
             Self::WebdavPlain => "webdav-http",
+            Self::S3 => "s3",
         }
     }
 
@@ -47,6 +51,7 @@ impl Protocol {
             Self::Sftp => "SFTP (files over SSH)",
             Self::Webdav => "WebDAV (HTTPS)",
             Self::WebdavPlain => "WebDAV (HTTP, not encrypted)",
+            Self::S3 => "S3 (with the AWS CLI)",
         }
     }
 
@@ -54,7 +59,7 @@ impl Protocol {
     pub fn port(self) -> u16 {
         match self {
             Self::Sftp => 22,
-            Self::Webdav => 443,
+            Self::Webdav | Self::S3 => 443,
             Self::WebdavPlain => 80,
         }
     }
@@ -94,11 +99,18 @@ impl Server {
             Some((scheme, rest)) => (scheme.to_lowercase(), rest),
             None => (String::new(), &host[..]),
         };
+        let is_s3 = self.protocol == Protocol::S3;
         match &scheme[..] {
+            // The address of a bucket for browsers has its name somewhere.
+            "http" | "https" if is_s3 => {
+                self.host = host;
+                return;
+            }
+            "s3" => self.protocol = Protocol::S3,
             "https" | "davs" | "webdavs" => self.protocol = Protocol::Webdav,
             "http" | "dav" | "webdav" => self.protocol = Protocol::WebdavPlain,
             "sftp" | "ssh" => self.protocol = Protocol::Sftp,
-            "" if self.protocol.is_web() => {}
+            "" if self.protocol.is_web() || is_s3 => {}
             _ => {
                 self.host = host;
                 return;
@@ -147,8 +159,19 @@ impl Server {
             *text = text.trim().to_owned();
         }
         self.take_apart();
+        if self.protocol == Protocol::S3 {
+            // They would come back as those of another protocol.
+            self.port.clear();
+            self.key.clear();
+        }
         if self.name.is_empty() {
             self.name.clone_from(&self.host);
+        }
+        if self.name.is_empty() && self.protocol == Protocol::S3 {
+            self.name = match self.user.is_empty() {
+                true => "S3".to_owned(),
+                false => self.user.clone(),
+            };
         }
         self.name = device::usable_name(&self.name);
         self
@@ -172,7 +195,14 @@ impl Server {
             &self.folder,
         ];
         let barred = |text: &&String| text.contains(['|', '\r', '\n']);
-        if self.host.is_empty() {
+        let is_s3 = self.protocol == Protocol::S3;
+        if is_s3 && (!one_word(&self.host) || self.host.contains(['/', ':'])) {
+            Some((1, "Type only the name of the bucket, without an address."))
+        } else if is_s3 && self.user.starts_with('-') {
+            Some((2, "The name of a profile does not start with a dash."))
+        } else if is_s3 && self.host.is_empty() && !self.folder.is_empty() {
+            Some((1, "Type the bucket that the first folder is in."))
+        } else if self.host.is_empty() && !is_s3 {
             Some((1, "Type the address of the server."))
         } else if !one_word(&self.host) {
             Some((
@@ -184,7 +214,7 @@ impl Server {
                 1,
                 "The address of a server has no slashes. A folder goes below.",
             ))
-        } else if !one_word(&self.user) && !self.protocol.is_web() {
+        } else if !one_word(&self.user) && self.protocol == Protocol::Sftp {
             Some((
                 2,
                 "The name of a user has no spaces and does not start with a dash.",
@@ -229,15 +259,19 @@ impl Server {
 
     /// Where a panel goes first; `None` for the home folder.
     pub fn start(&self) -> Option<PathBuf> {
-        let folder = self.folder.trim();
+        let mut folder = self.folder.trim().to_owned();
+        if self.protocol == Protocol::S3 && !self.host.is_empty() {
+            folder = format!("/{}/{folder}", self.host);
+        }
         (!folder.is_empty()).then(|| path_at(self.root(), folder.as_bytes()))
     }
 
     /// Its address here.
     pub fn root(&self) -> PathBuf {
-        match self.protocol.is_web() {
-            true => device::web_root(&self.name),
-            false => device::server_root(&self.name),
+        match self.protocol {
+            Protocol::Webdav | Protocol::WebdavPlain => device::web_root(&self.name),
+            Protocol::S3 => device::s3_root(&self.name),
+            Protocol::Sftp => device::server_root(&self.name),
         }
     }
 
@@ -753,5 +787,38 @@ mod tests {
         for wrong in ["", "..", "a/b", r"a\b", &"x".repeat(256)] {
             assert!(typed_name(wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_connection_to_s3_has_a_bucket_and_a_profile() {
+        let of = |line: &str| Server::parse(Protocol::S3, line);
+        let photos = of("Mine | photos | work | | | 2024/may").unwrap();
+        assert_eq!(photos.root(), device::s3_root("Mine"));
+        let start = photos.start().unwrap();
+        assert_eq!(start, photos.root().join(r"photos\2024\may"));
+        assert_eq!(device::Shown::shown(&*start), "s3://Mine/photos/2024/may");
+        assert_eq!(
+            device::typed("S3://Mine/photos/2024/may"),
+            Some(start.clone())
+        );
+        assert!(device::is_server(&start) && device::is_s3(&start));
+        assert!(!device::has_permissions(&start) && !device::is_web(&start));
+        assert_eq!(Server::parse(Protocol::S3, &photos.to_line()), Some(photos));
+        // Without a bucket all of them are shown.
+        let all = of("| | work").unwrap();
+        assert_eq!((&all.name[..], all.start()), ("work", None));
+        assert_eq!(of("").unwrap().name, "S3");
+        assert_eq!(Server::parse(Protocol::S3, &all.to_line()), Some(all));
+        // A pasted address has both.
+        let pasted = Server {
+            host: "s3://photos/2024/".to_owned(),
+            ..Server::default()
+        };
+        let pasted = pasted.tidy();
+        assert_eq!(pasted.protocol, Protocol::S3);
+        assert_eq!((&pasted.host[..], &pasted.folder[..]), ("photos", "/2024/"));
+        assert!(of("a | https://photos.s3.amazonaws.com/x").is_none());
+        assert!(of("a | photos | --debug").is_none());
+        assert!(of("a | | work | | | x").is_none());
     }
 }

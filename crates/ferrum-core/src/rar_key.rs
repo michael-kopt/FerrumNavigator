@@ -120,10 +120,10 @@ impl fmt::Debug for Keys {
 }
 
 /// HMAC-SHA-256 with the work for the key done once.
-struct Hmac(Sha256, Sha256);
+pub(crate) struct Hmac(Sha256, Sha256);
 
 impl Hmac {
-    fn new(key: &[u8]) -> Self {
+    pub(crate) fn new(key: &[u8]) -> Self {
         let mut block = [0; 64];
         if key.len() > block.len() {
             block[..32].copy_from_slice(&Sha256::digest(key));
@@ -134,7 +134,7 @@ impl Hmac {
         Self(start(0x36), start(0x5C))
     }
 
-    fn of(&self, data: &[u8]) -> [u8; 32] {
+    pub(crate) fn of(&self, data: &[u8]) -> [u8; 32] {
         let inner = self.0.clone().chain_update(data).finalize();
         self.1.clone().chain_update(inner).finalize().into()
     }

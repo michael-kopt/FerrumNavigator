@@ -32,6 +32,8 @@ pub struct Request<'a> {
 pub struct Reply {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    /// What a refusal says, where that is wanted.
+    pub text: Vec<u8>,
 }
 
 impl Reply {
@@ -138,9 +140,13 @@ pub fn decoded(text: &str) -> Vec<u8> {
 
 /// What a name and a password look like in a request.
 pub fn basic(user: &str, password: &str) -> String {
+    format!("Basic {}", base64(format!("{user}:{password}").as_bytes()))
+}
+
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = "Basic ".to_owned();
-    for group in format!("{user}:{password}").as_bytes().chunks(3) {
+    let mut text = String::new();
+    for group in bytes.chunks(3) {
         let byte = |at: usize| u32::from(group.get(at).copied().unwrap_or(0));
         let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
         for at in 0..4 {
@@ -321,13 +327,23 @@ impl Client<'_> {
         tag: &mut Option<String>,
         each: &mut Sink,
     ) -> io::Result<()> {
+        self.read_target(encoded(path, false), from, tag, each)
+    }
+
+    pub(crate) fn read_target(
+        &self,
+        target: String,
+        from: u64,
+        tag: &mut Option<String>,
+        each: &mut Sink,
+    ) -> io::Result<()> {
         let mut headers = vec![("Accept-Encoding", "identity".to_owned())];
         if from > 0 {
             headers.push(("Range", format!("bytes={from}-")));
         }
         let mut request = Request {
             method: "GET",
-            target: encoded(path, false),
+            target,
             headers,
             body: Body::None,
         };
@@ -504,7 +520,7 @@ fn no_dav() -> io::Error {
 }
 
 /// A date such as `Sun, 06 Nov 1994 08:49:37 GMT`.
-fn date(text: &str) -> Option<SystemTime> {
+pub(crate) fn date(text: &str) -> Option<SystemTime> {
     const MONTHS: &str = "JanFebMarAprMayJunJulAugSepOctNovDec";
     let mut words = text.split_once(',')?.1.split_whitespace();
     let day: i64 = words.next()?.parse().ok()?;
@@ -555,7 +571,7 @@ struct Element {
     spaces: Vec<(String, bool)>,
 }
 
-fn garbled() -> io::Error {
+pub(crate) fn garbled() -> io::Error {
     io::Error::new(
         ErrorKind::Unsupported,
         "The answer of the server cannot be read.",
@@ -652,7 +668,7 @@ fn code(status: &str) -> Option<u16> {
 }
 
 /// Adds text to `said`, with the characters that stand behind an `&`.
-fn plain(mut text: &str, said: &mut String) {
+pub(crate) fn plain(mut text: &str, said: &mut String) {
     while let Some(at) = text.find('&') {
         said.push_str(&text[..at]);
         text = &text[at..];
@@ -686,17 +702,17 @@ fn plain(mut text: &str, said: &mut String) {
     said.push_str(text);
 }
 
-struct Tag<'a> {
-    name: &'a str,
+pub(crate) struct Tag<'a> {
+    pub(crate) name: &'a str,
     spaces: Vec<(String, bool)>,
     /// Whether it is the end of an element, or all of an empty one.
-    closes: bool,
-    is_empty: bool,
+    pub(crate) closes: bool,
+    pub(crate) is_empty: bool,
 }
 
 impl<'a> Tag<'a> {
     /// Reads from the `<` to behind the `>`.
-    fn read(rest: &mut &'a str) -> Option<Self> {
+    pub(crate) fn read(rest: &mut &'a str) -> Option<Self> {
         let mut quote = None;
         let end = rest.char_indices().find(|&(_, c)| {
             match (quote, c) {
@@ -805,6 +821,7 @@ mod tests {
             let reply = Reply {
                 status,
                 headers: headers.map(|(n, v)| (n.into(), v.into())).collect(),
+                ..Reply::default()
             };
             if status < 300 {
                 for piece in text.as_bytes().chunks(4) {

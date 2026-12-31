@@ -140,7 +140,12 @@ pub fn save_there(
             break;
         }
     }
-    let spare = match device::write_private(&beside, size, &mut Stoppable(from, progress)) {
+    let whole = device::appears_whole(path);
+    let mut write_beside = || match whole {
+        true => Err(io::ErrorKind::PermissionDenied.into()),
+        false => device::write_private(&beside, size, &mut Stoppable(from, progress)),
+    };
+    let spare = match write_beside() {
         Ok(()) => true,
         // Files may be written there, but not made.
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied && !stopped() => false,
@@ -172,11 +177,17 @@ pub fn save_there(
     if spare {
         let _ = device::flush(&beside);
     }
-    let taken = Progress::default();
-    if let Err(error) = device::rewrite(path, size, &mut Stoppable(from, &taken)) {
+    let own = Progress::default();
+    // What is there stays whole until the end, so this may be stopped.
+    let taken = if whole { progress } else { &own };
+    if let Err(error) = device::rewrite(path, size, &mut Stoppable(from, taken)) {
+        if whole && stopped() {
+            return Err(Failure::Cancelled);
+        }
         // A half may be as long as the old file, and as new: many servers tell
         // whole seconds only. So the stamp alone says nothing.
-        let nothing_sent = taken.done.load(Ordering::Relaxed) == 0
+        let nothing_sent = whole
+            || taken.done.load(Ordering::Relaxed) == 0
             || error.kind() == io::ErrorKind::PermissionDenied;
         let untouched =
             nothing_sent && now.is_some() && stamp(path).is_ok_and(|after| after == now);

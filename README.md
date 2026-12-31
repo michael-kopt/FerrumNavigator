@@ -11,10 +11,11 @@ A keyboard-driven file manager with two panels for Windows 11 (x64), written in 
 - Files on Android phones, tablets and cameras, connected by USB or linked with Phone Link
 - Servers over SSH (SFTP), with the SSH client, the keys and the `~/.ssh/config` of Windows; browse, view, copy and move both ways, going on after a lost connection; copy within a server, which does it by itself, and from one server to another; rename, delete, owner, group and permissions, and editing there, also with your own editor; send commands; work as root through `sudo`
 - Servers with WebDAV over HTTPS or HTTP: browse, view, edit, copy and move both ways, rename and delete
+- S3 buckets, at Amazon and at services that work like it, signed in to with the profiles of the AWS CLI (which is needed and not included)
 - Docker containers on this computer and on servers with SSH: their files in a panel, without anything installed in them
 - Pictures in the viewer and the quick view, also HEIC, WebP, AVIF and RAW, as far as Windows has the decoders
 - Multi-rename with undo, branch view, tabs, quick filter and file search
-- Compare panels, and synchronize folders one way or both ways
+- Compare panels, and synchronize folders one way or both ways, also with servers and containers
 - Quick with 100,000 files in a folder
 
 ## Install

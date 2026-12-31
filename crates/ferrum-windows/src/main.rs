@@ -59,6 +59,7 @@ mod probe;
 #[cfg(windows)]
 mod properties;
 #[cfg(windows)]
+mod s3;
 mod servers_window;
 #[cfg(windows)]
 mod settings_window;

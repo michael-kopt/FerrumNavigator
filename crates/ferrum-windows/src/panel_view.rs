@@ -595,6 +595,7 @@ impl PanelView {
             Some(letter) => letter,
             None if root.is_empty() => "",
             None if device::is_web(root.as_ref()) => "DAV",
+            None if device::is_s3(root.as_ref()) => "S3",
             None if device::is_container(root.as_ref()) => "CT",
             None if device::is_server(root.as_ref()) => "SSH",
             None if device::is_on(root.as_ref()) => "USB",

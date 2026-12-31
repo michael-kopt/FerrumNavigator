@@ -1,0 +1,4 @@
+s3.configure -user ann -access_key fntestann -secret_key protects/nothing+1 -actions Admin,Read,Write,List,Tagging -apply
+s3.configure -user reader -access_key fntestreader -secret_key protects/nothing+2 -actions Read,List -apply
+s3.bucket.create -name photos
+s3.bucket.create -name other

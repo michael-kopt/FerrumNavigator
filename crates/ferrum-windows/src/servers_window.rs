@@ -2,6 +2,8 @@
 //! of OpenSSH, which can only be connected to here.
 
 use std::cell::{Cell, RefCell};
+use std::io;
+use std::sync::mpsc::Receiver;
 
 use ferrum_core::servers::{Protocol, Server};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -10,9 +12,10 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_NUMBER,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
-    PostMessageW, SendMessageW, SetWindowTextW, WM_COMMAND, WS_BORDER, WS_TABSTOP, WS_VSCROLL,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST,
+    ES_AUTOHSCROLL, ES_NUMBER, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, PostMessageW, SW_HIDE, SW_SHOWNA, SendMessageW,
+    SetWindowTextW, ShowWindow, WM_COMMAND, WS_BORDER, WS_TABSTOP, WS_VSCROLL,
 };
 use windows::core::HSTRING;
 
@@ -33,7 +36,13 @@ const ID_NOTE: u16 = 107;
 const ID_PROTOCOL: u16 = 108;
 /// The fields, in the order of [`FIELDS`].
 const ID_FIELD: u16 = 110;
+/// The profiles of the AWS CLI, in the place of the user.
+const ID_PROFILE: u16 = 120;
+/// Their labels.
+const ID_LABEL: u16 = 130;
 
+const HOST: u16 = 1;
+const USER: u16 = 2;
 const PORT: u16 = 3;
 const KEY: u16 = 4;
 
@@ -41,6 +50,12 @@ const WEB_NOTE: &str = "Only the address is needed; a whole one with its folder 
                         Passwords are asked for and never saved.";
 const PLAIN_NOTE: &str = "Without encryption everyone on the way can read the files and the \
                           password. Use it only in a network that you trust.";
+
+const S3_NOTE: &str = "The AWS CLI signs in with this profile, also at other services if it has \
+                       their endpoint_url. Keys are never saved here. Without a bucket all of \
+                       them are shown.";
+const NO_CLI: &str = "The AWS CLI is needed for S3 and was not found. Get it from \
+                      aws.amazon.com/cli, then run in a terminal: aws configure";
 
 const NOTE: &str = "Only the address is needed. Without a private key your usual ones in .ssh are \
                     used. Passwords are asked for and never saved. Those of .ssh\\config are \
@@ -108,6 +123,7 @@ pub fn open(
     let edited = RefCell::new(edited);
     let connects = Cell::new(false);
     let testing: RefCell<Option<Testing>> = RefCell::new(None);
+    let profiles: RefCell<Option<Receiver<io::Result<Vec<String>>>>> = RefCell::new(None);
     let build = |dialog: HWND| {
         build(dialog);
         show(dialog, &edited.borrow());
@@ -189,6 +205,9 @@ pub fn open(
             }
         }
         Event::Tick => {
+            if protocol(dialog) == Protocol::S3 {
+                offer_profiles(dialog, &mut profiles.borrow_mut());
+            }
             let said = testing.borrow().as_ref().map(|t| t.said.try_recv());
             let Some(Ok(result)) = said else {
                 return;
@@ -260,6 +279,24 @@ fn protocol(dialog: HWND) -> Protocol {
         .unwrap_or_default()
 }
 
+/// Asks the AWS CLI for its profiles once, and puts them into the list.
+fn offer_profiles(dialog: HWND, asked: &mut Option<Receiver<io::Result<Vec<String>>>>) {
+    let told = asked.get_or_insert_with(crate::s3::profiles).try_recv();
+    match told {
+        Ok(Ok(names)) => {
+            for name in names {
+                let name = HSTRING::from(name);
+                let list = item(dialog, ID_PROFILE);
+                send(list, CB_ADDSTRING, 0, name.as_ptr() as isize);
+            }
+        }
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+            set(item(dialog, ID_NOTE), NO_CLI);
+        }
+        _ => {}
+    }
+}
+
 /// Shows what goes with the chosen protocol.
 fn fit(dialog: HWND, can_change: bool) {
     let protocol = protocol(dialog);
@@ -267,16 +304,38 @@ fn fit(dialog: HWND, can_change: bool) {
         Protocol::Sftp => NOTE,
         Protocol::Webdav => WEB_NOTE,
         Protocol::WebdavPlain => PLAIN_NOTE,
+        Protocol::S3 => S3_NOTE,
     };
     set(item(dialog, ID_NOTE), note);
-    for id in [ID_FIELD + KEY, ID_BROWSE] {
+    let is_s3 = protocol == Protocol::S3;
+    let labels = match is_s3 {
+        true => ["&Bucket:", "&AWS profile:"],
+        false => [FIELDS[usize::from(HOST)], FIELDS[usize::from(USER)]],
+    };
+    for (index, label) in [HOST, USER].into_iter().zip(labels) {
+        set(item(dialog, ID_LABEL + index), label);
+    }
+    let on = [
+        (ID_FIELD + PORT, !is_s3),
+        (ID_FIELD + KEY, protocol == Protocol::Sftp),
+        (ID_BROWSE, protocol == Protocol::Sftp),
+        (ID_PROFILE, true),
+    ];
+    for (id, on) in on {
         // SAFETY: changes a live child.
-        let _ = unsafe { EnableWindow(item(dialog, id), can_change && !protocol.is_web()) };
+        let _ = unsafe { EnableWindow(item(dialog, id), can_change && on) };
+    }
+    for (id, shown) in [(ID_FIELD + USER, !is_s3), (ID_PROFILE, is_s3)] {
+        // SAFETY: shows or hides a live child.
+        let _ = unsafe { ShowWindow(item(dialog, id), if shown { SW_SHOWNA } else { SW_HIDE }) };
     }
 }
 
 fn focus_field(dialog: HWND, field: u16) {
-    let field = item(dialog, ID_FIELD + field);
+    let field = match field {
+        USER if protocol(dialog) == Protocol::S3 => item(dialog, ID_PROFILE),
+        field => item(dialog, ID_FIELD + field),
+    };
     // SAFETY: moves the focus to a live child.
     let _ = unsafe { SetFocus(Some(field)) };
     send(field, EM_SETSEL, 0, -1);
@@ -288,11 +347,15 @@ fn take(dialog: HWND, edited: &RefCell<Edited>) -> bool {
         return true;
     };
     let field = |index: u16| get_text(item(dialog, ID_FIELD + index));
+    let protocol = protocol(dialog);
     let server = Server {
-        protocol: protocol(dialog),
+        protocol,
         name: field(0),
         host: field(1),
-        user: field(2),
+        user: match protocol {
+            Protocol::S3 => get_text(item(dialog, ID_PROFILE)),
+            _ => field(2),
+        },
         port: field(3),
         key: field(4),
         folder: field(5),
@@ -341,6 +404,7 @@ fn show(dialog: HWND, edited: &Edited) {
     for (index, text) in (0..).zip(texts) {
         set(item(dialog, ID_FIELD + index), text);
     }
+    set(item(dialog, ID_PROFILE), &server.user);
     let fields = ID_FIELD..ID_FIELD + FIELDS.len() as u16;
     for id in [ID_CONNECT, ID_TEST] {
         // SAFETY: changes a live child.
@@ -387,7 +451,8 @@ fn build(dialog: HWND) {
     }
     for (index, label) in (0u16..).zip(FIELDS) {
         let y = 25 + 18 * i32::from(index);
-        child(dialog, WC_STATICW, label, 0, 0, [112, y + 2, 50, 9]);
+        let place = [112, y + 2, 50, 9];
+        child(dialog, WC_STATICW, label, 0, ID_LABEL + index, place);
         let (width, digits) = match index {
             PORT => (40, ES_NUMBER),
             KEY => (140, 0),
@@ -398,6 +463,11 @@ fn build(dialog: HWND) {
         child(dialog, WC_EDITW, "", style, ID_FIELD + index, place);
         if index == PORT {
             send(item(dialog, ID_FIELD + index), EM_SETLIMITTEXT, 5, 0);
+        }
+        if index == USER {
+            let style = tab | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32;
+            let place = [165, y, 158, 100];
+            child(dialog, WC_COMBOBOXW, "", style, ID_PROFILE, place);
         }
         if index == KEY {
             button("\u{2026}", ID_BROWSE, [308, y, 15, 14]);

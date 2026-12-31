@@ -35,6 +35,7 @@ pub mod rar;
 mod rar_key;
 pub mod rename;
 pub mod rename_job;
+pub mod s3;
 pub mod search;
 pub mod servers;
 pub mod settings;

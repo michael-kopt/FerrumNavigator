@@ -14,12 +14,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::HSTRING;
 
 use crate::dialogs::{self, Dialog, Event, child, item};
-use crate::{containers, dav, shells, ssh};
+use crate::{containers, dav, s3, shells, ssh};
 
 /// Their addresses: servers by name, then containers.
 pub fn all() -> Vec<PathBuf> {
     let mut servers = ssh::connected();
     servers.extend(dav::connected());
+    servers.extend(s3::connected());
     let by_name = |root: &PathBuf| {
         let name = device::name_of(root).unwrap_or_default().to_lowercase();
         (name, device::is_as_root(root))
@@ -60,6 +61,7 @@ pub fn label(root: &Path) -> (String, &'static str) {
     let kind = match root {
         _ if device::is_container(root) => "Container",
         _ if device::is_web(root) => "WebDAV",
+        _ if device::is_s3(root) => "S3",
         _ => "SSH",
     };
     (name, kind)
@@ -92,6 +94,8 @@ pub fn end(place: &Path) {
         shells::forget_place(place);
     } else if device::is_web(place) {
         dav::disconnect(&name);
+    } else if device::is_s3(place) {
+        s3::disconnect(&name);
     } else {
         ssh::disconnect(&name, device::is_as_root(place));
     }
