@@ -15,11 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate::device::{self, Shown};
 use crate::job::{FileId, FileOps, JobError};
 use crate::journal::{Journal, Record, Task};
 use crate::loader::Waker;
 use crate::plan::Stamp;
 use crate::rename::{self, Check, Group, Item, Move};
+use crate::sftp::carry::is_lost;
 
 /// What tells whether something is still the item it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,7 +190,7 @@ impl Outcome {
         };
         let reasons = |all: &[(PathBuf, String)]| {
             all.iter()
-                .map(|(path, why)| format!("{}: {why}", path.display()))
+                .map(|(path, why)| format!("{}: {why}", path.shown()))
                 .collect()
         };
         let mut text = list("Nothing was renamed:", reasons(&self.problems));
@@ -197,7 +199,7 @@ impl Outcome {
         text += &list(
             "These could not be put back and have another name now:",
             misplaced
-                .map(|(old, now)| format!("{} is now {}", old.display(), now.display()))
+                .map(|(old, now)| format!("{} is now {}", old.shown(), now.shown()))
                 .collect(),
         );
         if self.not_done > 0 {
@@ -296,13 +298,22 @@ pub fn run(
     let proposed: Vec<_> = work.names.iter().cloned().map(Ok).collect();
     let checks = rename::check(&work.items, &proposed, Some(&folders));
     let mut known = Vec::with_capacity(work.items.len());
+    let current = |path: &Path| {
+        if !device::is_server(path) {
+            return Known::read(ops, path);
+        }
+        // The folder was listed just now.
+        let folder = path.parent().and_then(|folder| folders.get(folder));
+        let name = path.file_name().and_then(|name| name.to_str());
+        Ok(folder.zip(name).and_then(|(f, n)| f.known.get(n).copied()))
+    };
     for ((item, check), expected) in work.items.iter().zip(checks).zip(&work.expected) {
         let mut now = None;
         let problem = match check {
             Check::Same => None,
             Check::Problem(text) => Some(text),
             Check::Waiting => Some("Its folder was not read".to_owned()),
-            Check::Ready => match Known::read(ops, &item.path) {
+            Check::Ready => match current(&item.path) {
                 Err(error) => Some(JobError::from(error).to_string()),
                 Ok(None) => Some("It is not there any more".to_owned()),
                 Ok(Some(found)) => {
@@ -352,11 +363,12 @@ pub fn run(
         journal,
         step: 0,
         done,
+        lost: false,
     };
     for group in &groups {
         let items = group.moves.len() - usize::from(group.cycle);
         if group.cycle {
-            if cancel.load(Ordering::Relaxed) {
+            if runner.lost || cancel.load(Ordering::Relaxed) {
                 outcome.not_done += items;
             } else {
                 runner.cycle(group, work, &mut outcome);
@@ -365,7 +377,7 @@ pub fn run(
         }
         let mut stopped = false;
         for one in &group.moves {
-            if stopped || cancel.load(Ordering::Relaxed) {
+            if stopped || runner.lost || cancel.load(Ordering::Relaxed) {
                 outcome.not_done += 1;
                 continue;
             }
@@ -399,10 +411,15 @@ struct Runner<'a> {
     journal: Option<Journal>,
     step: usize,
     done: &'a AtomicUsize,
+    /// The server does not answer any more, so nothing else is tried.
+    lost: bool,
 }
 
 impl Runner<'_> {
     fn rename(&mut self, one: &Move, back: bool) -> Result<(), String> {
+        if self.lost {
+            return Err("The server does not answer".to_owned());
+        }
         let (from, to) = if back {
             (&one.to, &one.from)
         } else {
@@ -415,7 +432,16 @@ impl Runner<'_> {
                 .map_err(|e| format!("The record cannot be written: {e}"))?;
         }
         self.step += 1;
-        let result = self.ops.rename(from, to, false);
+        let result = match self.ops.rename(from, to, false) {
+            Err(error) if device::is_server(from) && is_lost(&error) => {
+                self.after_a_break(from, to, error)
+            }
+            result => result,
+        };
+        if self.lost {
+            // The step stays open in the record: nobody knows how it ended.
+            return Err("The connection was lost. It has its old name or the new one".to_owned());
+        }
         if let Some(journal) = &mut self.journal {
             let _ = journal.end(result.is_ok());
         }
@@ -423,6 +449,23 @@ impl Runner<'_> {
             self.done.fetch_add(1, Ordering::Relaxed);
         }
         result.map_err(|e| JobError::from(e).to_string())
+    }
+
+    /// The answer to a rename did not arrive: looks whether it was done, and
+    /// otherwise does it again, once.
+    fn after_a_break(&mut self, from: &Path, to: &Path, error: io::Error) -> io::Result<()> {
+        let there = |path: &Path| match (path.parent(), path.file_name()) {
+            (Some(folder), Some(name)) => self.ops.stat(folder, name).map(|found| found.is_some()),
+            _ => Ok(false),
+        };
+        let result = match there(from).and_then(|old| Ok((old, there(to)?))) {
+            Ok((true, false)) => self.ops.rename(from, to, false),
+            Ok((false, true)) => Ok(()),
+            Ok(_) => Err(error),
+            Err(error) => Err(error),
+        };
+        self.lost = result.as_ref().is_err_and(is_lost);
+        result
     }
 
     fn cycle(&mut self, group: &Group, work: &Work, outcome: &mut Outcome) {
@@ -466,6 +509,7 @@ mod tests {
     use crate::job::{Keep, Losses};
     use crate::journal;
     use crate::loader::{Enumerator, StdEnumerator};
+    use crate::testing::FolderDevice;
     use std::ffi::OsStr;
     use std::fs;
     use std::ops::ControlFlow;
@@ -480,9 +524,15 @@ mod tests {
             dir: &Path,
             sink: &mut dyn FnMut(Entry) -> ControlFlow<()>,
         ) -> io::Result<()> {
+            if device::is_on(dir) {
+                return device::enumerate(dir, sink);
+            }
             StdEnumerator.enumerate(dir, sink)
         }
         fn stat(&self, dir: &Path, name: &OsStr) -> io::Result<Option<Entry>> {
+            if device::is_on(dir) {
+                return device::stat(&dir.join(name));
+            }
             StdEnumerator.stat(dir, name)
         }
     }
@@ -491,6 +541,9 @@ mod tests {
         fn rename(&self, source: &Path, target: &Path, _replace: bool) -> io::Result<()> {
             let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
             (self.0)(&format!("{}>{}", name(source), name(target)))?;
+            if device::is_on(source) {
+                return device::rename(source, target, false);
+            }
             let case_only = name(source).to_lowercase() == name(target).to_lowercase();
             if !case_only && fs::symlink_metadata(target).is_ok() {
                 return Err(io::ErrorKind::AlreadyExists.into());
@@ -764,6 +817,7 @@ mod tests {
                     journal: Some(Journal::create(&record, "9", 5).unwrap()),
                     step: 0,
                     done: &done,
+                    lost: false,
                 };
                 let moves: Vec<_> = groups.iter().flat_map(|g| &g.moves).collect();
                 for one in &moves[..stop] {
@@ -790,6 +844,126 @@ mod tests {
                 job.dismiss(false);
             }
         }
+    }
+
+    fn on_server(server: &FolderDevice, pairs: &[(&str, &str)]) -> Work {
+        let home = server.root().join("Storage");
+        let item = |name: &str| Item {
+            path: home.join(name),
+            is_folder: false,
+            size: 0,
+            modified: None,
+        };
+        let items = pairs.iter().map(|(old, _)| item(old)).collect();
+        Work::new(items, pairs.iter().map(|(_, new)| (*new).into()).collect())
+    }
+
+    #[test]
+    fn items_on_a_server_get_names_and_give_them_back() {
+        let t = Temp::new("server", &[]);
+        let server = FolderDevice::serve("rename-server");
+        for name in ["1", "2", "a"] {
+            server.put(&format!("Storage/{name}"), name);
+        }
+        let before = server.files();
+        let work = on_server(&server, &[("1", "2"), ("2", "1"), ("a", "b")]);
+        let outcome = t.run(&work, &Ops(fine), &GO);
+        assert!(outcome.is_clean(), "{}", outcome.text());
+        assert_eq!(
+            server.files(),
+            ["Storage/1=2", "Storage/2=1", "Storage/b=a"]
+        );
+        let undo = Work::undo(&outcome.renamed);
+        let outcome = t.run(&undo, &Ops(fine), &GO);
+        assert!(outcome.is_clean(), "{}", outcome.text());
+        assert_eq!(server.files(), before);
+        // Another file with that name now.
+        let done = t.run(&on_server(&server, &[("a", "b")]), &Ops(fine), &GO);
+        server.put("Storage/b", "something else");
+        let outcome = t.run(&Work::undo(&done.renamed), &Ops(fine), &GO);
+        assert_eq!(outcome.problems.len(), 1);
+        assert!(outcome.text().contains("ssh://rename-server/Storage/b: "));
+    }
+
+    #[test]
+    fn a_lost_connection_leaves_nothing_in_doubt_that_can_be_known() {
+        let t = Temp::new("lost", &[]);
+        let server = FolderDevice::serve("rename-lost");
+        let home = server.root().join("Storage");
+        let broken = || io::Error::from(io::ErrorKind::ConnectionAborted);
+        for done_before in [false, true] {
+            server.put("Storage/a", "a");
+            server.put("Storage/c", "c");
+            let work = on_server(&server, &[("a", "b"), ("c", "d")]);
+            let (home, first) = (home.clone(), AtomicBool::new(true));
+            let hook = move |step: &str| {
+                if step != "a>b" || !first.swap(false, Ordering::Relaxed) {
+                    return Ok(());
+                }
+                if done_before {
+                    device::rename(&home.join("a"), &home.join("b"), false)?;
+                }
+                Err(broken())
+            };
+            let outcome = t.run(&work, &Ops(hook), &GO);
+            assert!(outcome.is_clean(), "{}", outcome.text());
+            assert_eq!(server.files(), ["Storage/b=a", "Storage/d=c"]);
+            for name in ["b", "d"] {
+                device::remove(&home_of(&server).join(name)).unwrap();
+            }
+        }
+        // It does not come back: nothing else is tried, and the record says
+        // what was done.
+        for name in ["1", "a", "c"] {
+            server.put(&format!("Storage/{name}"), name);
+        }
+        let work = on_server(&server, &[("1", "2"), ("a", "b"), ("c", "d")]);
+        let hook = move |step: &str| match step {
+            "1>2" => Ok(()),
+            _ => Err(broken()),
+        };
+        let outcome = t.run(&work, &Ops(hook), &GO);
+        assert_eq!((outcome.renamed.len(), outcome.failed.len()), (1, 1));
+        assert_eq!(outcome.not_done, 1);
+        assert_eq!(t.records(), 0);
+        assert_eq!(
+            server.files(),
+            ["Storage/2=1", "Storage/a=a", "Storage/c=c"]
+        );
+    }
+
+    #[test]
+    fn a_crash_while_renaming_on_a_server_is_told_without_asking_it() {
+        let t = Temp::new("told", &[]);
+        let home = &device::server_root("gone").join("home");
+        let record = Record {
+            dir: t.0.join("jobs"),
+            task: Task::Rename,
+            from: home.to_path_buf(),
+            to: home.to_path_buf(),
+        };
+        let mut journal = Journal::create(&record, "9", 2).unwrap();
+        let step = |from: &str, to: &str| (home.join(from), home.join(to));
+        let (from, to) = step("a", "b");
+        journal.begin_rename(0, &from, &to, None).unwrap();
+        journal.end(true).unwrap();
+        let (from, to) = step("c", "d");
+        journal.begin_rename(1, &from, &to, None).unwrap();
+        drop(journal);
+        let job = journal::interrupted(&record.dir).remove(0);
+        let renamed = job.renamed(&Ops(|_: &str| unreachable!()));
+        assert_eq!(renamed.len(), 1);
+        let text = job.text(&renamed, |_| "now".to_owned());
+        assert!(text.contains("Folder: ssh://gone/home"), "{text}");
+        assert!(
+            text.contains("a is now b") && text.contains("c or d"),
+            "{text}"
+        );
+        job.dismiss(false);
+    }
+
+    fn home_of(server: &FolderDevice) -> PathBuf {
+        server.root().join("Storage")
     }
 
     #[test]

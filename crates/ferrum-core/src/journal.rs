@@ -335,7 +335,10 @@ impl Interrupted {
                     when(header.started)
                 );
             }
-            Task::Rename => return Self::rename_text(renamed, header, &when),
+            Task::Rename => {
+                let open = self.current.as_ref().filter(|c| c.kind == "rename");
+                return Self::rename_text(renamed, open, header, &when);
+            }
         };
         let (from, to) = match header.task {
             Task::Sync => ("Left", "Right"),
@@ -368,26 +371,39 @@ impl Interrupted {
 
     fn rename_text(
         renamed: &[Renamed],
+        open: Option<&Current>,
         header: &Header,
         when: &dyn Fn(SystemTime) -> String,
     ) -> String {
-        const SHOWN: usize = 5;
+        let on_server = crate::device::is_on(&header.from);
+        // There is no other way back than by hand.
+        let most = if on_server { 20 } else { 5 };
+        let name = |path: &Path| {
+            let name = path.file_name().unwrap_or_default().display().to_string();
+            crate::servers::readable(&name)
+        };
         let mut text = format!(
             "Renaming was interrupted.\n\nFolder: {}\nStarted: {}\nItems with a new name now: {}",
             header.from.shown(),
             when(header.started),
             renamed.len()
         );
-        for one in renamed.iter().take(SHOWN) {
-            let name = |path: &Path| path.file_name().unwrap_or_default().display().to_string();
+        for one in renamed.iter().take(most) {
             text.push_str(&format!(
                 "\n    {} is now {}",
                 name(&one.from),
                 name(&one.to)
             ));
         }
-        if renamed.len() > SHOWN {
-            text.push_str(&format!("\n    and {} more", renamed.len() - SHOWN));
+        if renamed.len() > most {
+            text.push_str(&format!("\n    and {} more", renamed.len() - most));
+        }
+        if let Some(open) = open.filter(|_| on_server) {
+            text.push_str(&format!(
+                "\n\nThis one has its old name or the new one:\n    {} or {}",
+                name(&open.source),
+                name(&open.target)
+            ));
         }
         text.push_str("\n\nNothing will be continued by itself.");
         text
@@ -396,7 +412,9 @@ impl Interrupted {
     /// For a multi-rename: the items that have another name now than at the
     /// start, going by the record and by what is on the disk.
     pub fn renamed(&self, ops: &dyn FileOps) -> Vec<Renamed> {
-        let there = |path: &Path| fs::symlink_metadata(path).is_ok();
+        // A server is not connected now; what was finished there is known from
+        // the record alone.
+        let there = |path: &Path| !crate::device::is_on(path) && fs::symlink_metadata(path).is_ok();
         let cut_short = self
             .current
             .iter()
@@ -414,10 +432,11 @@ impl Interrupted {
         }
         now.retain(|r| {
             r.from != r.to
-                && match (r.known, Known::read(ops, &r.to)) {
-                    (Some(then), Ok(Some(now))) => then.is_still(&now),
-                    _ => there(&r.to),
-                }
+                && (crate::device::is_on(&r.to)
+                    || match (r.known, Known::read(ops, &r.to)) {
+                        (Some(then), Ok(Some(now))) => then.is_still(&now),
+                        _ => there(&r.to),
+                    })
         });
         now
     }

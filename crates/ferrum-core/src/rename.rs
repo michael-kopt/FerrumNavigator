@@ -30,11 +30,14 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::device::Shown;
 use regex::{Captures, NoExpand, Regex, RegexBuilder};
 
 use crate::fileops::name_problem;
 use crate::job::FileOps;
-use crate::tuning;
+use crate::plan::Stamp;
+use crate::rename_job::Known;
+use crate::{device, servers, tuning};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Case {
@@ -223,9 +226,31 @@ impl Item {
         self.path.file_name()?.to_str()
     }
 
+    /// A new name as it is in paths: servers allow more than Windows does,
+    /// some of which has to be written in another way here.
+    pub fn new_name(&self, typed: String) -> Result<String, String> {
+        // That is for `check` to say.
+        if !device::is_server(&self.path) || typed.trim().is_empty() {
+            return Ok(typed);
+        }
+        if matches!(&*typed, "." | "..") {
+            return Err(format!("\"{typed}\" cannot be the name of an item"));
+        }
+        servers::typed_name(&typed)
+    }
+
+    /// A name of this item, or a new one, as people read and type it.
+    pub fn readable(&self, name: &str) -> String {
+        match device::is_server(&self.path) {
+            true => servers::as_typed(name),
+            false => name.to_owned(),
+        }
+    }
+
     /// The name in its two parts, for showing.
     pub fn parts(&self) -> (String, String) {
         let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        let name = self.readable(&name);
         let (stem, extension) = split(&name, self.is_folder);
         (stem.to_owned(), extension.to_owned())
     }
@@ -234,7 +259,7 @@ impl Item {
     pub fn field(&self, field: Field) -> String {
         let folder = |path: Option<&Path>| {
             let name = path.and_then(Path::file_name).unwrap_or_default();
-            name.to_string_lossy().into_owned()
+            self.readable(&name.to_string_lossy())
         };
         match field {
             Field::Name => self.parts().0,
@@ -242,7 +267,7 @@ impl Item {
             Field::Both => folder(Some(&self.path)),
             Field::Parent => folder(Some(self.folder())),
             Field::Grandparent => folder(self.folder().parent()),
-            Field::Path => self.path.to_string_lossy().into_owned(),
+            Field::Path => self.path.shown(),
         }
     }
 }
@@ -797,7 +822,7 @@ impl Renamer {
         if !self.name_only {
             new = replace(new);
         }
-        Ok(change_case(&new, item.is_folder, self.case))
+        item.new_name(change_case(&new, item.is_folder, self.case))
     }
 }
 
@@ -1020,6 +1045,8 @@ pub struct FolderState {
     pub case_sensitive: bool,
     names: HashSet<String>,
     error: Option<String>,
+    /// On a server also what the items are, as asking for each takes its time.
+    pub(crate) known: HashMap<String, Known>,
 }
 
 pub type Folders = HashMap<PathBuf, FolderState>;
@@ -1041,12 +1068,21 @@ pub fn read_folders(ops: &dyn FileOps, items: &[Item]) -> Folders {
         if folders.contains_key(folder) {
             continue;
         }
+        let on_server = device::is_server(folder);
         let mut state = FolderState {
-            case_sensitive: ops.case_sensitive(folder),
+            case_sensitive: on_server || ops.case_sensitive(folder),
             ..FolderState::default()
         };
         let listed = ops.enumerate(folder, &mut |entry| {
             let name = entry.name().to_string_lossy();
+            if on_server {
+                let known = Known {
+                    is_folder: entry.is_dir(),
+                    stamp: Stamp::of(&entry),
+                    id: None,
+                };
+                state.known.insert(name.clone().into_owned(), known);
+            }
             state.names.insert(key(&name, state.case_sensitive));
             ControlFlow::Continue(())
         });
@@ -1108,7 +1144,9 @@ pub fn check(
             if name.contains(['\\', '/']) {
                 return problem("A name cannot contain \\ or /");
             }
-            if let Some(text) = name_problem(name) {
+            if !device::is_server(&item.path)
+                && let Some(text) = name_problem(name)
+            {
                 return Check::Problem(text);
             }
             if name.encode_utf16().count() > 255 {
@@ -1568,7 +1606,7 @@ mod tests {
         FolderState {
             case_sensitive,
             names: names.iter().map(|n| key(n, case_sensitive)).collect(),
-            error: None,
+            ..FolderState::default()
         }
     }
 
@@ -1618,6 +1656,58 @@ mod tests {
         }
         assert_eq!(ok(&["/a/x"], &[&"l".repeat(256)]), "!");
         assert_eq!(ok(&["/unread/x"], &["q"]), "?");
+    }
+
+    #[test]
+    fn names_on_a_server_follow_its_rules() {
+        let home = &device::server_root("nas").join("home");
+        let on = |name: &str| Item {
+            path: home.join(name),
+            is_folder: false,
+            size: 0,
+            modified: None,
+        };
+        let odd = servers::shown_name(b"a:b");
+        let folders = Folders::from([(home.clone(), state(&["x", "X", "y", &odd], true))]);
+        let checked = |old: &str, new: &str| {
+            let item = on(old);
+            let name = item.new_name(new.to_owned());
+            check(&[item], &[name], Some(&folders)).remove(0)
+        };
+        for good in ["Y", "con", "a.", "what?", "a|b", "\"q\"", "<1>", "c:d"] {
+            assert_eq!(checked("y", good), Check::Ready, "{good}");
+        }
+        for bad in [
+            "",
+            " ",
+            "X",
+            "a/b",
+            r"a\b",
+            "a:b",
+            ".",
+            "..",
+            &"é".repeat(128),
+        ] {
+            assert!(matches!(checked("y", bad), Check::Problem(_)), "{bad}");
+        }
+        // Colons are found, shown and typed as such.
+        let item = on(&odd);
+        assert_eq!(item.parts().0, "a:b");
+        let rules = Rules {
+            find: ":".to_owned(),
+            replace: "-".to_owned(),
+            ..Rules::default()
+        };
+        let clock = Clock {
+            parts: &|_| None,
+            date: &|_| None,
+            time: &|_| None,
+        };
+        let propose = |rules: &Rules| Renamer::new(rules).unwrap().propose(&item, 0, clock);
+        assert_eq!(propose(&rules).as_deref(), Ok("a-b"));
+        assert_eq!(propose(&Rules::default()), Ok(odd.clone()), "the same name");
+        assert_eq!(propose(&masks("[-1-]", "")).as_deref(), Ok("b"));
+        assert_eq!(propose(&masks("[P]", "")).as_deref(), Ok("home"));
     }
 
     #[test]

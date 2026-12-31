@@ -80,7 +80,6 @@ Chord @() 0x72; $viewer = [IntPtr]::Zero; [void](WaitFor { $script:viewer = [W]:
 Check 'F3 opens a file' ([V]::Title($viewer) -match 'hostname') ([V]::Title($viewer))
 if ($viewer -ne $main) { Chord @() 0x1B $viewer }
 Chord @(0x11) 0x51; Start-Sleep -Milliseconds 800; Picture 'quick'; Chord @(0x11) 0x51
-$said = Refused @(0x11) 0x4D; Check 'several names at once are for later' ($said -match 'one at a time') $said
 
 # Copying from there
 $there = "${TestRoot}server\root\home"; $home2 = 'ssh://fntest/home'
@@ -128,6 +127,23 @@ Check 'F6 moves a folder from there' (WaitFor { (Read-Text "$fx\right\tree\one.t
 Check 'the panel shows that it is gone' (WaitFor { @(Names) -notcontains 'tree' }) "$(Names)"
 Open 'mover' 0x75; To "$home2/sub/"; Click 1; [void](Closed)
 Check 'F6 moves within the server' (WaitFor { [IO.File]::Exists("$there\sub\mover.txt") -and -not [IO.File]::Exists("$there\mover.txt") }) "$(Get-ChildItem $there -Recurse -Name)"
+
+# Several names at once
+function MR { [V]::FindWindowW('FerrumRename', [IntPtr]::Zero) }
+function State { $h = MR; if ($h -ne [IntPtr]::Zero) { [V]::Part([W]::GetDlgItem($h, 131), 0) } }
+function Press-MR([int]$id) { [void][W]::PostMessage([W]::GetDlgItem((MR), $id), 0x00F5, 0, 0) }
+function Put-MR([int]$id, [string]$text) { $c = [W]::GetDlgItem((MR), $id); [void][W]::SetText($c, 0x0C, [IntPtr]::Zero, $text); [void][W]::SendMessage((MR), 0x111, [IntPtr](0x50000 + $id), $c) }
+function In-Many { (@(Get-ChildItem "$there\many" -Name) | Sort-Object) -join ' ' }
+[void][IO.Directory]::CreateDirectory("$there\many"); foreach ($n in 'a', 'b', 'c') { [IO.File]::WriteAllText("$there\many\$n.txt", $n) }
+Type-Path "$home2/many"; Key (@(0x24, 0x28) + @(0x2D) * 3); Chord @(0x11) 0x4D; [void](WaitFor { (State) -match '^To rename' })
+Put-MR 101 'File [C]'; [void](WaitFor { (State) -match '^To rename: 3' }); Picture 'multi-rename'
+Check 'the window lists what is on the server' ([F]::Item([W]::GetDlgItem((MR), 130), 0, 5) -eq "$home2/many") ([F]::Item([W]::GetDlgItem((MR), 130), 0, 5))
+Press-MR 1; [void](WaitFor { (State) -match '^Renamed' } 20000)
+Check 'several get new names at once' ((In-Many) -eq 'File 1.txt File 2.txt File 3.txt' -and (Read-Text "$there\many\File 1.txt") -eq 'a') "$(In-Many) | $(State)"
+Check 'and the panel follows' (WaitFor { @(Names) -contains 'File 2' }) "$(Names)"
+Press-MR 111; [void](WaitFor { (State) -match '^Old names' } 20000)
+Check 'Undo gives the old ones back' ((In-Many) -eq 'a.txt b.txt c.txt') "$(In-Many) | $(State)"
+[void][W]::PostMessage((MR), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); [void](WaitFor { (MR) -eq [IntPtr]::Zero }); [IO.Directory]::Delete("$there\many", $true); Type-Path $home2
 
 # Changing things there
 Add-Type 'using System;using System.Runtime.InteropServices;public static class M{[DllImport("user32.dll")]public static extern IntPtr SendMessageW(IntPtr h,uint m,IntPtr w,IntPtr l);}'

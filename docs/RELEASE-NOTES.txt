@@ -1,5 +1,11 @@
 FERRUM NAVIGATOR - RELEASE NOTES
 
+NEXT VERSION
+
+Servers and containers
+  - Multi-rename works on servers and in containers, with preview and Undo. Names
+    may have there what the server allows, and "a" and "A" are two names.
+
 VERSION 1.6
 
 Servers and containers in the panels

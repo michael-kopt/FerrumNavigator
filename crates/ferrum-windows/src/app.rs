@@ -2295,7 +2295,9 @@ impl App {
                 A::EditExternally if !self.on_server(side) => {
                     "The editor of this program (F4) opens files on a device."
                 }
-                A::MultiRename => "Files on a device can only be renamed one at a time.",
+                A::MultiRename if !self.on_server(side) => {
+                    "Files on a device can only be renamed one at a time."
+                }
                 A::Pack | A::Unpack => {
                     "Archives on a device cannot be made or opened. Copy the files to a folder on \
                      this computer first."
@@ -2740,7 +2742,8 @@ impl App {
         for job in jobs {
             let renamed = job.renamed(&WindowsOps);
             let text = job.text(&renamed, crate::format::date_time);
-            if !renamed.is_empty() {
+            // What is on a server can only be looked at when it is connected.
+            if renamed.first().is_some_and(|one| !device::is_on(&one.to)) {
                 self.offer_old_names(job, &text, &renamed);
                 continue;
             }

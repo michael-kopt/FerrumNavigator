@@ -808,11 +808,15 @@ impl Navigator {
     /// marks.
     pub fn items_renamed(&mut self, renamed: &[(PathBuf, PathBuf)]) -> Effects {
         let mut effects = Effects::default();
-        let fold = |path: &Path| path.to_string_lossy().to_lowercase();
         for side in [Side::Left, Side::Right] {
             let panel = &mut self.panels[side.index()];
             let Some(root) = panel.location().map(Path::to_path_buf) else {
                 continue;
+            };
+            let exact = device::is_server(&root);
+            let fold = |path: &Path| match path.to_string_lossy() {
+                name if exact => name.into_owned(),
+                name => name.to_lowercase(),
             };
             let below: HashMap<String, PathBuf> = renamed
                 .iter()

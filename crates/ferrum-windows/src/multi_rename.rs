@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ferrum_core::device::{self, Shown};
 use ferrum_core::rename::{
     self, Case, Check, Clock, Counter, Field, Folders, Item, Preset, Renamer, Rules, Typed,
 };
@@ -52,10 +53,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, HMENU, IDC_ARROW, IsChild, IsDialogMessageW, IsIconic, KillTimer, LoadCursorW,
     MSG, MoveWindow, NONCLIENTMETRICSW, PostMessageW, RegisterClassExW, SPI_GETNONCLIENTMETRICS,
     SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DPICHANGED,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -334,6 +336,7 @@ pub fn open(
         close();
     }
     let count = items.len();
+    let as_root = device::is_as_root(&root);
     let window = Window {
         hwnd: HWND::default(),
         main,
@@ -359,6 +362,10 @@ pub fn open(
     let Ok(hwnd) = create(window) else {
         return;
     };
+    if as_root {
+        // SAFETY: the new window of this thread, and a static text.
+        let _ = unsafe { SetWindowTextW(hwnd, w!("Multi-rename as root")) };
+    }
     if let Some(window) = window_of(hwnd) {
         window.send(ID_LIST, LVM_SETITEMCOUNT, count, 0);
         window.update_font();
@@ -905,7 +912,10 @@ impl Window {
         let items = self.items.borrow();
         let given = self.given.borrow().clone();
         let names: Vec<_> = match Renamer::new(&self.rules()) {
-            _ if given.is_some() => given.into_iter().flatten().map(Ok).collect(),
+            _ if given.is_some() => {
+                let given = items.iter().zip(given.into_iter().flatten());
+                given.map(|(item, name)| item.new_name(name)).collect()
+            }
             Ok(renamer) => items
                 .iter()
                 .enumerate()
@@ -1224,7 +1234,7 @@ impl Window {
         let mut text = String::from("\u{feff}");
         for (item, name) in self.items.borrow().iter().zip(self.names.borrow().iter()) {
             let old = item.field(Field::Both);
-            text.push_str(name.as_ref().unwrap_or(&old));
+            text.push_str(&name.as_ref().map_or(old, |name| item.readable(name)));
             text.push_str("\r\n");
         }
         let name = format!("New names {}.txt", std::process::id());
@@ -1735,13 +1745,13 @@ impl Window {
             0 => entry.parts().0,
             1 => entry.parts().1,
             2 => match self.names.borrow().get(row) {
-                Some(Ok(name)) => name.clone(),
+                Some(Ok(name)) => entry.readable(name),
                 _ => String::new(),
             },
             3 if entry.is_folder => "<DIR>".to_owned(),
             3 => group_digits(entry.size, &self.separator),
             4 => entry.modified.map(format::date_time).unwrap_or_default(),
-            5 => entry.folder().display().to_string(),
+            5 => entry.folder().shown(),
             _ => match self.checks.borrow().get(row) {
                 Some(Check::Problem(text)) => text.clone(),
                 Some(Check::Waiting) => "...".to_owned(),
@@ -1767,8 +1777,8 @@ fn results(outcome: &Outcome) -> String {
         let new = renamed.to.file_name().unwrap_or_default();
         text.push_str(&format!(
             "{}  \u{2192}  {}\n",
-            renamed.from.display(),
-            new.to_string_lossy()
+            renamed.from.shown(),
+            device::shown_below(&new.to_string_lossy())
         ));
     }
     let problems = outcome.text();

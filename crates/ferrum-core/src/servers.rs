@@ -351,6 +351,13 @@ pub fn readable(shown: &str) -> String {
     shown.chars().map(real).collect()
 }
 
+/// A name as it would be typed: with the colons that a path here cannot have.
+/// [`typed_name`] is the way back.
+pub fn as_typed(shown: &str) -> String {
+    let colon = |c| u32::from(c) == STAND_IN + 0x3A;
+    shown.replace(colon, ":")
+}
+
 /// A typed name for an item on a server, as it is in paths here. Servers allow
 /// more than Windows does.
 pub fn typed_name(typed: &str) -> Result<String, String> {

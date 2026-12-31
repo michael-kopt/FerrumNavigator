@@ -420,6 +420,7 @@ mod tests {
         }
         let boxes: Vec<PathBuf> = names.split(',').map(device::container_root).collect();
         boxes.iter().for_each(|root| copies_there(root));
+        boxes.iter().for_each(|root| many_names_change(root));
         from_one_to_another(&boxes[0].join("work"), &boxes[1].join("work"));
         someone_without_rights();
         a_full_disk();
@@ -946,6 +947,46 @@ mod tests {
     }
 
     /// Copies there, and moves back.
+    /// Multi-rename, also where two names differ only in case.
+    fn many_names_change(root: &Path) {
+        use ferrum_core::rename::Item;
+        use ferrum_core::rename_job::{self, Work};
+        let dir = root.join("work").join("many");
+        device::make_folder(&dir).unwrap();
+        let old = ["a", "A", "c.txt", "it's"];
+        for name in old {
+            put(&dir.join(name), name).unwrap();
+        }
+        let item = |name: &str| Item {
+            path: dir.join(name),
+            is_folder: false,
+            size: 0,
+            modified: None,
+        };
+        let items: Vec<Item> = old.iter().map(|name| item(name)).collect();
+        let new = ["A", "a", "$(id): *?.txt", "-n"];
+        let new = items.iter().zip(new).map(|(i, n)| i.new_name(n.to_owned()));
+        let new: Vec<String> = new.map(Result::unwrap).collect();
+        let run = |work: &Work| {
+            let (stop, done) = Default::default();
+            let ops = crate::copy_ops::WindowsOps;
+            let outcome = rename_job::run(work, &ops, None, &dir, &stop, &done);
+            assert!(outcome.is_clean(), "{}", outcome.text());
+            outcome.renamed
+        };
+        let renamed = run(&Work::new(items, new.clone()));
+        for (old, new) in old.iter().zip(&new) {
+            assert_eq!(text(&dir.join(new)), *old);
+        }
+        assert_eq!(names(&dir).len(), 4);
+        run(&Work::undo(&renamed));
+        for name in old {
+            assert_eq!(text(&dir.join(name)), name);
+        }
+        assert_eq!(names(&dir).len(), 4);
+        assert!(device::delete(&dir, &mut |_| true).unwrap().is_empty());
+    }
+
     fn from_one_to_another(one: &Path, other: &Path) {
         let big = some_files(one);
         let report = job(Operation::Copy, one, other);

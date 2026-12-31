@@ -309,8 +309,12 @@ impl Panel {
     /// The listed paths that are one of `paths` (case-folded) or below one.
     /// For search results also those that are not there now.
     pub(crate) fn listed_below(&self, paths: &HashSet<String>) -> Vec<PathBuf> {
+        let exact = self.location().is_some_and(device::is_server);
         let affected = |path: &Path| {
-            let key = path.to_string_lossy().to_lowercase();
+            let key = match path.to_string_lossy() {
+                name if exact => name.into_owned(),
+                name => name.to_lowercase(),
+            };
             Path::new(&key)
                 .ancestors()
                 .any(|a| a.to_str().is_some_and(|a| paths.contains(a)))
