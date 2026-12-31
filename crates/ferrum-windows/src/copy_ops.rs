@@ -1062,7 +1062,7 @@ fn set_reparse_data(path: &Path, data: &[u8]) -> io::Result<()> {
 pub(crate) mod tests {
     use super::*;
     use ferrum_core::job::{Answer, Job, JobError, Kept, Options, Report, Verify};
-    use ferrum_core::plan::{Choice, Destination, Links, Operation, Planner, Request};
+    use ferrum_core::plan::{Choice, Destination, Links, Operation, Planner, Request, Steps};
     use ferrum_core::testing::FolderDevice;
     use std::os::windows::fs::FileExt;
     use std::sync::Arc;
@@ -1200,7 +1200,10 @@ pub(crate) mod tests {
         .unwrap();
         assert!(plan.refused().is_empty(), "{:?}", plan.refused());
         plan.decide_all(Choice::Overwrite);
-        let steps = plan.steps(&WindowsOps).unwrap();
+        run_steps(plan.steps(&WindowsOps).unwrap(), options, answer)
+    }
+
+    pub(crate) fn run_steps(steps: Steps, options: Options, answer: Answer) -> Report {
         let job = Job::start(steps, Arc::new(WindowsOps), options, None, Arc::new(|| {})).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {

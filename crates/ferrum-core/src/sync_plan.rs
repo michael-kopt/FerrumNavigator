@@ -14,7 +14,9 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::device::{self, Shown};
 use crate::plan::{Inside, NodeKind, Stamp, Step, Steps};
+use crate::servers;
 use crate::sync::{Meta, Row, State, Totals};
 use crate::text::{group_digits, human_bytes};
 
@@ -46,6 +48,35 @@ pub struct Plan {
     replaced: usize,
     /// Files that are replaced although they are the newer ones.
     newer: usize,
+}
+
+/// A file that a synchronization copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sent {
+    source: Stamp,
+    /// The file that it replaced.
+    before: Option<Stamp>,
+}
+
+/// The files that a synchronization copied, by the side they went to and the
+/// path there. Not every server can be told what date a file has. Then only
+/// this says that the two are the same.
+#[derive(Debug, Clone, Default)]
+pub struct Copied(HashMap<(usize, PathBuf), Sent>);
+
+impl Copied {
+    /// Whether these two of the same size, with paths as on each side, are a
+    /// file and its copy.
+    pub(crate) fn has(&self, paths: &[PathBuf; 2], stamps: [Stamp; 2]) -> bool {
+        [0, 1].into_iter().any(|to| {
+            let sent = self.0.get(&(to, paths[to].clone()));
+            sent.is_some_and(|sent| {
+                sent.source == stamps[1 - to]
+                    && sent.source.size == stamps[to].size
+                    && sent.before != Some(stamps[to])
+            })
+        })
+    }
 }
 
 /// The steps for a job, and what is left out because its folder changed.
@@ -126,6 +157,29 @@ impl Plan {
         });
     }
 
+    /// What will have been copied, for the comparison after it.
+    pub fn copied(&self) -> Copied {
+        let mut copied = Copied::default();
+        for (to, copies) in self.copies.iter().enumerate() {
+            for copy in copies.iter().filter(|copy| copy.kind == NodeKind::File) {
+                if let Ok(path) = copy.target.strip_prefix(&self.roots[to]) {
+                    let sent = Sent {
+                        source: copy.stamp,
+                        before: copy.replace,
+                    };
+                    copied.0.insert((to, path.to_path_buf()), sent);
+                }
+            }
+        }
+        copied
+    }
+
+    /// Whether something is deleted where there is no Recycle Bin.
+    pub fn deletes_for_good(&self) -> bool {
+        let mut deletes = self.deletes.iter();
+        deletes.any(|delete| device::is_on(&delete.target))
+    }
+
     pub fn roots(&self) -> &[PathBuf; 2] {
         &self.roots
     }
@@ -145,7 +199,13 @@ impl Plan {
             let word = if count == 1 { "item" } else { "items" };
             format!("{} {word}", group_digits(count as u64, separator))
         };
-        let [left, right] = self.roots.each_ref().map(|root| root.display());
+        let [left, right] = self.roots.each_ref().map(|root| {
+            let who = match device::is_as_root(root) {
+                true => " (as root)",
+                false => "",
+            };
+            format!("{}{who}", root.shown())
+        });
         let mut text = format!("Synchronize these folders?\n\nLeft: {left}\nRight: {right}\n");
         let totals = &self.totals;
         for (to, name) in [(1, "right"), (0, "left")] {
@@ -157,9 +217,10 @@ impl Plan {
         for (side, name) in [(1, "right"), (0, "left")] {
             if totals.deletes[side] > 0 {
                 let items = count(totals.deletes[side]);
-                text.push_str(&format!(
-                    "\nMove from the {name} to the Recycle Bin: {items}"
-                ));
+                text.push_str(&match device::is_on(&self.roots[side]) {
+                    true => format!("\nDelete from the {name}, for good: {items}"),
+                    false => format!("\nMove from the {name} to the Recycle Bin: {items}"),
+                });
             }
         }
         if self.replaced > 0 {
@@ -258,6 +319,12 @@ impl<'a> Folders<'a> {
             None => Ok(false),
         };
         let found = match above {
+            Ok(true) if device::is_on(folder) => match device::stat(folder) {
+                Ok(Some(entry)) if entry.is_dir() && servers::odd(&entry).is_none() => Ok(true),
+                Ok(Some(_)) => Err(format!("{} is no longer a folder", folder.shown())),
+                Ok(None) => Ok(false),
+                Err(error) => Err(error.to_string()),
+            },
             Ok(true) => match std::fs::symlink_metadata(folder) {
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
                 Ok(_) => Err(format!("{} is no longer a folder", folder.display())),

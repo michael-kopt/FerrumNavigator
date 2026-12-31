@@ -143,6 +143,31 @@ pub fn running(server: Option<&str>) -> io::Result<Vec<Container>> {
     Ok(listed(&String::from_utf8_lossy(&output.stdout)))
 }
 
+/// The number of the container that a path is in. Another one gets the same
+/// name when it is made anew, and has other files then.
+pub fn id_of(path: &Path) -> Option<String> {
+    let (name, server) = parts(path);
+    if !is_name(&name) {
+        return None;
+    }
+    let format = "{{.Id}}";
+    let (worked, output) = if let Some(server) = server {
+        let script = format!("exec docker inspect --type container --format \"{format}\" {name}");
+        let (worked, output, _) = ssh::output(&server, &there(&script), uses_sudo(&server)).ok()?;
+        (worked, output)
+    } else {
+        let output = docker()
+            .args(["inspect", "--type", "container", "--format", format, &name])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        (output.status.success(), said)
+    };
+    let id = output.trim();
+    (worked && !id.is_empty()).then(|| id.to_owned())
+}
+
 fn listed(said: &str) -> Vec<Container> {
     let container = |line: &str| {
         let mut fields = line.split('\t');
@@ -421,6 +446,9 @@ mod tests {
         let boxes: Vec<PathBuf> = names.split(',').map(device::container_root).collect();
         boxes.iter().for_each(|root| copies_there(root));
         boxes.iter().for_each(|root| many_names_change(root));
+        for (name, root) in names.split(',').zip(&boxes) {
+            synchronizes(name, root);
+        }
         from_one_to_another(&boxes[0].join("work"), &boxes[1].join("work"));
         someone_without_rights();
         a_full_disk();
@@ -475,6 +503,8 @@ mod tests {
         commands_run_in(&far);
         copies_there(&device::server_root("FnBox"));
         from_one_to_another(&work, &far.join("work"));
+        synchronizes("by-shell", &device::server_root("FnBox"));
+        synchronizes("far", &far);
         // This user gets files and nothing else, so it all goes through here.
         let files = server("FnFiles", "files");
         ssh::set_own(&[all.clone(), files.clone()]);
@@ -493,6 +523,9 @@ mod tests {
             device::make_folder(&home.join(folder)).unwrap();
         }
         from_one_to_another(&home.join("one"), &home.join("two"));
+        device::make_folder(&home.join("synced")).unwrap();
+        crate::sync_window::tests::with_a_real_server("sftp", &home.join("synced"));
+        device::remove(&home.join("synced")).unwrap();
         from_one_to_another(&home, &work);
         let failed = |name: &str| connect(&format!("{name}@FnBox")).unwrap_err().to_string();
         assert!(failed("fn-box-bare").contains("no shell"));
@@ -947,6 +980,31 @@ mod tests {
     }
 
     /// Copies there, and moves back.
+    fn synchronizes(name: &str, root: &Path) {
+        let dir = root.join("work").join("synced");
+        device::make_folder(&dir).unwrap();
+        crate::sync_window::tests::with_a_real_server(name, &dir);
+        // Links and special files stay, with the folder they are in.
+        let (_, code) = run(
+            &dir,
+            "mkdir l && ln -s /etc l/etc && ln -s none l/none && mkfifo l/f",
+        );
+        assert_eq!(code, Some(0));
+        let empty = ferrum_core::testing::temp_root().join(format!("fn-empty-{name}"));
+        std::fs::create_dir_all(&empty).unwrap();
+        let roots = [empty.clone(), dir.clone()];
+        let mut pair = crate::sync_window::tests::Pair::new(roots, empty.join("m"));
+        let rows = pair.compare(ferrum_core::sync::Mode::Mirror(1), false);
+        let _ = std::fs::remove_dir_all(empty);
+        assert_eq!(
+            crate::sync_window::tests::lines(&rows),
+            ["l: Skip", "l/etc: Skip", "l/f: Skip", "l/none: Skip"]
+        );
+        assert!(device::delete(&dir, &mut |_| true).unwrap().is_empty());
+        assert!(id_of(root).is_none_or(|id| id.len() == 64));
+        assert_eq!(id_of(root).is_some(), device::is_container(root));
+    }
+
     /// Multi-rename, also where two names differ only in case.
     fn many_names_change(root: &Path) {
         use ferrum_core::rename::Item;

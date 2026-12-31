@@ -642,6 +642,14 @@ pub fn all() -> Vec<Server> {
     all
 }
 
+/// Which computer the name of a connection stands for.
+pub fn address(name: &str) -> String {
+    let server = all()
+        .into_iter()
+        .find(|s| s.name.eq_ignore_ascii_case(name));
+    server.map_or_else(|| name.to_owned(), |s| format!("{}:{}", s.host, s.port))
+}
+
 /// Those from the config file of OpenSSH.
 pub fn configured() -> Vec<Server> {
     let Some(home) = std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()) else {
@@ -1927,6 +1935,10 @@ fn ask<T>(path: &Path, mut act: impl FnMut(&mut Client, &[u8]) -> io::Result<T>)
 impl Devices for Servers {
     fn names(&self) -> Vec<String> {
         Sftp.names()
+    }
+
+    fn reach(&self, path: &Path) -> io::Result<()> {
+        reach(path)
     }
 
     fn enumerate(

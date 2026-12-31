@@ -1066,6 +1066,9 @@ impl<'a> Runner<'a> {
         stamp: Stamp,
         inside: &[Inside],
     ) -> Result<(), Halt> {
+        if device::is_on(target) {
+            return self.delete_there(target, kind, stamp, inside);
+        }
         let metadata = match real_metadata(target) {
             Ok(metadata) => metadata,
             // Someone else deleted it.
@@ -1085,6 +1088,39 @@ impl<'a> Runner<'a> {
         self.ops.recycle(target)?;
         if real_metadata(target).is_ok() {
             return Err(io::Error::other("It is still there.").into());
+        }
+        self.report.done.recycled += 1 + inside.len() as u64;
+        Ok(())
+    }
+
+    /// The same on a server, which has no Recycle Bin.
+    fn delete_there(
+        &mut self,
+        target: &Path,
+        kind: NodeKind,
+        stamp: Stamp,
+        inside: &[Inside],
+    ) -> Result<(), Halt> {
+        let Some(entry) = device::stat(target)? else {
+            return Ok(());
+        };
+        let folder = target.parent().unwrap_or(target);
+        let changed = JobError::DeleteChanged(None);
+        if kind_of(folder, &entry)? != kind {
+            return Err(changed.into());
+        }
+        match kind {
+            NodeKind::File if Stamp::of(&entry) != stamp => return Err(changed.into()),
+            NodeKind::Folder => self.check_inside(target, inside)?,
+            _ => {}
+        }
+        let failed = device::delete(target, &mut |_| !self.shared.cancelled());
+        if self.shared.cancelled() {
+            return Err(Halt::Cancelled);
+        }
+        if let Some((path, error)) = failed?.into_iter().next() {
+            let text = format!("{}: {error}", path.shown());
+            return Err(io::Error::new(error.kind(), text).into());
         }
         self.report.done.recycled += 1 + inside.len() as u64;
         Ok(())

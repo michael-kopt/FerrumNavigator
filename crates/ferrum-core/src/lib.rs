@@ -125,6 +125,8 @@ pub mod testing {
         broken_after: Option<u64>,
         /// What came of a file until the connection to the server was lost.
         part: Option<PathBuf>,
+        /// Files get the date of their arrival, as with WebDAV.
+        undated: bool,
     }
 
     static CONNECTED: Mutex<Option<HashMap<String, State>>> = Mutex::new(None);
@@ -200,6 +202,10 @@ pub mod testing {
 
         pub fn refuse_renames_to(&self, name: &str, times: usize) {
             let _ = with(&self.name, |s| s.refused = Some((name.to_owned(), times)));
+        }
+
+        pub fn forget_dates(&self) {
+            let _ = with(&self.name, |s| s.undated = true);
         }
 
         pub fn break_after(&self, bytes: Option<u64>) {
@@ -293,6 +299,8 @@ pub mod testing {
                     with(&name, |s| s.part = Some(path))?;
                     return Err(io::ErrorKind::ConnectionAborted.into());
                 }
+                let undated = with(&name, |s| s.undated)?;
+                let modified = modified.filter(|_| !undated);
                 return modified.map_or(Ok(()), |modified| file.set_modified(modified));
             }
             let mut bytes = Vec::new();

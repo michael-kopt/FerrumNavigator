@@ -21,18 +21,19 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferrum_core::archive::{self, Archives};
+use ferrum_core::device::{self, Shown as _};
 use ferrum_core::mask::Mask;
 use ferrum_core::settings::CopySettings;
 use ferrum_core::sync::{Action, Mode, Query, Rows, Scan, Shown, Summary, Wish};
 use ferrum_core::sync_memory::{Keeper, Memory};
+use ferrum_core::sync_plan::Copied;
 use ferrum_core::text;
-use ferrum_core::zip::Content;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, CreateFontIndirectW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject,
@@ -76,7 +77,7 @@ use crate::dialogs::{self, MenuItem};
 use crate::find::{checked, get_text, set_text};
 use crate::skin;
 use crate::transfer::{self, SYNC_DONE, SYNC_NOT_RUN};
-use crate::{fidelity, file_dialog, format, viewer};
+use crate::{containers, fidelity, file_dialog, format, ssh, viewer};
 
 /// To the main window: lParam is a `Box<Vec<String>>`, the masks typed.
 pub const WM_APP_SYNC_MASKS: u32 = WM_APP + 74;
@@ -186,11 +187,30 @@ struct Controls {
     all: Vec<HWND>,
 }
 
-/// A file of an archive on its way to the viewer.
+/// Tells folders apart for what is remembered of them.
+fn place(folder: &Path) -> String {
+    if !device::is_server(folder) {
+        return fidelity::place(folder);
+    }
+    // For root they are the same files.
+    let folder = device::as_root(folder, false);
+    let (name, server) = match device::is_container(&folder) {
+        true => containers::parts(&folder),
+        false => (String::new(), device::name_of(&folder)),
+    };
+    let address = server.map(|name| ssh::address(&name)).unwrap_or_default();
+    let id = match name.is_empty() {
+        true => String::new(),
+        false => containers::id_of(&folder).unwrap_or_default(),
+    };
+    format!("{address} {id} {}", folder.to_string_lossy())
+}
+
+/// A file of an archive or a server on its way to the viewer.
 struct Unpacking {
     path: PathBuf,
     cancel: Arc<AtomicBool>,
-    content: Arc<Mutex<Option<std::io::Result<Content>>>>,
+    content: Arc<Mutex<Option<std::io::Result<viewer::Subject>>>>,
 }
 
 impl Drop for Unpacking {
@@ -204,6 +224,8 @@ struct SyncWindow {
     main: HWND,
     separator: String,
     tolerance: Cell<Duration>,
+    /// What is being copied, or was; for the comparison after it.
+    copied: RefCell<Copied>,
     /// The names marked in the panels when the window was opened.
     marked: RefCell<HashSet<String>>,
     masks: RefCell<Vec<String>>,
@@ -286,7 +308,7 @@ pub fn open(start: Start, main: HWND) {
         window.scan.borrow().is_none() && *window.compared.borrow() == <[PathBuf; 2]>::default();
     if unused {
         for (field, folder) in window.controls.roots.iter().zip(&folders) {
-            set_text(*field, &folder.display().to_string());
+            set_text(*field, &folder.shown());
         }
     }
     if window.typed_roots() == folders {
@@ -511,6 +533,7 @@ fn create(start: Start, main: HWND) -> Result<HWND> {
         main,
         separator: start.separator.to_owned(),
         tolerance: Cell::default(),
+        copied: RefCell::default(),
         marked: RefCell::default(),
         masks: RefCell::new(start.masks),
         controls,
@@ -931,14 +954,22 @@ impl SyncWindow {
 
     fn typed_roots(&self) -> [PathBuf; 2] {
         let fields = self.controls.roots;
-        fields.map(|field| PathBuf::from(get_text(field).trim()))
+        fields.map(|field| {
+            let text = get_text(field);
+            let text = text.trim();
+            device::typed(text).unwrap_or_else(|| PathBuf::from(text))
+        })
     }
 
     fn browse(&self, side: usize) {
         let field = self.controls.roots[side];
-        let from = &self.typed_roots()[side];
-        if let Some(folder) = file_dialog::ask_folder(self.hwnd, from) {
-            set_text(field, &folder.display().to_string());
+        let mut from = self.typed_roots()[side].clone();
+        if device::is_on(&from) {
+            // Windows' window knows nothing of servers.
+            from = PathBuf::new();
+        }
+        if let Some(folder) = file_dialog::ask_folder(self.hwnd, &from) {
+            set_text(field, &folder.shown());
         }
         // SAFETY: focuses a live child.
         let _ = unsafe { SetFocus(Some(field)) };
@@ -1003,6 +1034,7 @@ impl SyncWindow {
             ignore_date: checked(c.ignore_date),
             tolerance: self.tolerance.get(),
             only: only.then(|| marked.clone()),
+            copied: Default::default(),
         };
         drop(marked);
         self.scan(query);
@@ -1029,7 +1061,7 @@ impl SyncWindow {
             Arc::new(fidelity::case_sensitive),
             Some(Keeper {
                 dir: self.memory.clone(),
-                identify: Arc::new(fidelity::place),
+                identify: Arc::new(place),
             }),
             Arc::new(move || {
                 let window = Some(HWND(target as *mut _));
@@ -1130,17 +1162,22 @@ impl SyncWindow {
         let sep = &self.separator;
         let totals = self.rows.borrow().totals().text(sep);
         let progress = self.scan.borrow().as_ref().map(Scan::progress);
+        let there = self.compared.borrow().iter().any(|r| device::is_server(r));
+        let current = |path: &Path| match there {
+            true => device::shown_below(&path.to_string_lossy()),
+            false => path.display().to_string(),
+        };
         match progress {
             Some(progress) if progress.reading.is_some() => self.set_status(&format!(
                 "Reading the archive (Esc stops): {}% {}",
                 progress.reading.unwrap_or_default(),
-                progress.current.display(),
+                progress.current.shown(),
             )),
             Some(progress) => self.set_status(&format!(
                 "Comparing (Esc stops): {} folders, {} files. {}",
                 text::group_digits(progress.folders as u64, sep),
                 text::group_digits(progress.files as u64, sep),
-                progress.current.display(),
+                current(&progress.current),
             )),
             None if self.rows.borrow().is_read_only() => {
                 let found = self.rows.borrow().differences().text(sep);
@@ -1435,7 +1472,9 @@ impl SyncWindow {
             return;
         }
         let question = plan.question(&self.separator);
-        let weight = if plan.is_risky() {
+        let weight = if plan.deletes_for_good() {
+            Weight::Final
+        } else if plan.is_risky() {
             Weight::Careful
         } else {
             Weight::Plain
@@ -1446,6 +1485,7 @@ impl SyncWindow {
             return;
         }
         self.busy.set(true);
+        self.copied.replace(plan.copied());
         self.update_buttons();
         self.set_status("Synchronizing...");
         if let Err(error) = transfer::synchronize(self.main, self.hwnd, &self.separator, plan) {
@@ -1461,7 +1501,8 @@ impl SyncWindow {
         self.ran.set(self.ran.get() || how != SYNC_NOT_RUN);
         let query = self.query.borrow().clone();
         match query.filter(|_| how != SYNC_NOT_RUN) {
-            Some(query) => {
+            Some(mut query) => {
+                query.copied = self.copied.take();
                 self.scan(query);
                 self.ended.replace(
                     if how == SYNC_DONE {
@@ -1508,7 +1549,8 @@ impl SyncWindow {
         let Some(path) = self.selected(right) else {
             return;
         };
-        if archive::locate(&path).is_some_and(|(_, inside)| !inside.as_os_str().is_empty()) {
+        let in_archive = archive::locate(&path).is_some_and(|(_, i)| !i.as_os_str().is_empty());
+        if in_archive || device::is_on(&path) {
             return self.unpack(path);
         }
         self.view(viewer::Subject::File(path));
@@ -1518,7 +1560,11 @@ impl SyncWindow {
     /// another file.
     fn unpack(&self, path: PathBuf) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        self.set_status(&format!("Unpacking {name}\u{2026} (Esc stops)"));
+        let doing = match device::is_on(&path) {
+            true => "Reading",
+            false => "Unpacking",
+        };
+        self.set_status(&format!("{doing} {name}\u{2026} (Esc stops)"));
         let unpacking = Unpacking {
             path: path.clone(),
             cancel: Arc::default(),
@@ -1531,7 +1577,13 @@ impl SyncWindow {
         let started = std::thread::Builder::new()
             .name("unpack".to_owned())
             .spawn(move || {
-                let content = archives.content(&path, &cancel);
+                let content = match device::is_on(&path) {
+                    true => crate::app::read_from_device(&path, &cancel),
+                    false => {
+                        let content = archives.content(&path, &cancel);
+                        content.map(|c| viewer::Subject::Member(path, Arc::new(c)))
+                    }
+                };
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(content);
                 let window = Some(HWND(target as *mut _));
                 // SAFETY: a closed window makes this fail harmlessly.
@@ -1540,7 +1592,7 @@ impl SyncWindow {
         if let Err(error) = started {
             self.unpacking.take();
             self.update_status();
-            self.warn(&format!("Cannot unpack the file:\n{error}"));
+            self.warn(&format!("Cannot read the file:\n{error}"));
         }
     }
 
@@ -1556,8 +1608,8 @@ impl SyncWindow {
         self.unpacking.take();
         self.update_status();
         match content {
-            Ok(content) => self.view(viewer::Subject::Member(path, Arc::new(content))),
-            Err(error) => self.warn(&format!("Cannot view {}:\n{error}", path.display())),
+            Ok(subject) => self.view(subject),
+            Err(error) => self.warn(&format!("Cannot view {}:\n{error}", path.shown())),
         }
     }
 
@@ -1588,10 +1640,14 @@ impl SyncWindow {
             modified.map(format::date_time).unwrap_or_default()
         };
         // Only where it is.
+        let path = |side: usize| match device::is_server(&self.compared.borrow()[side]) {
+            true => device::shown_below(&row.path(side).to_string_lossy()),
+            false => row.path(side).display().to_string(),
+        };
         let name = |side: usize| match row.sides[side] {
-            Some(_) => row.path(side).display().to_string(),
+            Some(_) => path(side),
             // Not even its kind is known.
-            None if side == 0 && row.sides == [None, None] => row.path(0).display().to_string(),
+            None if side == 0 && row.sides == [None, None] => path(0),
             None => String::new(),
         };
         let text = match item.iSubItem {
@@ -1615,5 +1671,317 @@ impl SyncWindow {
         }
         // SAFETY: `written` < `cchTextMax`, inside the buffer.
         unsafe { *item.pszText.0.add(written) = 0 };
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::fs;
+    use std::sync::mpsc;
+    use std::time::{Instant, SystemTime};
+
+    use ferrum_core::job::{Answer, Options, Report};
+    use ferrum_core::sync::State;
+    use ferrum_core::sync_plan::Plan;
+    use ferrum_core::testing::{FolderDevice, temp_root};
+
+    use super::*;
+    use crate::copy_ops::WindowsOps;
+    use crate::copy_ops::tests::run_steps;
+
+    /// Two folders to synchronize, and where is kept what they had in common.
+    pub(crate) struct Pair {
+        pub roots: [PathBuf; 2],
+        pub memory: PathBuf,
+        pub contents: bool,
+        copied: Copied,
+    }
+
+    impl Pair {
+        pub fn new(roots: [PathBuf; 2], memory: PathBuf) -> Self {
+            Self {
+                roots,
+                memory,
+                contents: false,
+                copied: Copied::default(),
+            }
+        }
+
+        pub fn compare(&mut self, mode: Mode, ran: bool) -> Rows {
+            let query = Query {
+                roots: self.roots.clone(),
+                mask: Mask::parse(""),
+                subfolders: true,
+                contents: self.contents,
+                ignore_date: false,
+                tolerance: Duration::ZERO,
+                only: None,
+                copied: std::mem::take(&mut self.copied),
+            };
+            let keeper = Keeper {
+                dir: self.memory.clone(),
+                identify: Arc::new(place),
+            };
+            let (tell, told) = mpsc::channel();
+            let scan = Scan::start(
+                query.clone(),
+                Arc::new(WindowsOps),
+                Arc::new(fidelity::case_sensitive),
+                Some(keeper),
+                Arc::new(move || {
+                    let _ = tell.send(());
+                }),
+            );
+            let mut rows = Rows::default();
+            loop {
+                told.recv_timeout(Duration::from_secs(30)).unwrap();
+                let (batch, done) = scan.drain();
+                rows.absorb(batch);
+                if let Some(summary) = done {
+                    assert_eq!(summary.failed, None);
+                    break;
+                }
+            }
+            rows.finish();
+            if let Some(memory) = rows.memory(&query, ran) {
+                memory.save().unwrap();
+            }
+            rows.set_mode(mode);
+            rows
+        }
+
+        pub fn run(&mut self, plan: &Plan) -> Report {
+            self.copied = plan.copied();
+            let ready = plan.steps();
+            assert!(ready.left_out.is_empty(), "{:?}", ready.left_out);
+            run_steps(ready.steps, Options::default(), Answer::Skip)
+        }
+
+        /// Does what is proposed, and compares again.
+        pub fn synchronize(&mut self, mode: Mode) -> Vec<String> {
+            let plan = self.compare(mode, false).plan(self.roots.clone());
+            let report = self.run(&plan);
+            assert!(report.failed.is_empty(), "{}", report.details());
+            lines(&self.compare(mode, true))
+        }
+    }
+
+    /// What differs: `path action`.
+    pub(crate) fn lines(rows: &Rows) -> Vec<String> {
+        let line = |(row, action): (&ferrum_core::sync::Row, Action)| {
+            let side = usize::from(row.sides[0].is_none());
+            let path = device::shown_below(&row.path(side).to_string_lossy());
+            (row.state != State::Same).then(|| format!("{path}: {}", action.label()))
+        };
+        (0..rows.len()).filter_map(|i| line(rows.get(i)?)).collect()
+    }
+
+    struct Here(PathBuf);
+
+    impl Here {
+        fn new(name: &str) -> Self {
+            let folder = temp_root().join(format!("fn-synced-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&folder);
+            fs::create_dir_all(folder.join("here")).unwrap();
+            Self(folder)
+        }
+
+        fn put(&self, name: &str, text: &str, seconds: u64) {
+            let path = self.0.join("here").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            let file = fs::File::options().write(true).open(path).unwrap();
+            // Finer than any server knows it.
+            let date = Duration::from_millis(1_700_000_000_123 + seconds * 1000);
+            file.set_modified(SystemTime::UNIX_EPOCH + date).unwrap();
+        }
+
+        fn read(&self, name: &str) -> Option<String> {
+            fs::read_to_string(self.0.join("here").join(name)).ok()
+        }
+
+        fn with(&self, server: &FolderDevice) -> Pair {
+            let there = server.root().join("Storage");
+            Pair::new([self.0.join("here"), there], self.0.join("memory"))
+        }
+    }
+
+    impl Drop for Here {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// With a folder of a real server that is empty, and is so afterwards.
+    pub(crate) fn with_a_real_server(name: &str, there: &Path) {
+        let started = Instant::now();
+        let here = Here::new(name);
+        here.put("top.txt", "top", 0);
+        for number in 0..30 {
+            let file = format!("tree/{}/it's {number} & more.txt", number % 6);
+            here.put(&file, &"text ".repeat(number), number as u64);
+        }
+        let put = |name: &str, text: &str| {
+            let size = text.len() as u64;
+            device::write(
+                &there.join(name),
+                size,
+                None,
+                &mut std::io::Cursor::new(text),
+            )
+            .unwrap();
+        };
+        device::make_folder(&there.join("theirs")).unwrap();
+        put("theirs/deep.txt", "from there");
+        let mut pair = Pair::new([here.0.join("here"), there.to_path_buf()], here.0.join("m"));
+        assert_eq!(pair.synchronize(Mode::Both), [""; 0], "{name}");
+        assert_eq!(here.read("theirs/deep.txt").as_deref(), Some("from there"));
+        assert_eq!(lines(&pair.compare(Mode::Both, false)), [""; 0], "{name}");
+        pair.contents = true;
+        assert_eq!(lines(&pair.compare(Mode::Both, false)), [""; 0], "{name}");
+        pair.contents = false;
+
+        // Changed here, deleted here, and new there with names in two cases.
+        here.put("top.txt", "changed", 100);
+        fs::remove_dir_all(here.0.join("here/tree")).unwrap();
+        put("a", "small");
+        put("A", "large");
+        let rows = pair.compare(Mode::Both, false);
+        assert_eq!(
+            (rows.totals().deletes, rows.totals().conflicts),
+            ([0, 37], 1)
+        );
+        let left = pair.synchronize(Mode::Both);
+        assert_eq!(left.len(), 1, "{name}: {left:?}");
+        let text = |name: &str| device::read_whole(&there.join(name), 100, &|| true).unwrap();
+        assert_eq!(
+            (text("a"), text("A")),
+            (b"small".to_vec(), b"large".to_vec())
+        );
+        assert_eq!(text("top.txt"), b"changed");
+        assert!(!device::exists(&there.join("tree")));
+
+        // From one folder of the server to another there.
+        let (from, to) = (there.join("theirs"), there.join("second"));
+        device::make_folder(&to).unwrap();
+        let mut both = Pair::new([from, to.clone()], here.0.join("m"));
+        assert_eq!(both.synchronize(Mode::Mirror(1)), [""; 0], "{name}");
+        both.contents = true;
+        assert_eq!(lines(&both.compare(Mode::Mirror(1), false)), [""; 0]);
+        for name in ["a", "A", "top.txt", "theirs", "second"] {
+            let failed = device::delete(&there.join(name), &mut |_| true).unwrap();
+            assert!(failed.is_empty(), "{failed:?}");
+        }
+        println!("{name}: synchronized in {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn folders_here_and_on_a_server_become_the_same() {
+        let here = Here::new("both");
+        let server = FolderDevice::serve("sync-both");
+        here.put("new/deep/one", "1", 0);
+        here.put("newer", "from here", 0);
+        server.put("Storage/theirs/two", "2");
+        server.put("Storage/three", "3");
+        let mut pair = here.with(&server);
+        let rows = pair.compare(Mode::Both, false);
+        assert_eq!(rows.totals().copies, [3, 4]);
+        let question = rows.plan(pair.roots.clone()).question(",");
+        assert!(question.contains("Right: ssh://sync-both/Storage"));
+        assert_eq!(pair.synchronize(Mode::Both), [""; 0]);
+        assert_eq!(here.read("theirs/two").as_deref(), Some("2"));
+        let files = server.files();
+        assert!(files.contains(&"Storage/new/deep/one=1".to_owned()));
+
+        // What was deleted here goes there as well, but not what is new in it.
+        fs::remove_dir_all(here.0.join("here/new")).unwrap();
+        fs::remove_file(here.0.join("here/three")).unwrap();
+        let rows = pair.compare(Mode::Both, false);
+        assert_eq!(rows.totals().deletes, [0, 4]);
+        let plan = rows.plan(pair.roots.clone());
+        assert!(plan.deletes_for_good());
+        let question = plan.question(",");
+        assert!(question.contains("Delete from the right, for good: 4 items"));
+        assert!(!question.contains("Recycle Bin: "), "{question}");
+        server.put("Storage/new/deep/late", "just now");
+        let report = pair.run(&plan);
+        assert_eq!(report.failed.len(), 1, "{}", report.details());
+        let files = server.files();
+        assert!(!files.iter().any(|file| file.contains("three")));
+        assert!(files.contains(&"Storage/new/deep/late=just now".to_owned()));
+        assert!(files.contains(&"Storage/new/deep/one=1".to_owned()));
+        // Now with that file as well.
+        assert_eq!(pair.synchronize(Mode::Mirror(1)), [""; 0]);
+        assert_eq!(
+            server.files(),
+            ["Storage/newer=from here", "Storage/theirs/two=2"]
+        );
+    }
+
+    #[test]
+    fn a_server_that_keeps_no_dates_is_known_all_the_same() {
+        let here = Here::new("dates");
+        let server = FolderDevice::serve("sync-dates");
+        server.forget_dates();
+        here.put("a", "one", 0);
+        here.put("b", "two", 0);
+        let mut pair = here.with(&server);
+        assert_eq!(pair.synchronize(Mode::Both), [""; 0]);
+        // Also without what was copied, from what is remembered.
+        assert_eq!(lines(&pair.compare(Mode::Both, false)), [""; 0]);
+        // A change is seen, of the same size and with an old date, too.
+        here.put("a", "ONE", 5);
+        server.put("Storage/b", "TWO");
+        assert_eq!(
+            lines(&pair.compare(Mode::Both, false)),
+            ["a: Copy right", "b: Copy left"]
+        );
+        assert_eq!(pair.synchronize(Mode::Both), [""; 0]);
+        assert_eq!(server.files(), ["Storage/a=ONE", "Storage/b=TWO"]);
+        assert_eq!(here.read("b").as_deref(), Some("TWO"));
+    }
+
+    #[test]
+    fn names_that_windows_cannot_have_stay_on_the_server() {
+        let here = Here::new("names");
+        let server = FolderDevice::serve("sync-names");
+        let odd = ferrum_core::servers::shown_name(br"a\b");
+        server.put(&format!("Storage/{odd}/in"), "1");
+        server.put("Storage/plain", "2");
+        let mut pair = here.with(&server);
+        let rows = pair.compare(Mode::Both, false);
+        assert_eq!(
+            lines(&rows),
+            [r"plain: Copy left", r"a\b: Skip", r"a\b/in: Skip"]
+        );
+        assert!(rows.get(1).unwrap().0.reason().contains("Windows cannot"));
+        let left = pair.synchronize(Mode::Both);
+        assert_eq!(left, [r"a\b: Skip", r"a\b/in: Skip"]);
+        assert_eq!(pair.synchronize(Mode::Mirror(1)), [""; 0]);
+        assert_eq!(server.files(), ["Storage/plain=2"]);
+    }
+
+    #[test]
+    fn contents_on_a_server_are_compared() {
+        let here = Here::new("contents");
+        let server = FolderDevice::serve("sync-contents");
+        for (name, text) in [("same", "abcdefgh"), ("other", "abcdefgh")] {
+            here.put(name, text, 0);
+        }
+        server.put("Storage/same", "abcdefgh");
+        server.put("Storage/other", "abcdEfgh");
+        let mut pair = here.with(&server);
+        pair.contents = true;
+        let found = lines(&pair.compare(Mode::Mirror(1), false));
+        assert_eq!(found, ["other: Copy right"]);
+        // Both on servers.
+        let second = FolderDevice::serve("sync-contents-2");
+        second.put("Storage/same", "abcdefgh");
+        second.put("Storage/other", "abcdefgh");
+        pair.roots[0] = second.root().join("Storage");
+        let started = Instant::now();
+        let found = lines(&pair.compare(Mode::Mirror(1), false));
+        assert_eq!(found, ["other: Copy right"]);
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 }

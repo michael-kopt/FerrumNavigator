@@ -239,6 +239,10 @@ impl Devices for Shells {
         Vec::new()
     }
 
+    fn reach(&self, path: &Path) -> io::Result<()> {
+        reach(path)
+    }
+
     fn enumerate(
         &self,
         dir: &Path,

@@ -69,6 +69,12 @@ pub trait Devices: Send + Sync + 'static {
         sink: &mut dyn FnMut(Entry) -> ControlFlow<()>,
     ) -> io::Result<()>;
 
+    /// Connects if there is no connection; the user may be asked something.
+    fn reach(&self, path: &Path) -> io::Result<()> {
+        let _ = path;
+        Ok(())
+    }
+
     fn stat(&self, path: &Path) -> io::Result<Option<Entry>>;
 
     fn read(&self, path: &Path, each: &mut Sink) -> io::Result<()>;
@@ -448,6 +454,10 @@ pub fn names() -> Vec<String> {
 
 pub fn enumerate(dir: &Path, sink: &mut dyn FnMut(Entry) -> ControlFlow<()>) -> io::Result<()> {
     at(dir)?.enumerate(dir, sink)
+}
+
+pub fn reach(path: &Path) -> io::Result<()> {
+    at(path)?.reach(path)
 }
 
 /// Looks up an item. A device itself is a folder, and so is any server.

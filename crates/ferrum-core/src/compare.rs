@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+use crate::device::{self, Shown};
 use crate::entry::Entry;
 use crate::loader::Enumerator;
 use crate::text::group_digits;
+use crate::through::Through;
 use crate::zip::crc32;
 
 /// Files are read in pieces of this size, by turns.
@@ -145,7 +147,7 @@ pub(crate) fn judge(
 
 /// The right item for each left one. Names that differ only in case belong
 /// together, unless there is one that is exactly the same.
-fn pairs(left: &[Item], right: &[Item]) -> Vec<Option<usize>> {
+fn pairs(left: &[Item], right: &[Item], exactly: bool) -> Vec<Option<usize>> {
     let mut found = vec![None; left.len()];
     let mut exact: HashMap<&Path, usize> = right
         .iter()
@@ -161,7 +163,7 @@ fn pairs(left: &[Item], right: &[Item]) -> Vec<Option<usize>> {
         .into_iter()
         .filter_map(|(path, i)| Some((folded(path)?, i)))
         .collect();
-    if rest.is_empty() {
+    if exactly || rest.is_empty() {
         return found;
     }
     for (item, found) in left.iter().zip(&mut found) {
@@ -176,7 +178,16 @@ fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Stopped.")
 }
 
-fn fill(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+/// `told` gets how far it is, and says whether to go on.
+fn open<'a>(path: &Path, told: &'a mut dyn FnMut(u64) -> bool) -> io::Result<Box<dyn Read + 'a>> {
+    if !device::is_on(path) {
+        return Ok(Box::new(File::open(path)?));
+    }
+    let size = device::stamp(path)?.size;
+    Ok(Box::new(Through::new(path, size, told)))
+}
+
+fn fill(file: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut have = 0;
     while have < buf.len() {
         match file.read(&mut buf[have..]) {
@@ -205,15 +216,15 @@ impl Contents {
         each: &mut dyn FnMut(u64),
     ) -> io::Result<bool> {
         let explain = |path: &Path, error: io::Error| {
-            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+            io::Error::new(error.kind(), format!("{}: {error}", path.shown()))
         };
-        let open = |path: &Path| File::open(path).map_err(|e| explain(path, e));
         let go_on = || !cancel.load(Ordering::Relaxed);
         let known = |path: &Path| source.checksum(path, &go_on).map_err(|e| explain(path, e));
         let sums = [known(paths[0])?, known(paths[1])?];
         if sums != [None, None] {
             let mut read = |path: &Path| -> io::Result<u32> {
-                let mut file = open(path)?;
+                let mut told = |_| go_on();
+                let mut file = open(path, &mut told).map_err(|e| explain(path, e))?;
                 let piece = &mut self.0[0];
                 piece.resize(PIECE, 0);
                 let mut crc = 0;
@@ -221,7 +232,7 @@ impl Contents {
                     if !go_on() {
                         return Err(stopped());
                     }
-                    let count = fill(&mut file, piece).map_err(|e| explain(path, e))?;
+                    let count = fill(&mut *file, piece).map_err(|e| explain(path, e))?;
                     if count == 0 {
                         return Ok(crc);
                     }
@@ -232,7 +243,16 @@ impl Contents {
             let mut sum = |side: usize| sums[side].map_or_else(|| read(paths[side]), Ok);
             return Ok(sum(0)? == sum(1)?);
         }
-        let mut files = [open(paths[0])?, open(paths[1])?];
+        if device::same_place(paths[0], paths[1]) {
+            // Without having the contents sent here, where the server can.
+            match device::is_same(paths[0], paths[1], &mut |_| go_on()) {
+                Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+                done => return done.map_err(|e| explain(paths[0], e)),
+            }
+        }
+        let (mut told, mut told_too) = (|_| go_on(), |_| go_on());
+        let mut left_file = open(paths[0], &mut told).map_err(|e| explain(paths[0], e))?;
+        let mut right_file = open(paths[1], &mut told_too).map_err(|e| explain(paths[1], e))?;
         let [a, b] = &mut self.0;
         a.resize(PIECE, 0);
         b.resize(PIECE, 0);
@@ -240,8 +260,8 @@ impl Contents {
             if cancel.load(Ordering::Relaxed) {
                 return Err(stopped());
             }
-            let left = fill(&mut files[0], a).map_err(|e| explain(paths[0], e))?;
-            let right = fill(&mut files[1], b).map_err(|e| explain(paths[1], e))?;
+            let left = fill(&mut *left_file, a).map_err(|e| explain(paths[0], e))?;
+            let right = fill(&mut *right_file, b).map_err(|e| explain(paths[1], e))?;
             if a[..left] != b[..right] {
                 return Ok(false);
             }
@@ -267,7 +287,9 @@ pub fn compare(
         gaps: left.gaps || right.gaps,
         ..Comparison::default()
     };
-    let found = pairs(&left.items, &right.items);
+    // Between servers "a" and "A" are two names.
+    let exactly = device::is_server(&left.root) && device::is_server(&right.root);
+    let found = pairs(&left.items, &right.items, exactly);
     let mut only = [Vec::new(), Vec::new()];
     let mut paired = vec![false; right.items.len()];
     let mut to_read = Vec::new();

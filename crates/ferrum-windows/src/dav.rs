@@ -835,6 +835,10 @@ impl Devices for Webs {
         own.iter().map(|server| server.name.clone()).collect()
     }
 
+    fn reach(&self, path: &Path) -> io::Result<()> {
+        reach(path)
+    }
+
     fn enumerate(
         &self,
         dir: &Path,
@@ -1017,6 +1021,7 @@ mod tests {
             files_go_there_and_back(&start);
         }
         copies_there(&secure.start().unwrap(), &plain.start().unwrap());
+        crate::sync_window::tests::with_a_real_server("dav", &secure.start().unwrap());
         // HTTPS where there is none, and a folder that is not there.
         let other = server(Protocol::Webdav, "other", known[1]);
         let mut gone = server(Protocol::Webdav, "gone", known[0]);

@@ -145,6 +145,26 @@ Press-MR 111; [void](WaitFor { (State) -match '^Old names' } 20000)
 Check 'Undo gives the old ones back' ((In-Many) -eq 'a.txt b.txt c.txt') "$(In-Many) | $(State)"
 [void][W]::PostMessage((MR), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); [void](WaitFor { (MR) -eq [IntPtr]::Zero }); [IO.Directory]::Delete("$there\many", $true); Type-Path $home2
 
+# Synchronizing with a folder here
+function SW { [V]::FindWindowW('FerrumSync', [IntPtr]::Zero) }
+function At([int]$id) { [W]::GetDlgItem((SW), $id) }
+function SStatus { [V]::Part((At 131), 0) }
+function SyncCmd([int]$id) { [void][W]::PostMessage((SW), 0x111, [IntPtr]$id, [IntPtr]::Zero); Start-Sleep -Milliseconds 200 }
+function Say-Sync([int]$answer) { $d = Titled 'Synchronize folders'; $said = Say $d; [void][W]::PostMessage($d, 0x111, [IntPtr]$answer, [IntPtr]::Zero); $said }
+[void][IO.Directory]::CreateDirectory("$there\sync\old"); [IO.File]::WriteAllText("$there\sync\old\gone.txt", 'old'); [IO.File]::WriteAllText("$there\sync\theirs.txt", 'theirs')
+[void][IO.Directory]::CreateDirectory("$fx\left\sync\sub"); [IO.File]::WriteAllText("$fx\left\sync\sub\mine.txt", 'mine')
+Type-Path "$home2/sync"; Chord @(0x11, 0x10) 0x53; [void](WaitFor { (SW) -ne [IntPtr]::Zero })
+Check 'the address is filled in' ([W]::Text((At 101)) -eq "$home2/sync") ([W]::Text((At 101)))
+[void][W]::SetText((At 102), 0x0C, [IntPtr]::Zero, "$fx\left\sync"); SyncCmd 1; [void](WaitFor { (SStatus) -match 'Proposed' } 20000); Picture 'sync'
+Check 'both sides are compared' ((SStatus) -match 'copy 3 right .*copy 2 left') (SStatus)
+SyncCmd 121; [void](Say-Sync 6); [void](WaitFor { (SStatus) -match '^Synchronized' } 20000)
+Check 'both get what they lack' ((Read-Text "$there\sync\sub\mine.txt") -eq 'mine' -and (Read-Text "$fx\left\sync\old\gone.txt") -eq 'old' -and (SStatus) -match 'no differences') (SStatus)
+[IO.Directory]::Delete("$fx\left\sync\old", $true); SyncCmd 1; [void](WaitFor { (SStatus) -match 'delete 2 left' } 20000); SyncCmd 121; $said = Say-Sync 6
+Check 'deleting there is for good, and says so' ($said -match 'Delete from the left, for good: 2 items' -and $said -match 'Left: ssh://') $said
+[void](WaitFor { (SStatus) -match '^Synchronized' } 20000)
+Check 'what was deleted here goes there, too' (-not [IO.Directory]::Exists("$there\sync\old") -and [IO.File]::Exists("$there\sync\theirs.txt")) "$(Get-ChildItem "$there\sync" -Recurse -Name) | $(SStatus)"
+SyncCmd 2; [void](WaitFor { (SW) -eq [IntPtr]::Zero }); Type-Path $home2; [IO.Directory]::Delete("$there\sync", $true); [IO.Directory]::Delete("$fx\left\sync", $true)
+
 # Changing things there
 Add-Type 'using System;using System.Runtime.InteropServices;public static class M{[DllImport("user32.dll")]public static extern IntPtr SendMessageW(IntPtr h,uint m,IntPtr w,IntPtr l);}'
 function Ed { [V]::FindWindowW('FerrumEditor', [IntPtr]::Zero) }

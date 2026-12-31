@@ -29,12 +29,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::branch::relative_to;
 use crate::compare::{Contents, Verdict, judge};
+use crate::device::{self, Shown as _};
 use crate::entry::Entry;
 use crate::loader::{Enumerator, Waker};
 use crate::mask::Mask;
 use crate::plan::{NodeKind, Stamp};
+use crate::servers;
 use crate::sync_memory::{Common, Keeper, Memory};
-use crate::sync_plan::{Plan, kind, stamp};
+use crate::sync_plan::{Copied, Plan, kind, stamp};
 use crate::text::{group_digits, human_bytes};
 
 /// Rows are handed over when there are this many, or after this long.
@@ -60,9 +62,16 @@ pub struct Query {
     /// Takes only the items with these names in the two folders, which are
     /// as [`Entry::sort_key`] has them.
     pub only: Option<HashSet<String>>,
+    /// What a synchronization has just copied.
+    pub copied: Copied,
 }
 
 impl Query {
+    /// Whether one of the folders is on a server or in a container.
+    fn on_server(&self) -> bool {
+        self.roots.iter().any(|root| device::is_server(root))
+    }
+
     /// Whether an item would have been found if it was there.
     fn sees(&self, path: &Path, kind: NodeKind) -> bool {
         // Then folders on one side have no row.
@@ -116,6 +125,9 @@ pub enum State {
     /// Only on one side, but the other side cannot take the name: something
     /// has it that is left out or differs in upper and lower case.
     NameTaken(usize),
+    /// A link, or something that is neither a file nor a folder, where one of
+    /// the folders is on a server.
+    Link,
     /// Why nothing is known about it.
     Unreadable(String),
 }
@@ -156,6 +168,8 @@ pub struct Row {
     empty: bool,
     /// Such a folder that is not to be copied.
     ignored: bool,
+    /// Only on a server, and Windows cannot have the name here.
+    unfit: bool,
 }
 
 impl Row {
@@ -198,6 +212,7 @@ impl Row {
         match (wish, &self.state) {
             (_, State::Same) => None,
             (Wish::Skip, _) => Some(Action::Skip),
+            (Wish::Copy(_), _) if self.unfit => None,
             (Wish::Copy(to), State::Only(side)) if *side != to => Some(Action::Copy(to)),
             // Only a file may replace a file.
             (Wish::Copy(to), State::Newer(_) | State::Different) => Some(Action::Copy(to)),
@@ -215,6 +230,9 @@ impl Row {
     pub fn reason(&self) -> String {
         let on = |side: usize| ["left", "right"][side];
         match (&self.state, self.past) {
+            (State::Only(side), _) if self.unfit => {
+                return format!("Only on the {}, Windows cannot have this name", on(*side));
+            }
             (State::Only(side), Past::Emptied) => {
                 return format!("Missing on the {}, which is empty now", on(1 - side));
             }
@@ -251,6 +269,7 @@ impl Row {
             State::NameTaken(side) => {
                 format!("Name already taken on the {}", on(1 - *side))
             }
+            State::Link => "Link or special item, left as it is".to_owned(),
             State::Unreadable(error) => format!("Not readable: {error}"),
         }
     }
@@ -329,7 +348,7 @@ pub enum Wish {
 pub fn propose(row: &Row, mode: Mode) -> Action {
     match (&row.state, mode) {
         (State::Same, _) => Action::Nothing,
-        (State::SameButCase | State::Unreadable(_), _) => Action::Skip,
+        (State::SameButCase | State::Link | State::Unreadable(_), _) => Action::Skip,
         (State::OtherKind | State::OtherLink | State::NameTaken(_), _) => Action::Conflict,
         (State::Only(side), Mode::Mirror(to)) if *side == to => {
             if row.keep {
@@ -338,6 +357,7 @@ pub fn propose(row: &Row, mode: Mode) -> Action {
                 Action::Delete(to)
             }
         }
+        (State::Only(_), _) if row.unfit => Action::Skip,
         (State::Only(side) | State::Newer(side), Mode::Update(to)) if *side == to => Action::Skip,
         (_, Mode::Mirror(to)) => Action::Copy(to),
         (state, Mode::Both) if row.past != Past::Unknown => pass_on(state, row),
@@ -601,7 +621,7 @@ impl Rows {
                 continue;
             }
             match (&row.state, &row.sides) {
-                (State::Unreadable(_), _) => found.unknown += 1,
+                (State::Link | State::Unreadable(_), _) => found.unknown += 1,
                 (State::Same | State::SameButCase, _) => found.identical += 1,
                 (_, [Some(_), None]) => found.unique[0] += 1,
                 (_, [None, Some(_)]) => found.unique[1] += 1,
@@ -619,7 +639,7 @@ impl Rows {
                 State::Only(side) | State::NameTaken(side) => found.only[side] += 1,
                 State::Newer(side) => found.newer[side] += 1,
                 State::Different | State::OtherKind | State::OtherLink => found.different += 1,
-                State::Unreadable(_) => found.unknown += 1,
+                State::Link | State::Unreadable(_) => found.unknown += 1,
             }
         }
         found
@@ -1038,14 +1058,25 @@ impl Drop for Scan {
 fn check_roots(roots: &[PathBuf; 2], enumerator: &dyn Enumerator) -> Result<bool, String> {
     let mut real = Vec::new();
     let mut archives = false;
-    if roots.iter().any(|root| crate::device::is_on(root)) {
+    let is_other = |root: &PathBuf| device::is_on(root) && !device::is_server(root);
+    if roots.iter().any(is_other) {
         return Err(
-            "Folders on a device cannot be synchronized. Comparing the panels works, and marks \
-             what to copy."
+            "Folders on a phone or another connected device cannot be synchronized. Comparing \
+             the panels works, and marks what to copy."
                 .to_owned(),
         );
     }
     for root in roots {
+        if device::is_server(root) {
+            let there = device::reach(root).and_then(|()| device::stat(root));
+            match there {
+                Ok(Some(entry)) if entry.is_dir() => {}
+                Ok(_) => return Err(format!("This folder was not found:\n{}", root.shown())),
+                Err(error) => return Err(format!("{} cannot be read:\n{error}", root.shown())),
+            }
+            real.push(device::as_root(root, false));
+            continue;
+        }
         let archive = enumerator.archive_of(root).filter(|_| root.is_absolute());
         if let Some(archive) = archive {
             archives = true;
@@ -1061,7 +1092,12 @@ fn check_roots(roots: &[PathBuf; 2], enumerator: &dyn Enumerator) -> Result<bool
         real.push(root.canonicalize().unwrap_or_else(|_| root.clone()));
     }
     for (a, b) in [(&real[0], &real[1]), (&real[1], &real[0])] {
-        match relative_to(a, b) {
+        // There "a" and "A" are two folders.
+        let below = match device::is_server(a) {
+            true => b.strip_prefix(a).ok().map(Path::to_path_buf),
+            false => relative_to(a, b),
+        };
+        match below {
             Some(rest) if rest.as_os_str().is_empty() => {
                 return Err("Both sides are the same folder.".to_owned());
             }
@@ -1081,7 +1117,15 @@ struct Place {
     metas: [Option<Meta>; 2],
     /// Rows of the folders it is in that are only on this side.
     owners: Vec<usize>,
+    /// See [`Row`].
+    unfit: bool,
 }
+
+type Listing = io::Result<Vec<Entry>>;
+
+/// So many folders of a server are listed at a time. Each answer takes its
+/// time to come, however little there is in the folder.
+const AT_ONCE: usize = 3;
 
 fn folded(name: &OsStr) -> String {
     name.to_string_lossy().to_lowercase()
@@ -1105,6 +1149,10 @@ struct Walker<'a> {
     /// Rows made so far.
     count: usize,
     pending: Vec<Place>,
+    /// Folders of servers that were listed in advance.
+    listed: HashMap<(usize, PathBuf), Listing>,
+    /// To tell a file that is the same but for a date the server made up.
+    past: Option<Memory>,
 }
 
 impl<'a> Walker<'a> {
@@ -1128,6 +1176,8 @@ impl<'a> Walker<'a> {
             sent: Instant::now(),
             count: 0,
             pending: Vec::new(),
+            listed: HashMap::new(),
+            past: None,
         }
     }
 
@@ -1145,11 +1195,15 @@ impl<'a> Walker<'a> {
                 }
                 let keeper = self.keeper.take().filter(|_| !read_only);
                 self.batch.memory = keeper.map(|k| Memory::load(&k, &self.query.roots));
+                if self.query.on_server() {
+                    self.past.clone_from(&self.batch.memory);
+                }
                 self.pending.push(Place {
                     paths: Default::default(),
                     on: [true, true],
                     metas: [None, None],
                     owners: Vec::new(),
+                    unfit: false,
                 });
             }
             Err(why) => self.summary.failed = Some(why),
@@ -1237,12 +1291,51 @@ impl<'a> Walker<'a> {
             forced: None,
             empty: false,
             ignored: false,
+            unfit: false,
         });
         self.count += 1;
         self.count - 1
     }
 
-    fn list(&self, dir: &Path) -> io::Result<Vec<Entry>> {
+    /// Lists this folder of a server, and some that come after it.
+    fn list_there(&mut self, side: usize, path: &Path) -> Listing {
+        let wanted = (side, path.to_path_buf());
+        if let Some(listed) = self.listed.remove(&wanted) {
+            return listed;
+        }
+        let mut next = vec![wanted.clone()];
+        for place in self.pending.iter().rev() {
+            for side in [0, 1] {
+                let key = (side, place.paths[side].clone());
+                let there = place.on[side] && device::is_server(&self.query.roots[side]);
+                if there && next.len() < AT_ONCE && !self.listed.contains_key(&key) {
+                    next.push(key);
+                }
+            }
+            if next.len() == AT_ONCE {
+                break;
+            }
+        }
+        let list = |(side, path): &(usize, PathBuf)| self.list(&self.query.roots[*side].join(path));
+        let found: Vec<Listing> = thread::scope(|scope| {
+            let others: Vec<_> = next[1..]
+                .iter()
+                .map(|key| scope.spawn(move || list(key)))
+                .collect();
+            let first = list(&next[0]);
+            let others = others.into_iter().map(|thread| {
+                let lost = || io::Error::other("The folder could not be listed.");
+                thread.join().unwrap_or_else(|_| Err(lost()))
+            });
+            std::iter::once(first).chain(others).collect()
+        });
+        self.listed.extend(next.into_iter().zip(found));
+        self.listed
+            .remove(&wanted)
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    fn list(&self, dir: &Path) -> Listing {
         let mut entries = Vec::new();
         self.enumerator.enumerate(dir, &mut |entry| {
             entries.push(entry);
@@ -1269,10 +1362,14 @@ impl<'a> Walker<'a> {
             if !place.on[side] {
                 continue;
             }
-            match self.list(&self.query.roots[side].join(&place.paths[side])) {
+            let listing = match device::is_server(&self.query.roots[side]) {
+                true => self.list_there(side, &place.paths[side]),
+                false => self.list(&self.query.roots[side].join(&place.paths[side])),
+            };
+            match listing {
                 Ok(entries) => listed[side] = entries,
                 Err(error) if is_root => {
-                    let root = self.query.roots[side].display();
+                    let root = self.query.roots[side].shown();
                     self.summary.failed = Some(format!("{root} cannot be read:\n{error}"));
                     return;
                 }
@@ -1299,9 +1396,17 @@ impl<'a> Walker<'a> {
         if let ([true, false] | [false, true], false) = (place.on, self.query.mask.limits_files()) {
             let side = usize::from(!place.on[0]);
             let row = self.row(place.paths.clone(), place.metas, State::Only(side));
+            self.mark_unfit(place.unfit);
             place.owners.push(row);
         }
         self.pair(&place, listed);
+    }
+
+    /// Says it of the last row.
+    fn mark_unfit(&mut self, unfit: bool) {
+        if let Some(row) = self.batch.rows.last_mut() {
+            row.unfit = unfit;
+        }
     }
 
     /// Whether an item takes part.
@@ -1329,7 +1434,8 @@ impl<'a> Walker<'a> {
         [0, 1].map(|side| {
             matters
                 && place.on[side]
-                && (self.case_sensitive)(&self.query.roots[side].join(&place.paths[side]))
+                && (device::is_server(&self.query.roots[side])
+                    || (self.case_sensitive)(&self.query.roots[side].join(&place.paths[side])))
         })
     }
 
@@ -1409,8 +1515,15 @@ impl<'a> Walker<'a> {
         Meta {
             is_folder: entry.is_dir(),
             // Cloud files are reparse points too, but not links.
-            is_link: entry.attributes().reparse_point
-                && std::fs::symlink_metadata(path()).map_or(true, |m| m.file_type().is_symlink()),
+            is_link: match device::is_server(&self.query.roots[side]) {
+                // A link to a file is as good as the file.
+                true => servers::odd(entry).is_some(),
+                false => {
+                    entry.attributes().reparse_point
+                        && std::fs::symlink_metadata(path())
+                            .map_or(true, |m| m.file_type().is_symlink())
+                }
+            },
             size: entry.size(),
             modified: entry.modified(),
         }
@@ -1431,11 +1544,19 @@ impl<'a> Walker<'a> {
         });
         let metas = [0, 1].map(|side| pair[side].map(|e| self.meta(place, side, e)));
         self.summary.files += metas.iter().flatten().filter(|m| !m.is_folder).count();
+        if self.query.on_server() && metas.iter().flatten().any(|meta| meta.is_link) {
+            self.batch.keep.extend(&place.owners);
+            self.row(paths, metas, State::Link);
+            return None;
+        }
         let (left, right) = match metas {
             [Some(left), Some(right)] => (left, right),
             [only, _] => {
                 let side = usize::from(only.is_none());
                 let meta = metas[side]?;
+                let there = |side: usize| device::is_server(&self.query.roots[side]);
+                let unfit = place.unfit
+                    || there(side) && !there(1 - side) && !servers::fits_here(either.name());
                 // Taken by something left out, or by another name in the
                 // same letters that goes there as well.
                 if !taken[1 - side].insert(key(1 - side, either.name())) {
@@ -1447,9 +1568,11 @@ impl<'a> Walker<'a> {
                         on: [side == 0, side == 1],
                         metas,
                         owners: place.owners.clone(),
+                        unfit,
                     });
                 } else {
                     self.row(paths, metas, State::Only(side));
+                    self.mark_unfit(unfit);
                 }
                 return None;
             }
@@ -1472,6 +1595,7 @@ impl<'a> Walker<'a> {
                 on: [true, true],
                 metas,
                 owners: Vec::new(),
+                unfit: false,
             });
         } else {
             self.files([left, right], &paths)?
@@ -1498,10 +1622,28 @@ impl<'a> Walker<'a> {
         State::Unreadable(error.to_string())
     }
 
+    /// Whether neither file changed since they were the same, whatever dates
+    /// they have: a server may not take that of the file it gets.
+    fn known_as_same(&self, metas: [Meta; 2], paths: &[PathBuf; 2]) -> bool {
+        let stamps = metas.map(|meta| stamp(&meta));
+        self.query.copied.has(paths, stamps)
+            || self
+                .past
+                .as_ref()
+                .and_then(|memory| memory.find(0, &paths[0]))
+                .is_some_and(|common| common.paths == *paths && common.stamps == stamps)
+    }
+
     /// `None` when it was stopped.
     fn files(&mut self, metas: [Meta; 2], paths: &[PathBuf; 2]) -> Option<State> {
         let [left, right] = metas.map(|m| (m.size, m.modified));
-        let verdict = judge(left, right, self.query.tolerance);
+        let on_server = self.query.on_server();
+        let tolerance = match on_server {
+            // Most of them know whole seconds only.
+            true => self.query.tolerance.max(Duration::from_secs(1)),
+            false => self.query.tolerance,
+        };
+        let verdict = judge(left, right, tolerance);
         let mut state = match verdict {
             _ if self.query.ignore_date && left.0 == right.0 => State::Same,
             _ if self.query.ignore_date => State::Different,
@@ -1509,6 +1651,10 @@ impl<'a> Walker<'a> {
             Verdict::Newer(side) => State::Newer(side),
             Verdict::Different => State::Different,
         };
+        if on_server && state != State::Same && left.0 == right.0 {
+            let same = !self.query.contents && self.known_as_same(metas, paths);
+            state = if same { State::Same } else { state };
+        }
         if self.query.contents && left.0 == right.0 {
             let full = [self.full(0, &paths[0]), self.full(1, &paths[1])];
             let cancel = &self.shared.cancel;
@@ -1568,6 +1714,7 @@ pub(crate) mod tests {
                 mask: Mask::parse(""),
                 subfolders: true,
                 contents: false,
+                copied: Copied::default(),
                 ignore_date: false,
                 tolerance: Duration::from_secs(2),
                 only: None,

@@ -361,7 +361,7 @@ const WM_APP_CONNECTED: u32 = WM_APP + 13;
 type Connected = (Side, String, std::io::Result<PathBuf>);
 
 /// A file on a device, for the viewer.
-fn read_from_device(path: &Path, cancel: &AtomicBool) -> std::io::Result<Subject> {
+pub fn read_from_device(path: &Path, cancel: &AtomicBool) -> std::io::Result<Subject> {
     let most = tuning::numbers().archive_view_mb * 1024 * 1024;
     let go_on = || !cancel.load(Ordering::Relaxed);
     let bytes = device::read_whole(path, most, &go_on)?;

@@ -5,6 +5,13 @@ NEXT VERSION
 Servers and containers
   - Multi-rename works on servers and in containers, with preview and Undo. Names
     may have there what the server allows, and "a" and "A" are two names.
+  - Synchronize folders works with folders on servers and in containers, on
+    either side or on both, also by contents. What it deletes there is gone for
+    good, and the question says so. Links and names that Windows cannot have are
+    listed and left alone.
+  - WebDAV servers often give a file the date of its arrival. Files that were
+    synchronized are known to be the same all the same.
+  - Compare by contents works between a panel here and one on a server.
 
 VERSION 1.6
 
