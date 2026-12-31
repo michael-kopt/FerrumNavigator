@@ -177,7 +177,7 @@ fn aws(words: &[&str], profile: &str, stop: &AtomicBool) -> io::Result<(bool, St
             ErrorKind::NotFound,
             "The AWS CLI is not installed. This program signs in to S3 with it, and \
              never saves your keys.\n\nGet it from aws.amazon.com/cli and set up a profile in a \
-             terminal with:\naws configure",
+             terminal with one of these:\naws login\naws configure sso\naws configure",
         ));
     };
     let mut command = Command::new(program);
@@ -285,7 +285,7 @@ fn explain(profile: &str, said: &str) -> String {
     } else if has(&["no credentials", "unable to locate credentials"]) {
         format!(
             "{called} has no keys. Run one of these in a terminal, then connect again:\n\
-             aws configure{option}\naws configure sso{option}"
+             aws login{option}\naws configure{option}\naws configure sso{option}"
         )
     } else if has(&["invalid choice"]) {
         "This AWS CLI is too old. Version 2 is needed: aws.amazon.com/cli".to_owned()

@@ -17,7 +17,7 @@ $ini = "$fx\fn.ini"; $env:FERRUM_SETTINGS = $ini; $env:TEMP = "$fx\temp"; $env:T
 [IO.File]::WriteAllText($ini, "version=1`ntheme=dark`nend`n"); [IO.File]::WriteAllText("$fx\left\tree\one.txt", 'first'); [IO.File]::WriteAllText("$fx\left\note & more #1.txt", 'one')
 $bytes = [byte[]]::new(70MB); [Random]::new(7).NextBytes($bytes); [IO.File]::WriteAllBytes("$fx\left\big.bin", $bytes); $bytes = $null
 $own = "region = us-east-1`nendpoint_url = http://127.0.0.1:8333`naws_access_key_id = fntestann`n"
-[IO.File]::WriteAllText("$fx\config", "[profile test]`n${own}aws_secret_access_key = protects/nothing+1`n[profile wrong]`n${own}aws_secret_access_key = no`n[profile sso]`nsso_session = corp`nsso_account_id = 111122223333`nsso_role_name = Reader`n[sso-session corp]`nsso_region = us-east-1`nsso_start_url = https://example.awsapps.com/start`n")
+[IO.File]::WriteAllText("$fx\config", ''); $config = "[profile test]`n${own}aws_secret_access_key = protects/nothing+1`n[profile wrong]`n${own}aws_secret_access_key = no`n[profile sso]`nsso_session = corp`nsso_account_id = 111122223333`nsso_role_name = Reader`n[sso-session corp]`nsso_region = us-east-1`nsso_start_url = https://example.awsapps.com/start`n"
 $env:AWS_CONFIG_FILE = "$fx\config"; $env:AWS_SHARED_CREDENTIALS_FILE = "$fx\none"; $env:AWS_EC2_METADATA_DISABLED = 'true'
 $path = $env:PATH; $env:PATH = "$tools\aws;$path"
 $weed = Start-Process "$tools\weed.exe" 'server', "-dir=$fx\data", '-s3', '-ip=127.0.0.1', '-ip.bind=127.0.0.1', '-master.volumeSizeLimitMB=256', '-master.telemetry=false' -PassThru -WindowStyle Hidden -RedirectStandardError "$out\s3-server.log"
@@ -50,8 +50,11 @@ Launch @("`"$fx\left`"", "`"$fx\right`"")
 Chord @(0x11) 0x46; $d = Titled 'Connections'; Push $d 102; Protocol 3
 Check 'S3 has a bucket and a profile' ("$(Field 131)|$(Field 132)" -eq '&Bucket:|&AWS profile:' -and (Visible ([W]::GetDlgItem($d, 120))) -and -not (Visible ([W]::GetDlgItem($d, 112)))) "$(Field 131)|$(Field 132)"
 Check 'and no port or key' (-not [M]::IsWindowEnabled([W]::GetDlgItem($d, 113)) -and -not [M]::IsWindowEnabled([W]::GetDlgItem($d, 114))) 'on'
-Check 'the profiles of the AWS CLI are offered' (WaitFor { [int][W]::SendMessage([W]::GetDlgItem($d, 120), 0x146, 0, 0) -eq 3 } 15000) "$([int][W]::SendMessage([W]::GetDlgItem($d, 120), 0x146, 0, 0))"
-Fill 110 'Photos'; Fill 111 's3://photos/'; Profile 'sso'; Picture 'window'; Push $d 106; Told 'sso'
+Check 'without a profile it says how to make one' (WaitFor { (Field 107) -match 'no profile yet.*aws login' } 15000) (Field 107)
+Picture 'none'; [IO.File]::WriteAllText("$fx\config", $config)
+Check 'the profiles appear once they are made' (WaitFor { [int][W]::SendMessage([W]::GetDlgItem($d, 120), 0x146, 0, 0) -eq 3 } 15000) "$([int][W]::SendMessage([W]::GetDlgItem($d, 120), 0x146, 0, 0))"
+Check 'and the note is the usual one again' (WaitFor { (Field 107) -match 'Keys are never saved' }) (Field 107)
+Fill 110 'Photos'; Picture 'cue'; Fill 111 's3://photos/'; Profile 'sso'; Picture 'window'; Push $d 106; Told 'sso'
 Check 'who is not signed in reads what to do' ($said -match 'aws sso login --profile sso') $said
 Check 'a pasted address leaves its bucket' ((Field 111) -eq 'photos') (Field 111)
 Profile 'wrong'; Push $d 106; Told; Check 'wrong keys are not accepted' ($said -match 'does not accept the access key') $said

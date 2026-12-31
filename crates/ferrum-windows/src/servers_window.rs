@@ -3,12 +3,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::io;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use ferrum_core::servers::{Protocol, Server};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
-    EM_SETLIMITTEXT, EM_SETSEL, WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_LISTBOXW, WC_STATICW,
+    CB_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL, WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_LISTBOXW,
+    WC_STATICW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -55,7 +57,11 @@ const S3_NOTE: &str = "The AWS CLI signs in with this profile, also at other ser
                        their endpoint_url. Keys are never saved here. Without a bucket all of \
                        them are shown.";
 const NO_CLI: &str = "The AWS CLI is needed for S3 and was not found. Get it from \
-                      aws.amazon.com/cli, then run in a terminal: aws configure";
+                      aws.amazon.com/cli, then run in a terminal: aws login";
+const NO_PROFILE: &str = "The AWS CLI has no profile yet. Run one of these in a terminal, and it \
+                          appears here: aws login, aws configure sso, aws configure";
+/// How long after the AWS CLI had no profile it is asked again.
+const ASK_AGAIN: Duration = Duration::from_secs(3);
 
 const NOTE: &str = "Only the address is needed. Without a private key your usual ones in .ssh are \
                     used. Passwords are asked for and never saved. Those of .ssh\\config are \
@@ -69,6 +75,15 @@ const FIELDS: [&str; 6] = [
     "Private &key:",
     "&First folder:",
 ];
+
+/// The profiles of the AWS CLI, which the user may still be setting up.
+#[derive(Default)]
+struct Profiles {
+    asked: Option<(Receiver<io::Result<Vec<String>>>, Instant)>,
+    offered: bool,
+    /// Why there are none.
+    problem: Option<&'static str>,
+}
 
 /// The list, and which of them is in the fields.
 struct Edited {
@@ -123,7 +138,7 @@ pub fn open(
     let edited = RefCell::new(edited);
     let connects = Cell::new(false);
     let testing: RefCell<Option<Testing>> = RefCell::new(None);
-    let profiles: RefCell<Option<Receiver<io::Result<Vec<String>>>>> = RefCell::new(None);
+    let profiles = RefCell::new(Profiles::default());
     let build = |dialog: HWND| {
         build(dialog);
         show(dialog, &edited.borrow());
@@ -279,21 +294,36 @@ fn protocol(dialog: HWND) -> Protocol {
         .unwrap_or_default()
 }
 
-/// Asks the AWS CLI for its profiles once, and puts them into the list.
-fn offer_profiles(dialog: HWND, asked: &mut Option<Receiver<io::Result<Vec<String>>>>) {
-    let told = asked.get_or_insert_with(crate::s3::profiles).try_recv();
-    match told {
-        Ok(Ok(names)) => {
-            for name in names {
-                let name = HSTRING::from(name);
-                let list = item(dialog, ID_PROFILE);
-                send(list, CB_ADDSTRING, 0, name.as_ptr() as isize);
+/// Asks the AWS CLI for its profiles until it has some, and puts them into the
+/// list. Says why there are none.
+fn offer_profiles(dialog: HWND, profiles: &mut Profiles) {
+    if !profiles.offered {
+        let new = || (crate::s3::profiles(), Instant::now());
+        let (told, since) = profiles.asked.get_or_insert_with(new);
+        match told.try_recv() {
+            Ok(Ok(names)) if !names.is_empty() => {
+                for name in names {
+                    let name = HSTRING::from(name);
+                    let list = item(dialog, ID_PROFILE);
+                    send(list, CB_ADDSTRING, 0, name.as_ptr() as isize);
+                }
+                profiles.offered = true;
+                profiles.problem = None;
             }
+            Ok(Ok(_)) => profiles.problem = Some(NO_PROFILE),
+            Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                profiles.problem = Some(NO_CLI);
+            }
+            Err(TryRecvError::Disconnected) if since.elapsed() > ASK_AGAIN => {
+                profiles.asked = None;
+            }
+            _ => {}
         }
-        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
-            set(item(dialog, ID_NOTE), NO_CLI);
-        }
-        _ => {}
+    }
+    let note = item(dialog, ID_NOTE);
+    let text = profiles.problem.unwrap_or(S3_NOTE);
+    if get_text(note) != text {
+        set(note, text);
     }
 }
 
@@ -468,6 +498,11 @@ fn build(dialog: HWND) {
             let style = tab | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32;
             let place = [165, y, 158, 100];
             child(dialog, WC_COMBOBOXW, "", style, ID_PROFILE, place);
+            // The one that the AWS CLI takes if none is given.
+            let usual = std::env::var("AWS_PROFILE").unwrap_or_else(|_| "default".to_owned());
+            let usual = HSTRING::from(usual);
+            let list = item(dialog, ID_PROFILE);
+            send(list, CB_SETCUEBANNER, 0, usual.as_ptr() as isize);
         }
         if index == KEY {
             button("\u{2026}", ID_BROWSE, [308, y, 15, 14]);
