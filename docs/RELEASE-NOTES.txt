@@ -1,6 +1,6 @@
 FERRUM NAVIGATOR - RELEASE NOTES
 
-NEXT VERSION
+VERSION 1.6
 
 Servers and containers in the panels
   - Connected servers and containers are at the end of the drive list, and open
