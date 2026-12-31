@@ -270,9 +270,11 @@ impl Server {
     /// Its address here.
     pub fn root(&self) -> PathBuf {
         match self.protocol {
-            Protocol::Webdav | Protocol::WebdavPlain => device::web_root(&self.name),
-            Protocol::S3 => device::s3_root(&self.name),
-            Protocol::Sftp => device::server_root(&self.name),
+            Protocol::Webdav | Protocol::WebdavPlain => {
+                device::root_at(device::Kind::WebDav, &self.name)
+            }
+            Protocol::S3 => device::root_at(device::Kind::S3, &self.name),
+            Protocol::Sftp => device::root_at(device::Kind::Ssh, &self.name),
         }
     }
 
@@ -510,7 +512,7 @@ pub fn remote_path(path: &Path) -> Vec<u8> {
 
 /// The address of a path on the server with SSH called `name`.
 pub fn local_path(name: &str, remote: &[u8]) -> PathBuf {
-    path_at(device::server_root(name), remote)
+    path_at(device::root_at(device::Kind::Ssh, name), remote)
 }
 
 /// The address of a path on the server with this address.
@@ -632,14 +634,14 @@ mod tests {
 
     #[test]
     fn a_server_has_a_root_and_folders() {
-        let root = device::server_root("web");
+        let root = device::root_at(device::Kind::Ssh, "web");
         assert_eq!(remote_path(&root), b"/");
         assert_eq!(local_path("web", b"/"), root);
         let hosts = local_path("web", b"/etc/hosts");
         assert_eq!(hosts, Path::new(r"\\ssh:\web\etc\hosts"));
-        assert!(device::is_on(&hosts) && device::is_server(&hosts));
+        assert!(device::is_on(&hosts) && device::abilities(&hosts).far);
         assert_eq!(device::name_of(&hosts).as_deref(), Some("web"));
-        assert!(!device::is_server(&device::root("Pixel")));
+        assert!(!device::abilities(&device::root("Pixel")).far);
         let up = crate::panel::location::resolve_input(Some(&hosts), r"..\..\..\var");
         assert_eq!(up, Some(local_path("web", b"/var")));
         let typed = crate::panel::location::resolve_input(Some(&hosts), "/srv/a");
@@ -731,7 +733,7 @@ mod tests {
         let web = Server::parse(Protocol::Webdav, "Files | nas | | | | /a b").unwrap();
         assert_eq!(web.start().unwrap(), Path::new(r"\\dav:\Files\a b"));
         assert_eq!(remote_path(&web.start().unwrap()), b"/a b");
-        assert!(device::is_server(&web.root()) && !device::is_ssh(&web.root()));
+        assert!(device::abilities(&web.root()).far && !device::is_ssh(&web.root()));
         assert_eq!(device::root_of(&web.start().unwrap()), web.root());
     }
 
@@ -794,7 +796,7 @@ mod tests {
     fn a_connection_to_s3_has_a_bucket_and_a_profile() {
         let of = |line: &str| Server::parse(Protocol::S3, line);
         let photos = of("Mine | photos | work | | | 2024/may").unwrap();
-        assert_eq!(photos.root(), device::s3_root("Mine"));
+        assert_eq!(photos.root(), device::root_at(device::Kind::S3, "Mine"));
         let start = photos.start().unwrap();
         assert_eq!(start, photos.root().join(r"photos\2024\may"));
         assert_eq!(device::Shown::shown(&*start), "s3://Mine/photos/2024/may");
@@ -802,8 +804,8 @@ mod tests {
             device::typed("S3://Mine/photos/2024/may"),
             Some(start.clone())
         );
-        assert!(device::is_server(&start) && device::is_s3(&start));
-        assert!(!device::has_permissions(&start) && !device::is_web(&start));
+        assert!(device::abilities(&start).far && device::kind(&start) == Some(device::Kind::S3));
+        assert!(!device::abilities(&start).permissions);
         assert_eq!(Server::parse(Protocol::S3, &photos.to_line()), Some(photos));
         // Without a bucket all of them are shown.
         let all = of("| | work").unwrap();

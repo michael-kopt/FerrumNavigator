@@ -288,7 +288,8 @@ pub fn compare(
         ..Comparison::default()
     };
     // Between servers "a" and "A" are two names.
-    let exactly = device::is_server(&left.root) && device::is_server(&right.root);
+    let exactly =
+        device::abilities(&left.root).like_unix && device::abilities(&right.root).like_unix;
     let found = pairs(&left.items, &right.items, exactly);
     let mut only = [Vec::new(), Vec::new()];
     let mut paired = vec![false; right.items.len()];

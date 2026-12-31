@@ -386,7 +386,7 @@ pub fn open_packed(
 
 /// Shows the editor that has this file already, if there is one.
 pub fn come_to(path: &Path) -> bool {
-    let exact = ferrum_core::remote::device::is_server(path);
+    let exact = ferrum_core::remote::device::abilities(path).like_unix;
     let known = OPEN.with_borrow(Clone::clone).into_iter().find(|&hwnd| {
         window_of(hwnd).is_some_and(|window| {
             let (a, b) = (window.path.borrow(), path);

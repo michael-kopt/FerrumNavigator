@@ -587,7 +587,7 @@ fn real_path(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn kind_of(dir: &Path, entry: &Entry) -> io::Result<NodeKind> {
-    if device::is_server(dir) {
+    if device::abilities(dir).like_unix {
         // A link to a file is like that file, and no other can be made.
         return Ok(match servers::odd(entry) {
             Some(_) => NodeKind::Link,
@@ -791,7 +791,7 @@ impl Planner<'_> {
     fn no_way_for_device(&self, request: &Request, target: &Path) -> Option<String> {
         let ends = [&*request.folder, target];
         let mut ends = ends.into_iter().chain(request.into.as_deref());
-        let on_server = ends.any(device::is_server);
+        let on_server = ends.any(|end| device::abilities(end).far);
         let why = self.no_way_to_device(request, target)?;
         Some(match on_server {
             true => why.replace("a device", "a server"),
@@ -825,7 +825,7 @@ impl Planner<'_> {
         if !to {
             return None;
         }
-        if device::is_root(target) && !device::is_server(target) {
+        if device::is_root(target) && device::abilities(target).only_storages {
             return Some(device::ONLY_STORAGES);
         }
         if request.unpack != Unpack::No || self.enumerator.archive_of(&request.folder).is_some() {
@@ -834,10 +834,12 @@ impl Planner<'_> {
                  this computer first.",
             );
         }
-        if device::is_server(&request.folder) && device::is_server(target) {
+        if device::abilities(&request.folder).passes_on && device::abilities(target).passes_on {
             return None;
         }
-        if from && (device::is_server(&request.folder) || device::is_server(target)) {
+        if from
+            && (device::abilities(&request.folder).passes_on || device::abilities(target).passes_on)
+        {
             return Some(
                 "Files cannot go straight from a phone to a server, or back. Copy them to a \
                  folder on this computer first.",
@@ -893,8 +895,8 @@ impl Planner<'_> {
             .and_then(|first| first.parent())
             .unwrap_or(&target)
             .to_path_buf();
-        let to_server = device::is_server(&target);
-        let exact = to_server && device::is_server(&request.folder);
+        let to_server = device::abilities(&target).like_unix;
+        let exact = to_server && device::abilities(&request.folder).like_unix;
         let real_folder = compared(&real_path(&request.folder), exact);
         let real_target = compared(&real_path(&target), exact);
         let mut plan = Plan {
@@ -905,7 +907,7 @@ impl Planner<'_> {
             nodes: Vec::new(),
             roots: Vec::new(),
             refused: Vec::new(),
-            names_can_change: device::is_server(&request.folder) && !request.new_names,
+            names_can_change: device::abilities(&request.folder).like_unix && !request.new_names,
         };
         let mut taken = HashSet::new();
         // By source folder: one below may be another volume, mounted there.
@@ -981,9 +983,9 @@ impl Planner<'_> {
                 into: request.into.as_deref(),
                 from_device: device::is_on(&request.folder),
                 to_device: device::is_on(&target_folder),
-                from_server: device::is_server(&request.folder),
-                to_server: device::is_server(&target_folder),
-                new_names: request.new_names && device::is_server(&request.folder),
+                from_server: device::abilities(&request.folder).like_unix,
+                to_server: device::abilities(&target_folder).like_unix,
+                new_names: request.new_names && device::abilities(&request.folder).like_unix,
                 only: request.only.as_ref(),
                 rename: request.operation == Operation::Move
                     && request.into.is_none()
@@ -2442,7 +2444,7 @@ mod tests {
             dir: &Path,
             sink: &mut dyn FnMut(Entry) -> ControlFlow<()>,
         ) -> io::Result<()> {
-            if !device::is_server(dir) {
+            if !device::abilities(dir).far {
                 return StdEnumerator.enumerate(dir, sink);
             }
             for (_, name, mode, there) in self.0.iter().filter(|item| item.0 == dir) {
@@ -2473,7 +2475,7 @@ mod tests {
     const LINK: u32 = 0o120_777;
 
     fn from_server(items: &[(&str, &'static str, u32, u32)]) -> (Listed, PathBuf) {
-        let root = device::server_root("plan");
+        let root = device::root_at(device::Kind::Ssh, "plan");
         let items = items
             .iter()
             .map(|&(dir, name, mode, there)| (root.join(dir), name, mode, there));
@@ -2545,7 +2547,10 @@ mod tests {
         let names = items.map(|item| servers::shown_name(item.1.as_bytes()));
         let names = [&*names[0], &*names[1], &*names[2]];
         let phone = Path::new(r"\\device:\plan\Storage\a");
-        for to in [device::server_root("plan"), device::server_root("other")] {
+        for to in [
+            device::root_at(device::Kind::Ssh, "plan"),
+            device::root_at(device::Kind::Ssh, "other"),
+        ] {
             for operation in [Operation::Copy, Operation::Move] {
                 let to = Destination::Folder(to.clone());
                 let request = request(operation, folder.clone(), &names, to);

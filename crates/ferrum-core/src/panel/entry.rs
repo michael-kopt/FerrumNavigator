@@ -90,7 +90,7 @@ impl Folder {
 /// but not on a server, where names that differ only in case are two items.
 pub fn key_of(location: Option<&Path>, path: &Path) -> String {
     let path = path.to_string_lossy();
-    match location.is_some_and(crate::remote::device::is_server) {
+    match location.is_some_and(|path| crate::remote::device::abilities(path).like_unix) {
         true => path.into_owned(),
         false => path.to_lowercase(),
     }

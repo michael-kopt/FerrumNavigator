@@ -194,7 +194,7 @@ struct Controls {
 
 /// Tells folders apart for what is remembered of them.
 fn place(folder: &Path) -> String {
-    if !device::is_server(folder) {
+    if !device::abilities(folder).far {
         return fidelity::place(folder);
     }
     // For root they are the same files.
@@ -1167,7 +1167,11 @@ impl SyncWindow {
         let sep = &self.separator;
         let totals = self.rows.borrow().totals().text(sep);
         let progress = self.scan.borrow().as_ref().map(Scan::progress);
-        let there = self.compared.borrow().iter().any(|r| device::is_server(r));
+        let there = self
+            .compared
+            .borrow()
+            .iter()
+            .any(|r| device::abilities(r).like_unix);
         let current = |path: &Path| match there {
             true => device::shown_below(&path.to_string_lossy()),
             false => path.display().to_string(),
@@ -1583,7 +1587,7 @@ impl SyncWindow {
             .name("unpack".to_owned())
             .spawn(move || {
                 let content = match device::is_on(&path) {
-                    true => crate::app::read_from_device(&path, &cancel),
+                    true => crate::app::viewing::read_from_device(&path, &cancel),
                     false => {
                         let content = archives.content(&path, &cancel);
                         content.map(|c| viewer::Subject::Member(path, Arc::new(c)))
@@ -1645,7 +1649,7 @@ impl SyncWindow {
             modified.map(format::date_time).unwrap_or_default()
         };
         // Only where it is.
-        let path = |side: usize| match device::is_server(&self.compared.borrow()[side]) {
+        let path = |side: usize| match device::abilities(&self.compared.borrow()[side]).like_unix {
             true => device::shown_below(&row.path(side).to_string_lossy()),
             false => row.path(side).display().to_string(),
         };

@@ -401,7 +401,7 @@ fn message(
 /// The lines of a message, and whether they have the color of its tone: the
 /// first one, questions, and what else is said beside the items.
 fn message_lines(text: &str) -> impl Iterator<Item = (&str, bool)> {
-    let more = crate::window::transfer::INCOMPLETE.trim();
+    let more = ferrum_core::panel::requests::INCOMPLETE.trim();
     text.lines().enumerate().map(move |(index, line)| {
         let said = index == 0 || line.ends_with('?') || line == more;
         (line, said)

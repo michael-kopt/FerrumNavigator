@@ -77,7 +77,10 @@ fn place(path: &Path) -> PathBuf {
             server.map(|name| name.to_lowercase()).as_deref(),
         )
     } else {
-        device::server_root(&device::name_of(path).unwrap_or_default().to_lowercase())
+        device::root_at(
+            device::Kind::Ssh,
+            &device::name_of(path).unwrap_or_default().to_lowercase(),
+        )
     };
     device::as_root(&place, device::is_as_root(path))
 }
@@ -93,7 +96,7 @@ pub fn keep(path: &Path, mut shell: Shell) {
 }
 
 /// The containers that have been opened.
-pub fn containers() -> Vec<PathBuf> {
+fn containers() -> Vec<PathBuf> {
     let idle = lock(&IDLE);
     let places = idle.keys().filter(|place| device::is_container(place));
     places.cloned().collect()
@@ -242,6 +245,14 @@ impl Devices for Shells {
 
     fn reach(&self, path: &Path) -> io::Result<()> {
         reach(path)
+    }
+
+    fn connected(&self) -> Vec<PathBuf> {
+        containers()
+    }
+
+    fn leave(&self, place: &Path) {
+        forget_place(place);
     }
 
     fn enumerate(

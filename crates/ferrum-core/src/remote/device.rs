@@ -25,15 +25,6 @@ use crate::jobs::plan::Stamp;
 use crate::panel::entry::{Attributes, Entry, EntryKind};
 pub use crate::remote::sftp::{GoOn, Modes};
 
-const START: &str = r"\\device:\";
-const SERVER: &str = r"\\ssh:\";
-const WEB: &str = r"\\dav:\";
-/// The same for S3 and services like it.
-const S3: &str = r"\\s3:\";
-const CONTAINER: &str = r"\\docker:\";
-const SERVER_AS_ROOT: &str = r"\\ssh-root:\";
-const CONTAINER_AS_ROOT: &str = r"\\docker-root:\";
-
 /// Gets a file piece by piece; an error ends it.
 pub type Sink<'a> = dyn FnMut(&[u8]) -> io::Result<()> + 'a;
 
@@ -196,6 +187,22 @@ pub trait Devices: Send + Sync + 'static {
         Ok(())
     }
 
+    /// The addresses of those that the user is signed in to.
+    fn connected(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Ends the connection to `place`, and forgets its passwords.
+    fn leave(&self, place: &Path) {
+        let _ = place;
+    }
+
+    /// Whether a copy from or to this path waits for its server to come back.
+    fn is_waiting(&self, path: &Path) -> bool {
+        let _ = path;
+        false
+    }
+
     /// The free and the whole space in bytes, where `folder` is.
     fn space(&self, folder: &Path) -> Option<(u64, u64)>;
 }
@@ -218,161 +225,341 @@ pub fn is_kept(path: &Path) -> bool {
     kept.iter().any(|folder| path.starts_with(folded(folder)))
 }
 
-static DEVICES: OnceLock<Arc<dyn Devices>> = OnceLock::new();
-static SERVERS: OnceLock<Arc<dyn Devices>> = OnceLock::new();
-static WEBS: OnceLock<Arc<dyn Devices>> = OnceLock::new();
-static STORES: OnceLock<Arc<dyn Devices>> = OnceLock::new();
-static CONTAINERS: OnceLock<Arc<dyn Devices>> = OnceLock::new();
-
-/// Sets what talks to devices, once for the whole program.
-pub fn register(devices: Arc<dyn Devices>) {
-    let _ = DEVICES.set(devices);
+/// The kinds of places that are no drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A phone, a tablet or a camera.
+    Device,
+    Ssh,
+    WebDav,
+    S3,
+    Container,
 }
 
-/// The same for servers with WebDAV.
-pub fn register_webs(webs: Arc<dyn Devices>) {
-    let _ = WEBS.set(webs);
+/// What can be done at a place, and how it behaves. Whoever wants to know asks
+/// for this, and not for the kind of the place, so that another kind needs no
+/// more than a row in [`PLACES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Abilities {
+    /// It is reached over a connection that the user opens and can leave.
+    /// Answers take a while there, and it may be lost. The thread of a window
+    /// does not wait for them.
+    pub far: bool,
+    /// Names and links are as on Unix: "a" and "A" are two names, and there
+    /// may be some that Windows cannot have.
+    pub like_unix: bool,
+    /// Files have the permissions of Unix, and belong to somebody. One can work
+    /// there as root.
+    pub permissions: bool,
+    /// It runs commands.
+    pub commands: bool,
+    /// An item can get any other path there, and not only another name.
+    pub moves: bool,
+    /// Several items can be renamed at once, also in a circle.
+    pub renames_many: bool,
+    /// It copies files to other folders there by itself.
+    pub copies: bool,
+    /// Files can go straight from there to another place that has this.
+    pub passes_on: bool,
+    /// A copy that broke off goes on where it was.
+    pub resumes: bool,
+    /// A file is seen there before all of it has arrived, so that it needs
+    /// another name until then. Elsewhere one that is replaced stays whole.
+    pub shows_parts: bool,
+    /// A copy can have the date of the original.
+    pub keeps_dates: bool,
+    /// There is nothing but storages in its first folder.
+    pub only_storages: bool,
+    /// A file can be edited with another program, and goes back.
+    pub edits_outside: bool,
+    /// Archives can be made and opened there.
+    pub archives: bool,
+    /// Files can be searched there.
+    pub searches: bool,
+    /// Its folders can be synchronized.
+    pub synchronizes: bool,
 }
 
-/// The same for S3.
-pub fn register_stores(stores: Arc<dyn Devices>) {
-    let _ = STORES.set(stores);
+/// What the system's own file functions deal with.
+const DRIVE: Abilities = Abilities {
+    far: false,
+    like_unix: false,
+    permissions: false,
+    commands: false,
+    moves: true,
+    renames_many: true,
+    copies: false,
+    passes_on: false,
+    resumes: false,
+    shows_parts: true,
+    keeps_dates: true,
+    only_storages: false,
+    edits_outside: true,
+    archives: true,
+    searches: true,
+    synchronizes: true,
+};
+
+const DEVICE: Abilities = Abilities {
+    moves: false,
+    renames_many: false,
+    // Some cannot rename, and an unfinished file does not stay there anyway.
+    shows_parts: false,
+    keeps_dates: false,
+    only_storages: true,
+    edits_outside: false,
+    archives: false,
+    searches: false,
+    synchronizes: false,
+    ..DRIVE
+};
+
+/// What all servers have in common.
+const SERVER: Abilities = Abilities {
+    far: true,
+    like_unix: true,
+    copies: true,
+    passes_on: true,
+    resumes: true,
+    // With WebDAV no program can count on it.
+    keeps_dates: false,
+    archives: false,
+    searches: false,
+    ..DRIVE
+};
+
+/// One with a shell.
+const UNIX: Abilities = Abilities {
+    permissions: true,
+    commands: true,
+    keeps_dates: true,
+    ..SERVER
+};
+
+/// One kind of places.
+struct Place {
+    kind: Kind,
+    /// Of the addresses: `ssh` is for `\\ssh:\` and `ssh://`. With `-root`
+    /// after it, it is for the user root, where there is one.
+    scheme: &'static str,
+    /// What to call one in a sentence.
+    word: &'static str,
+    title: &'static str,
+    /// The same for a button, where a drive has its letter.
+    mark: &'static str,
+    can: Abilities,
+    /// What talks to them.
+    devices: OnceLock<Arc<dyn Devices>>,
 }
 
-/// The same for containers.
-pub fn register_containers(containers: Arc<dyn Devices>) {
-    let _ = CONTAINERS.set(containers);
+static PLACES: [Place; 5] = [
+    Place {
+        kind: Kind::Device,
+        scheme: "device",
+        word: "device",
+        title: "Device",
+        mark: "USB",
+        can: DEVICE,
+        devices: OnceLock::new(),
+    },
+    Place {
+        kind: Kind::Ssh,
+        scheme: "ssh",
+        word: "server",
+        title: "SSH",
+        mark: "SSH",
+        can: UNIX,
+        devices: OnceLock::new(),
+    },
+    Place {
+        kind: Kind::WebDav,
+        scheme: "dav",
+        word: "server",
+        title: "WebDAV",
+        mark: "DAV",
+        can: SERVER,
+        devices: OnceLock::new(),
+    },
+    Place {
+        kind: Kind::S3,
+        scheme: "s3",
+        word: "server",
+        title: "S3",
+        mark: "S3",
+        can: Abilities {
+            shows_parts: false,
+            ..SERVER
+        },
+        devices: OnceLock::new(),
+    },
+    Place {
+        kind: Kind::Container,
+        scheme: "docker",
+        word: "container",
+        title: "Container",
+        mark: "CT",
+        can: UNIX,
+        devices: OnceLock::new(),
+    },
+];
+
+/// After the scheme of what is done as root.
+const AS_ROOT: &str = "-root";
+
+impl Place {
+    fn of(kind: Kind) -> &'static Place {
+        let mut all = PLACES.iter();
+        all.find(|place| place.kind == kind)
+            .expect("every kind has a row")
+    }
+
+    /// The one with this scheme, and whether it is for root.
+    fn called(scheme: &[u8]) -> Option<(&'static Place, bool)> {
+        PLACES.iter().find_map(|place| {
+            let (name, rest) = scheme.split_at_checked(place.scheme.len())?;
+            let as_root = match rest {
+                [] => false,
+                rest if place.can.permissions && rest.eq_ignore_ascii_case(AS_ROOT.as_bytes()) => {
+                    true
+                }
+                _ => return None,
+            };
+            let same = name.eq_ignore_ascii_case(place.scheme.as_bytes());
+            same.then_some((place, as_root))
+        })
+    }
+
+    fn scheme(&self, as_root: bool) -> String {
+        format!("{}{}", self.scheme, if as_root { AS_ROOT } else { "" })
+    }
+
+    /// The address of one.
+    fn root(&self, name: &str, as_root: bool) -> PathBuf {
+        PathBuf::from(format!(r"\\{}:\{name}\", self.scheme(as_root)))
+    }
+
+    fn devices(&self) -> io::Result<&'static dyn Devices> {
+        let known = Place::of(self.kind).devices.get().map(|known| &**known);
+        known.ok_or_else(|| {
+            let text = match self.can.far {
+                true => "Servers are not supported.",
+                false => "Devices are not supported.",
+            };
+            io::Error::new(io::ErrorKind::Unsupported, text)
+        })
+    }
 }
 
-/// The same for servers with SSH.
-pub fn register_servers(servers: Arc<dyn Devices>) {
-    let _ = SERVERS.set(servers);
+/// Where an address leads.
+struct Address {
+    place: &'static Place,
+    as_root: bool,
+    /// Where the name of the device or server begins.
+    name_at: usize,
 }
 
-fn devices() -> io::Result<&'static dyn Devices> {
-    let known = DEVICES.get().map(|devices| &**devices);
-    known.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "Devices are not supported."))
+/// Reads an address; `None` for a path on a drive or a share.
+fn address(path: &Path) -> Option<Address> {
+    let given = path.as_os_str().as_encoded_bytes().strip_prefix(br"\\")?;
+    // A share has a backslash first.
+    let end = given
+        .iter()
+        .position(|&byte| matches!(byte, b':' | b'\\'))?;
+    if !given[end..].starts_with(br":\") {
+        return None;
+    }
+    let (place, as_root) = Place::called(&given[..end])?;
+    Some(Address {
+        place,
+        as_root,
+        name_at: end + 4,
+    })
+}
+
+/// Sets what talks to a kind of places, once for the whole program.
+pub fn register(kind: Kind, devices: Arc<dyn Devices>) {
+    let _ = Place::of(kind).devices.set(devices);
 }
 
 /// What talks to the place that `path` is on.
 fn at(path: &Path) -> io::Result<&'static dyn Devices> {
-    if !is_server(path) {
-        return devices();
-    }
-    let servers = match path {
-        _ if is_web(path) => &WEBS,
-        _ if is_s3(path) => &STORES,
-        _ if is_container(path) => &CONTAINERS,
-        _ => &SERVERS,
-    };
-    let known = servers.get().map(|servers| &**servers);
-    known.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "Servers are not supported."))
+    let place = address(path).map_or(Place::of(Kind::Device), |address| address.place);
+    place.devices()
 }
 
-fn starts_with(path: &Path, start: &str) -> bool {
-    let given = path.as_os_str().as_encoded_bytes().get(..start.len());
-    given.is_some_and(|given| given.eq_ignore_ascii_case(start.as_bytes()))
+/// The kind of the place that `path` is on; `None` for a drive.
+pub fn kind(path: &Path) -> Option<Kind> {
+    address(path).map(|address| address.place.kind)
+}
+
+/// What can be done where `path` is, also when that is a drive.
+pub fn abilities(path: &Path) -> &'static Abilities {
+    address(path).map_or(&DRIVE, |address| &address.place.can)
 }
 
 /// Whether the path is a device or a server, or on one.
 pub fn is_on(path: &Path) -> bool {
-    starts_with(path, START) || is_server(path)
-}
-
-/// Whether the path is a server, or on one. A container is one, too.
-pub fn is_server(path: &Path) -> bool {
-    is_ssh(path) || is_web(path) || is_s3(path) || is_container(path)
+    address(path).is_some()
 }
 
 /// Whether the path is a container, or in one.
 pub fn is_container(path: &Path) -> bool {
-    starts_with(path, CONTAINER) || starts_with(path, CONTAINER_AS_ROOT)
+    kind(path) == Some(Kind::Container)
+}
+
+/// Whether the path is a server with SSH, or on one.
+pub fn is_ssh(path: &Path) -> bool {
+    kind(path) == Some(Kind::Ssh)
 }
 
 /// Whether everything there is done as the user root, who may do anything.
 pub fn is_as_root(path: &Path) -> bool {
-    starts_with(path, SERVER_AS_ROOT) || starts_with(path, CONTAINER_AS_ROOT)
+    address(path).is_some_and(|address| address.as_root)
 }
 
 /// The same place for the user root, or for the usual user.
 pub fn as_root(path: &Path, on: bool) -> PathBuf {
-    let [from, to] = match (is_container(path), on) {
-        (true, true) => [CONTAINER, CONTAINER_AS_ROOT],
-        (true, false) => [CONTAINER_AS_ROOT, CONTAINER],
-        (false, true) => [SERVER, SERVER_AS_ROOT],
-        (false, false) => [SERVER_AS_ROOT, SERVER],
-    };
-    if !starts_with(path, from) {
-        return path.to_path_buf();
+    match address(path) {
+        Some(at) if at.place.can.permissions && at.as_root != on => {
+            let text = path.to_string_lossy();
+            let scheme = at.place.scheme(on);
+            PathBuf::from(format!(r"\\{scheme}:\{}", &text[at.name_at..]))
+        }
+        _ => path.to_path_buf(),
     }
-    let text = path.to_string_lossy();
-    PathBuf::from(format!("{to}{}", &text[from.len()..]))
-}
-
-/// Whether files there have the permissions of Unix.
-pub fn has_permissions(path: &Path) -> bool {
-    is_ssh(path) || is_container(path)
 }
 
 /// What to call the place in a sentence.
 pub fn word(path: &Path) -> &'static str {
-    match path {
-        _ if is_container(path) => "container",
-        _ if is_server(path) => "server",
-        _ => "device",
-    }
+    address(path).map_or("device", |address| address.place.word)
 }
 
-/// The same for servers with SSH: they have permissions, and run commands.
-pub fn is_ssh(path: &Path) -> bool {
-    starts_with(path, SERVER) || starts_with(path, SERVER_AS_ROOT)
+/// What to call the kind of the place; `None` for a drive.
+pub fn title(path: &Path) -> Option<&'static str> {
+    address(path).map(|address| address.place.title)
 }
 
-/// The same for servers with WebDAV.
-pub fn is_web(path: &Path) -> bool {
-    starts_with(path, WEB)
-}
-
-/// The same for the buckets of S3 and services like it.
-pub fn is_s3(path: &Path) -> bool {
-    starts_with(path, S3)
-}
-
-/// Whether a file there is seen only when all of it has arrived, and one that
-/// is replaced stays whole until then.
-pub fn appears_whole(path: &Path) -> bool {
-    is_s3(path)
+/// The same in a few letters.
+pub fn mark(path: &Path) -> Option<&'static str> {
+    address(path).map(|address| address.place.mark)
 }
 
 /// The address of a device.
 pub fn root(name: &str) -> PathBuf {
-    PathBuf::from(format!("{START}{name}\\"))
+    root_at(Kind::Device, name)
 }
 
-/// The address of a server with WebDAV.
-pub fn web_root(name: &str) -> PathBuf {
-    PathBuf::from(format!("{WEB}{name}\\"))
-}
-
-/// The address of a connection to S3. Its folders are the buckets.
-pub fn s3_root(name: &str) -> PathBuf {
-    PathBuf::from(format!("{S3}{name}\\"))
-}
-
-/// The address of a container.
-pub fn container_root(name: &str) -> PathBuf {
-    PathBuf::from(format!("{CONTAINER}{name}\\"))
+/// The address of a device or server of a kind.
+pub fn root_at(kind: Kind, name: &str) -> PathBuf {
+    Place::of(kind).root(name, false)
 }
 
 /// The address of the device or server that a path is on.
 pub fn root_of(path: &Path) -> PathBuf {
     let name = name_of(path).unwrap_or_default();
-    match path {
-        _ if is_web(path) => web_root(&name),
-        _ if is_s3(path) => s3_root(&name),
-        _ if is_container(path) => as_root(&container_root(&name), is_as_root(path)),
-        _ if is_server(path) => as_root(&server_root(&name), is_as_root(path)),
-        _ => root(&name),
+    match address(path) {
+        Some(address) => address.place.root(&name, address.as_root),
+        None => root(&name),
     }
 }
 
@@ -381,21 +568,6 @@ pub fn same_place(a: &Path, b: &Path) -> bool {
     let place = |path| root_of(path).to_string_lossy().to_lowercase();
     is_on(a) && is_on(b) && place(a) == place(b)
 }
-
-/// The address of a server with SSH.
-pub fn server_root(name: &str) -> PathBuf {
-    PathBuf::from(format!("{SERVER}{name}\\"))
-}
-
-/// How addresses are shown and typed, and how they are inside of the program.
-const SCHEMES: [(&str, &str); 6] = [
-    ("ssh://", SERVER),
-    ("ssh-root://", SERVER_AS_ROOT),
-    ("docker://", CONTAINER),
-    ("docker-root://", CONTAINER_AS_ROOT),
-    ("dav://", WEB),
-    ("s3://", S3),
-];
 
 /// Paths as the user reads them.
 pub trait Shown {
@@ -407,11 +579,13 @@ pub trait Shown {
 impl Shown for Path {
     fn shown(&self) -> String {
         let text = self.to_string_lossy();
-        let Some((scheme, start)) = SCHEMES.iter().find(|(_, start)| starts_with(self, start))
-        else {
-            return text.into_owned();
-        };
-        format!("{scheme}{}", shown_below(&text[start.len()..]))
+        match address(self).filter(|address| address.place.can.like_unix) {
+            Some(address) => {
+                let scheme = address.place.scheme(address.as_root);
+                format!("{scheme}://{}", shown_below(&text[address.name_at..]))
+            }
+            None => text.into_owned(),
+        }
     }
 }
 
@@ -422,36 +596,27 @@ pub fn shown_below(part: &str) -> String {
 
 /// Reads an address that is typed as it is shown.
 pub fn typed(text: &str) -> Option<PathBuf> {
-    let (scheme, start) = SCHEMES.iter().find(|(scheme, _)| {
-        let given = text.get(..scheme.len());
-        given.is_some_and(|given| given.eq_ignore_ascii_case(scheme))
-    })?;
-    let mut parts = text[scheme.len()..].split('/');
+    let (scheme, rest) = text.split_once("://")?;
+    let (place, as_root) = Place::called(scheme.as_bytes())?;
+    if !place.can.like_unix {
+        return None;
+    }
+    let mut parts = rest.split('/');
     let name = parts.next().filter(|name| !name.is_empty())?;
     let names = parts.filter(|name| !name.is_empty());
     let names: Vec<_> = names
         .map(|name| crate::remote::servers::shown_name(&crate::remote::servers::remote_name(name)))
         .collect();
-    Some(PathBuf::from(format!(
-        "{start}{name}\\{}",
-        names.join("\\")
-    )))
+    let mut path = place.root(name, as_root).into_os_string();
+    path.push(names.join("\\"));
+    Some(PathBuf::from(path))
 }
 
 /// The name of the device or server that a path is on.
 pub fn name_of(path: &Path) -> Option<String> {
+    let at = address(path)?.name_at;
     let text = path.to_string_lossy();
-    let start = match path {
-        _ if is_web(path) => WEB,
-        _ if is_s3(path) => S3,
-        _ if starts_with(path, CONTAINER_AS_ROOT) => CONTAINER_AS_ROOT,
-        _ if starts_with(path, SERVER_AS_ROOT) => SERVER_AS_ROOT,
-        _ if is_container(path) => CONTAINER,
-        _ if is_server(path) => SERVER,
-        _ => START,
-    };
-    let name = text.get(start.len()..).filter(|_| is_on(path))?;
-    let name = name.split('\\').next()?;
+    let name = text[at..].split('\\').next()?;
     (!name.is_empty()).then(|| name.to_owned())
 }
 
@@ -477,7 +642,26 @@ pub fn usable_name(name: &str) -> String {
 }
 
 pub fn names() -> Vec<String> {
-    devices().map(Devices::names).unwrap_or_default()
+    let devices = Place::of(Kind::Device).devices();
+    devices.map(Devices::names).unwrap_or_default()
+}
+
+/// The addresses of all servers and containers that the user is signed in to.
+pub fn connected() -> Vec<PathBuf> {
+    let known = PLACES.iter().filter_map(|place| place.devices().ok());
+    known.flat_map(Devices::connected).collect()
+}
+
+/// Ends the connection to `place`, and forgets its passwords.
+pub fn leave(place: &Path) {
+    if let Ok(devices) = at(place) {
+        devices.leave(place);
+    }
+}
+
+/// Whether a copy from or to this path waits for its server to come back.
+pub fn is_waiting(path: &Path) -> bool {
+    is_on(path) && at(path).is_ok_and(|devices| devices.is_waiting(path))
 }
 
 pub fn enumerate(dir: &Path, sink: &mut dyn FnMut(Entry) -> ControlFlow<()>) -> io::Result<()> {
@@ -494,7 +678,7 @@ pub fn stat(path: &Path) -> io::Result<Option<Entry>> {
         return at(path)?.stat(path);
     }
     let name = name_of(path).unwrap_or_default();
-    let known = is_server(path) || names().iter().any(|n| n.eq_ignore_ascii_case(&name));
+    let known = abilities(path).far || names().iter().any(|n| n.eq_ignore_ascii_case(&name));
     let entry = || {
         let kind = EntryKind::Directory;
         Entry::new(name.into(), kind, 0, None, Attributes::default())
@@ -559,7 +743,7 @@ pub fn make_folders(path: &Path) -> io::Result<()> {
 }
 
 fn makeable(path: &Path) -> io::Result<()> {
-    if is_server(path) {
+    if !abilities(path).only_storages {
         // It has files beside its first folders, and refuses by itself.
         return Ok(());
     }
@@ -579,7 +763,7 @@ pub const ONLY_STORAGES: &str =
 /// Whether it is a device or server itself, or a storage of a device.
 fn is_storage(path: &Path) -> bool {
     path.parent()
-        .is_none_or(|parent| is_root(parent) && !is_server(parent))
+        .is_none_or(|parent| is_root(parent) && abilities(parent).only_storages)
 }
 
 pub fn remove(path: &Path) -> io::Result<()> {
@@ -624,7 +808,7 @@ pub fn remove_empty_folder(path: &Path) -> io::Result<()> {
 /// Renames within a folder. With `replace` a file at `target` goes, but only
 /// when the other has its name.
 pub fn rename(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
-    if is_server(source) && root_of(source) == root_of(target) {
+    if abilities(source).moves && root_of(source) == root_of(target) {
         return at(source)?.move_to(source, target, replace);
     }
     let same_folder = match (source.parent(), target.parent()) {
@@ -675,7 +859,7 @@ pub fn rename(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
 
 /// The device of both paths, if a server can do something with them by itself.
 fn at_both(a: &Path, b: &Path) -> io::Result<&'static dyn Devices> {
-    match is_server(a) && is_server(b) && same_place(a, b) {
+    match abilities(a).copies && same_place(a, b) {
         true => at(a),
         false => unsupported(),
     }
@@ -773,8 +957,8 @@ mod tests {
         );
         assert_eq!(typed(r"\\device:\Pixel 7"), root("Pixel 7"));
         let inside = Path::new(r"\\docker:\web\etc");
-        assert!(is_server(inside) && !is_ssh(inside) && word(inside) == "container");
-        assert_eq!(root_of(inside), container_root("web"));
+        assert!(abilities(inside).far && !is_ssh(inside) && word(inside) == "container");
+        assert_eq!(root_of(inside), root_at(Kind::Container, "web"));
         for (usual, root) in [
             (r"\\ssh:\web\etc\it's", r"\\ssh-root:\web\etc\it's"),
             (r"\\docker:\web@nas\etc", r"\\docker-root:\web@nas\etc"),
@@ -788,7 +972,8 @@ mod tests {
                 (root, usual)
             );
             assert_eq!(as_root(root, true), root);
-            assert!(is_as_root(root) && !is_as_root(usual) && has_permissions(root));
+            assert!(is_as_root(root) && !is_as_root(usual));
+            assert_eq!(abilities(root), abilities(usual));
             assert_eq!(name_of(root), name_of(usual));
             assert_eq!(is_container(root), is_container(usual));
             assert_eq!(root_of(root), as_root(&root_of(usual), true));
@@ -799,6 +984,54 @@ mod tests {
             Path::new(r"\\dav:\nas\a")
         );
         assert_eq!(name_of(inside).as_deref(), Some("web"));
+    }
+
+    #[test]
+    fn addresses_are_told_from_shares_and_drives() {
+        for (path, kind) in [
+            (r"\\DEVICE:\Phone", Some(Kind::Device)),
+            (r"\\ssh:\nas\a:\b", Some(Kind::Ssh)),
+            (r"\\Ssh-Root:\nas\", Some(Kind::Ssh)),
+            (r"\\s3:\", Some(Kind::S3)),
+            // Only where there are permissions there is a root.
+            (r"\\s3-root:\photos\", None),
+            (r"\\dav-root:\nas\", None),
+            (r"\\ssh\share\a", None),
+            (r"\\ssh:", None),
+            (r"\\ssh2:\nas\", None),
+            (r"\\?\D:\a", None),
+            (r"\\", None),
+            (r"D:\ssh:\a", None),
+            ("", None),
+        ] {
+            assert_eq!(super::kind(Path::new(path)), kind, "{path}");
+        }
+        assert_eq!(name_of(Path::new(r"\\s3:\")), None);
+        for typed_wrong in ["device://Phone/a", "s3-root://a", "nas://a", "ssh:/a"] {
+            assert_eq!(typed(typed_wrong), None, "{typed_wrong}");
+        }
+        for place in &PLACES {
+            assert_eq!(super::kind(&root_at(place.kind, "x")), Some(place.kind));
+        }
+    }
+
+    #[test]
+    fn places_say_what_they_can_do() {
+        let of = |path: &str| abilities(Path::new(path));
+        let [drive, phone, nas] = [r"D:\a", r"\\device:\P\S", r"\\ssh:\nas\a"].map(of);
+        let [web, store, inside] = [r"\\dav:\n\a", r"\\s3:\n\a", r"\\docker:\n\a"].map(of);
+        assert_eq!(of(r"\\nas\share"), drive);
+        assert!(drive.searches && drive.archives && !drive.far && !drive.like_unix);
+        assert!(phone.only_storages && !phone.renames_many && !phone.moves && !phone.far);
+        assert_eq!(nas, inside);
+        assert!(nas.keeps_dates && !web.keeps_dates && !phone.keeps_dates);
+        assert!(nas.permissions && nas.commands && !web.permissions && !store.commands);
+        for server in [nas, web, store] {
+            assert!(server.far && server.like_unix && server.moves && server.synchronizes);
+            assert!(!server.searches && !server.archives && !server.only_storages);
+        }
+        // An object of S3 is there as a whole or not at all.
+        assert!(web.shows_parts && !store.shows_parts && !phone.shows_parts);
     }
 
     #[test]

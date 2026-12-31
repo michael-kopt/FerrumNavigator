@@ -595,12 +595,7 @@ impl PanelView {
         let name = match root.strip_suffix(":\\") {
             Some(letter) => letter,
             None if root.is_empty() => "",
-            None if device::is_web(root.as_ref()) => "DAV",
-            None if device::is_s3(root.as_ref()) => "S3",
-            None if device::is_container(root.as_ref()) => "CT",
-            None if device::is_server(root.as_ref()) => "SSH",
-            None if device::is_on(root.as_ref()) => "USB",
-            None => "\\\\",
+            None => device::mark(root.as_ref()).unwrap_or("\\\\"),
         };
         let label = HSTRING::from(format!("{name} \u{25BE}"));
         let space = &match device::is_as_root(root.as_ref()) {
@@ -613,9 +608,9 @@ impl PanelView {
             let _ = SetWindowTextW(self.space, &HSTRING::from(space));
         }
         accessible::name(self.drive, &format!("Drive {name}"));
-        let on_server = device::is_server(root.as_ref());
-        if self.leave_shown.replace(on_server) != on_server {
-            let show = if on_server { SW_SHOW } else { SW_HIDE };
+        let can_leave = device::abilities(root.as_ref()).far;
+        if self.leave_shown.replace(can_leave) != can_leave {
+            let show = if can_leave { SW_SHOW } else { SW_HIDE };
             // SAFETY: shows or hides a live control.
             let _ = unsafe { ShowWindow(self.leave, show) };
         }
@@ -795,8 +790,10 @@ impl PanelView {
             }
         }
         // An empty folder on a server keeps what the last one needed.
-        let on_server = panel.location().is_some_and(device::is_server);
-        if longest.is_empty() && (on_server || !self.wide_rights.get()) {
+        let has_rights = panel
+            .location()
+            .is_some_and(|path| device::abilities(path).like_unix);
+        if longest.is_empty() && (has_rights || !self.wide_rights.get()) {
             return;
         }
         // SAFETY: reads the DPI of a live window.
@@ -1585,7 +1582,10 @@ fn cell_text(panel: &Panel, row: usize, column: i32, separator: &str, look: Name
                 .map(crate::ui::format::date_time)
                 .unwrap_or_default(),
             4 => entry.attributes_text(),
-            5 if panel.location().is_some_and(device::is_server) => {
+            5 if panel
+                .location()
+                .is_some_and(|path| device::abilities(path).like_unix) =>
+            {
                 device::shown_below(&entry.folder())
             }
             5 => entry.folder().into_owned(),

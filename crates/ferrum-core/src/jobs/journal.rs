@@ -467,7 +467,7 @@ impl Interrupted {
                 source.shown()
             ),
             // Without a connection nobody can say more.
-            "copy" if crate::remote::device::is_server(target) => format!(
+            "copy" if crate::remote::device::abilities(target).far => format!(
                 "This file was being copied:\n{}\nto {}\nLook there whether it has arrived. A part of \
                  it may be left beside it, with a name that starts with \"{STAGED_START}\".",
                 source.shown(),

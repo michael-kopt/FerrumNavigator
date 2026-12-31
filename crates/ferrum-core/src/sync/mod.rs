@@ -73,7 +73,9 @@ pub struct Query {
 impl Query {
     /// Whether one of the folders is on a server or in a container.
     fn on_server(&self) -> bool {
-        self.roots.iter().any(|root| device::is_server(root))
+        self.roots
+            .iter()
+            .any(|root| device::abilities(root).like_unix)
     }
 
     /// Whether an item would have been found if it was there.
@@ -1062,7 +1064,7 @@ impl Drop for Scan {
 fn check_roots(roots: &[PathBuf; 2], enumerator: &dyn Enumerator) -> Result<bool, String> {
     let mut real = Vec::new();
     let mut archives = false;
-    let is_other = |root: &PathBuf| device::is_on(root) && !device::is_server(root);
+    let is_other = |root: &PathBuf| !device::abilities(root).synchronizes;
     if roots.iter().any(is_other) {
         return Err(
             "Folders on a phone or another connected device cannot be synchronized. Comparing \
@@ -1071,7 +1073,7 @@ fn check_roots(roots: &[PathBuf; 2], enumerator: &dyn Enumerator) -> Result<bool
         );
     }
     for root in roots {
-        if device::is_server(root) {
+        if device::abilities(root).far {
             let there = device::reach(root).and_then(|()| device::stat(root));
             match there {
                 Ok(Some(entry)) if entry.is_dir() => {}
@@ -1097,7 +1099,7 @@ fn check_roots(roots: &[PathBuf; 2], enumerator: &dyn Enumerator) -> Result<bool
     }
     for (a, b) in [(&real[0], &real[1]), (&real[1], &real[0])] {
         // There "a" and "A" are two folders.
-        let below = match device::is_server(a) {
+        let below = match device::abilities(a).like_unix {
             true => b.strip_prefix(a).ok().map(Path::to_path_buf),
             false => relative_to(a, b),
         };
@@ -1311,7 +1313,7 @@ impl<'a> Walker<'a> {
         for place in self.pending.iter().rev() {
             for side in [0, 1] {
                 let key = (side, place.paths[side].clone());
-                let there = place.on[side] && device::is_server(&self.query.roots[side]);
+                let there = place.on[side] && device::abilities(&self.query.roots[side]).far;
                 if there && next.len() < AT_ONCE && !self.listed.contains_key(&key) {
                     next.push(key);
                 }
@@ -1366,7 +1368,7 @@ impl<'a> Walker<'a> {
             if !place.on[side] {
                 continue;
             }
-            let listing = match device::is_server(&self.query.roots[side]) {
+            let listing = match device::abilities(&self.query.roots[side]).far {
                 true => self.list_there(side, &place.paths[side]),
                 false => self.list(&self.query.roots[side].join(&place.paths[side])),
             };
@@ -1438,7 +1440,7 @@ impl<'a> Walker<'a> {
         [0, 1].map(|side| {
             matters
                 && place.on[side]
-                && (device::is_server(&self.query.roots[side])
+                && (device::abilities(&self.query.roots[side]).like_unix
                     || (self.case_sensitive)(&self.query.roots[side].join(&place.paths[side])))
         })
     }
@@ -1519,7 +1521,7 @@ impl<'a> Walker<'a> {
         Meta {
             is_folder: entry.is_dir(),
             // Cloud files are reparse points too, but not links.
-            is_link: match device::is_server(&self.query.roots[side]) {
+            is_link: match device::abilities(&self.query.roots[side]).like_unix {
                 // A link to a file is as good as the file.
                 true => servers::odd(entry).is_some(),
                 false => {
@@ -1558,7 +1560,7 @@ impl<'a> Walker<'a> {
             [only, _] => {
                 let side = usize::from(only.is_none());
                 let meta = metas[side]?;
-                let there = |side: usize| device::is_server(&self.query.roots[side]);
+                let there = |side: usize| device::abilities(&self.query.roots[side]).like_unix;
                 let unfit = place.unfit
                     || there(side) && !there(1 - side) && !servers::fits_here(either.name());
                 // Taken by something left out, or by another name in the

@@ -313,10 +313,6 @@ impl Sources {
     }
 }
 
-/// Added to questions about files from an unfinished branch view or search.
-pub const INCOMPLETE: &str = "\n\nThis list is incomplete. Only the files listed at this \
-                              moment are included.";
-
 /// Where running jobs keep their records.
 static JOURNALS: Mutex<Option<PathBuf>> = Mutex::new(None);
 
@@ -1124,8 +1120,7 @@ fn describe(kind: NodeKind, stamp: plan::Stamp) -> String {
 
 /// Whether nothing goes on because the server is gone for the moment.
 fn waits_for_server(progress: &Progress) -> bool {
-    crate::remote::ssh::is_waiting(&progress.current)
-        || crate::remote::ssh::is_waiting(&progress.target)
+    device::is_waiting(&progress.current) || device::is_waiting(&progress.target)
 }
 
 /// How long the window waits for a server to tell what a typed path is.
@@ -1141,7 +1136,7 @@ fn find_destination(
     typed: &str,
 ) -> std::result::Result<Destination, String> {
     let path = ferrum_core::panel::location::resolve_input(Some(base), typed);
-    let Some(server) = path.filter(|path| device::is_server(path)) else {
+    let Some(server) = path.filter(|path| device::abilities(path).far) else {
         return plan::destination_from(base, folder, names, typed);
     };
     let is_folder = typed.trim().trim_matches('"').trim().ends_with(['\\', '/']);
@@ -1340,7 +1335,8 @@ impl Transfer {
             return;
         }
         let edit = self.control(ID_TARGET);
-        let typed = crate::app::expand_environment(&crate::app::panel_view::window_text(edit));
+        let typed =
+            crate::app::prompts::expand_environment(&crate::app::panel_view::window_text(edit));
         let plain = typed.trim().trim_matches('"').trim().to_owned();
         // Several files come out of an archive, so they need a folder.
         let typed = if self.sources.whole() && !plain.is_empty() {
@@ -1749,7 +1745,7 @@ impl Transfer {
             targets,
             moves: self.sources.operation == Operation::Move
                 || self.sources.packs() && self.pack.get().1,
-            afar: device::is_server(folder) || device::is_server(&target),
+            afar: device::abilities(folder).far || device::abilities(&target).far,
         }
     }
 
@@ -2322,7 +2318,7 @@ impl Transfer {
         let separator = &self.separator;
         let (mut headline, mut rate) = (self.verb().to_owned(), String::new());
         let ends = [&progress.current, &progress.target];
-        if ends.iter().all(|path| device::is_server(path)) {
+        if ends.iter().all(|path| device::abilities(path).passes_on) {
             headline.push_str(
                 match crate::remote::ssh::goes_through_here(ends[0], ends[1]) {
                     true => " through this computer",
@@ -2659,7 +2655,7 @@ impl Transfer {
             Page::Ask => {
                 let what = fileops::describe(&self.sources.names);
                 let note = if self.sources.incomplete {
-                    INCOMPLETE
+                    ferrum_core::panel::requests::INCOMPLETE
                 } else {
                     ""
                 };

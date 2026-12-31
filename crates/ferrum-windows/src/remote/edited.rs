@@ -311,7 +311,7 @@ fn from_text(text: &str) -> Option<Record> {
     // A name, and no way out of the folder.
     let plain = device::usable_name(name) == name && !name.is_empty();
     let remote = PathBuf::from(remote);
-    (plain && device::is_server(&remote)).then(|| (remote, name.to_owned(), sent, stamp))
+    (plain && device::abilities(&remote).far).then(|| (remote, name.to_owned(), sent, stamp))
 }
 
 fn open_record(path: &Path, new: bool) -> io::Result<File> {
@@ -720,7 +720,7 @@ fn send(
     progress: &Progress,
 ) -> Result<Stamp, Failure> {
     // It may be hours since the server was last asked something.
-    crate::remote::ssh::reach(remote)?;
+    ferrum_core::remote::device::reach(remote)?;
     let mut from = File::open(outgoing)?;
     on_device::save_there(&mut from, print.len, remote, expected, progress)
 }
@@ -996,7 +996,9 @@ mod tests {
 
     #[test]
     fn records_say_where_a_copy_belongs() {
-        let remote = device::server_root("web").join("etc").join("a b.txt");
+        let remote = device::root_at(device::Kind::Ssh, "web")
+            .join("etc")
+            .join("a b.txt");
         let sent = Print { len: 7, crc: 99 };
         let at = UNIX_EPOCH + Duration::new(1_700_000_000, 5_000_000);
         for modified in [None, Some(at)] {

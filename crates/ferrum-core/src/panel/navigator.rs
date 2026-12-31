@@ -77,6 +77,23 @@ pub struct Effects {
 }
 
 impl Effects {
+    /// Adds what a later command changed.
+    pub fn merge(&mut self, later: Effects) {
+        for (mine, theirs) in self.panels.iter_mut().zip(later.panels) {
+            mine.merge(theirs);
+        }
+        for (mine, theirs) in self.tabs.iter_mut().zip(later.tabs) {
+            *mine |= theirs;
+        }
+        self.active_changed |= later.active_changed;
+        if later.view.is_some() {
+            self.view = later.view;
+        }
+        if later.launch.is_some() {
+            self.launch = later.launch;
+        }
+    }
+
     fn panel(&mut self, side: Side) -> &mut ViewChange {
         &mut self.panels[side.index()]
     }
@@ -813,7 +830,7 @@ impl Navigator {
             let Some(root) = panel.location().map(Path::to_path_buf) else {
                 continue;
             };
-            let exact = device::is_server(&root);
+            let exact = device::abilities(&root).like_unix;
             let fold = |path: &Path| match path.to_string_lossy() {
                 name if exact => name.into_owned(),
                 name => name.to_lowercase(),
@@ -1267,7 +1284,7 @@ fn tabs_changed(side: Side) -> Effects {
 
 fn same_place(a: &Path, b: &Path) -> bool {
     a == b
-        || (!device::is_server(a)
+        || (!device::abilities(a).like_unix
             && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
 }
 

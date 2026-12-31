@@ -71,7 +71,7 @@ pub fn needs_root(error: &io::Error) -> bool {
 
 /// Lets [`device`] reach containers.
 pub fn register() {
-    device::register_containers(Arc::new(shells::Shells));
+    device::register(device::Kind::Container, Arc::new(shells::Shells));
 }
 
 /// The container that a path is in, and the server that has it.
@@ -85,8 +85,8 @@ pub fn parts(path: &Path) -> (String, Option<String>) {
 
 pub fn root(container: &str, server: Option<&str>) -> PathBuf {
     match server {
-        Some(server) => device::container_root(&format!("{container}@{server}")),
-        None => device::container_root(container),
+        Some(server) => device::root_at(device::Kind::Container, &format!("{container}@{server}")),
+        None => device::root_at(device::Kind::Container, container),
     }
 }
 
@@ -296,7 +296,7 @@ pub fn open(path: &Path, may_ask: bool) -> io::Result<Shell> {
 
 /// The folder in which programs of the container start.
 pub fn connect(name: &str) -> io::Result<PathBuf> {
-    shells::start(device::container_root(name)).map_err(ssh::told_already)
+    shells::start(device::root_at(device::Kind::Container, name)).map_err(ssh::told_already)
 }
 
 /// Runs a command in a folder of a container, see [`ssh::run`]. If the folder is
@@ -312,7 +312,7 @@ pub fn run(folder: &Path, command: &str) -> io::Result<ssh::Running> {
         let user = if as_root { "-u 0 " } else { "" };
         let (folder, command) = (ssh::quoted(&folder), ssh::quoted(command));
         let script = format!("exec docker exec {user}-w {folder} {name} sh -c {command}");
-        let on = device::server_root(&server);
+        let on = device::root_at(device::Kind::Ssh, &server);
         return ssh::run_there(&on, there(&script), uses_sudo(&server));
     }
     let mut program = docker();
@@ -426,7 +426,7 @@ mod tests {
         let running = running(None).unwrap();
         for name in names.split(',') {
             assert!(running.iter().any(|c| c.name == name), "{name}");
-            use_all_of_it(&device::container_root(name));
+            use_all_of_it(&device::root_at(device::Kind::Container, name));
         }
         let failed = |name| connect(name).unwrap_err().to_string();
         assert!(
@@ -441,9 +441,12 @@ mod tests {
         );
         assert!(failed("fn-box-none").contains("no container"));
         for name in names.split(',') {
-            commands_run_in(&device::container_root(name));
+            commands_run_in(&device::root_at(device::Kind::Container, name));
         }
-        let boxes: Vec<PathBuf> = names.split(',').map(device::container_root).collect();
+        let boxes: Vec<PathBuf> = names
+            .split(',')
+            .map(|name| device::root_at(device::Kind::Container, name))
+            .collect();
         boxes.iter().for_each(|root| copies_there(root));
         boxes.iter().for_each(|root| many_names_change(root));
         for (name, root) in names.split(',').zip(&boxes) {
@@ -476,16 +479,20 @@ mod tests {
         let test = ssh::test(all.clone()).unwrap();
         let said = test.said.recv().unwrap().unwrap();
         assert!(said.contains("through its shell"), "{said}");
-        let work = device::server_root("FnBox").join("work");
+        let work = device::root_at(device::Kind::Ssh, "FnBox").join("work");
         let started = Instant::now();
         assert_eq!(ssh::connect(&all).unwrap(), work);
         println!("connected in {:?}", started.elapsed());
-        use_all_of_it(&device::server_root("FnBox"));
+        use_all_of_it(&device::root_at(device::Kind::Ssh, "FnBox"));
         assert_eq!(
             ssh::connect(&some).unwrap(),
-            device::server_root("fnplain").join(r"home\key")
+            device::root_at(device::Kind::Ssh, "fnplain").join(r"home\key")
         );
-        let denied = put(&device::server_root("fnplain").join(r"etc\x"), "x").unwrap_err();
+        let denied = put(
+            &device::root_at(device::Kind::Ssh, "fnplain").join(r"etc\x"),
+            "x",
+        )
+        .unwrap_err();
         assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
         // As after a program start: the panel is the first to ask.
         ssh::set_own(&[]);
@@ -501,9 +508,9 @@ mod tests {
         let far = root("fn-box-far", Some("FnBox"));
         use_all_of_it(&far);
         commands_run_in(&far);
-        copies_there(&device::server_root("FnBox"));
+        copies_there(&device::root_at(device::Kind::Ssh, "FnBox"));
         from_one_to_another(&work, &far.join("work"));
-        synchronizes("by-shell", &device::server_root("FnBox"));
+        synchronizes("by-shell", &device::root_at(device::Kind::Ssh, "FnBox"));
         synchronizes("far", &far);
         // This user gets files and nothing else, so it all goes through here.
         let files = server("FnFiles", "files");
@@ -560,8 +567,8 @@ mod tests {
             server("Nobody", "nobody2"),
         ];
         ssh::set_own(&known);
-        let as_root = |name: &str| device::as_root(&device::server_root(name), true);
-        let reach = |name: &str| ssh::reach(&as_root(name));
+        let as_root = |name: &str| device::as_root(&device::root_at(device::Kind::Ssh, name), true);
+        let reach = |name: &str| device::reach(&as_root(name));
 
         // sudo refuses, or asks and gets no right answer.
         ssh::know_sudo("Nobody", "none-Pass1");
@@ -581,8 +588,8 @@ mod tests {
         // With a password: a shell, as there is no sftp-server.
         ssh::know_sudo("Ann", "right 'Pass' $1");
         let closed = r"root\closed.txt";
-        let usual = device::server_root("Ann");
-        ssh::reach(&usual).unwrap();
+        let usual = device::root_at(device::Kind::Ssh, "Ann");
+        device::reach(&usual).unwrap();
         let denied = device::read(&usual.join(r"etc\shadow"), &mut |_| Ok(())).unwrap_err();
         assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
         let root = as_root("Ann");
@@ -607,10 +614,10 @@ mod tests {
         device::make_folder(&root.join(r"opt\lib")).unwrap();
         let program = root.join(r"opt\lib\sftp-server");
         device::rename(&root.join(r"opt\spare\sftp-server"), &program, false).unwrap();
-        ssh::reach(&as_root("Free")).unwrap();
+        device::reach(&as_root("Free")).unwrap();
         ssh::forget_all(&["Ann"]);
         ssh::know_sudo("Ann", "right 'Pass' $1");
-        ssh::reach(&root).unwrap();
+        device::reach(&root).unwrap();
         assert_eq!(text(&root.join(closed)), "for root");
         assert!(!ssh::is_by_shell(&root));
         put(&root.join(r"etc\by-sftp"), "y").unwrap();
@@ -649,7 +656,10 @@ mod tests {
         let (said, end) = run(&inside.join("tmp"), "id -u; pwd; cat; exit 3");
         assert_eq!((said.as_str(), end), ("0\n/tmp\n", Some(3)));
         // And here
-        let here = device::as_root(&device::container_root("fn-box-user"), true);
+        let here = device::as_root(
+            &device::root_at(device::Kind::Container, "fn-box-user"),
+            true,
+        );
         shells::reach(&here).unwrap();
         read(&here).unwrap();
         assert_eq!(run(&here, "id -u").0, "0\n");
@@ -687,21 +697,21 @@ mod tests {
         let inside = "fn-box-user@Ann";
         let all = ["Ann", "Ann as root", inside, &format!("{inside} as root")].map(str::to_owned);
         assert_eq!(there(), all);
-        connected::end(&device::as_root(
+        device::leave(&device::as_root(
             &super::root("fn-box-user", Some("Ann")),
             true,
         ));
-        connected::end(&as_root("Ann"));
+        device::leave(&as_root("Ann"));
         assert_eq!(there(), ["Ann", inside]);
         assert_eq!(text(&usual.join(r"etc\by-sftp")), "y");
-        connected::end(&usual);
+        device::leave(&usual);
         assert_eq!(there(), [""; 0]);
         assert!(!uses_sudo("Ann"));
         let since = std::time::Instant::now();
         let gone = device::read(&usual.join(r"etc\by-sftp"), &mut |_| Ok(())).unwrap_err();
         assert!(since.elapsed().as_secs() < 5, "{:?}", since.elapsed());
         assert_eq!(gone.kind(), ErrorKind::NotConnected);
-        ssh::reach(&usual).unwrap();
+        device::reach(&usual).unwrap();
         // The password for sudo is asked for again, and nobody is here to answer.
         assert_eq!(reach("Ann").unwrap_err().kind(), ErrorKind::Interrupted);
     }
@@ -716,7 +726,7 @@ mod tests {
             let entry = device::stat(path).unwrap().unwrap();
             entry.rights().unwrap().user.clone()
         };
-        ssh::reach(usual).unwrap();
+        device::reach(usual).unwrap();
         let made = usual.join(r"home\ann\t");
         device::make_folder(&made).unwrap();
         put(&made.join("a"), "x").unwrap();
@@ -1250,7 +1260,7 @@ mod tests {
     }
 
     fn someone_without_rights() {
-        let root = device::container_root("fn-box-user");
+        let root = device::root_at(device::Kind::Container, "fn-box-user");
         let denied = put(&root.join(r"etc\x"), "x").unwrap_err();
         assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
         let denied = device::read(&root.join(r"etc\shadow"), &mut |_| Ok(())).unwrap_err();
@@ -1262,13 +1272,13 @@ mod tests {
     }
 
     fn a_full_disk() {
-        let file = device::container_root("fn-box-user").join(r"tiny\big");
+        let file = device::root_at(device::Kind::Container, "fn-box-user").join(r"tiny\big");
         let bytes = b"\ntouch /tmp/oops\n".repeat(400_000);
         let mut from = io::Cursor::new(&bytes);
         let full = device::write(&file, bytes.len() as u64, None, &mut from).unwrap_err();
         assert_eq!(full.kind(), ErrorKind::StorageFull, "{full}");
         assert!(!device::exists(&file));
-        let oops = device::container_root("fn-box-user").join(r"tmp\oops");
+        let oops = device::root_at(device::Kind::Container, "fn-box-user").join(r"tmp\oops");
         assert!(!device::exists(&oops));
     }
 }

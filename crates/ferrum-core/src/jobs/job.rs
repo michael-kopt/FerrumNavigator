@@ -1259,7 +1259,7 @@ impl<'a> Runner<'a> {
                 // The contents are safe: report, rather than fail.
                 let modified = self.folder_times.get(source).copied();
                 let mut keep = self.options.keep;
-                keep.permissions |= self.moving && device::is_server(source);
+                keep.permissions |= self.moving && device::abilities(source).copies;
                 let lost = match self.ops.finish_folder(source, target, modified, keep) {
                     Ok(losses) => {
                         if !losses.data.is_empty() {
@@ -1519,7 +1519,7 @@ impl<'a> Runner<'a> {
         }
         // Some devices cannot rename, and an unfinished file does not stay
         // there anyway.
-        let whole = !device::is_server(target) || device::appears_whole(target);
+        let whole = !device::abilities(target).shows_parts;
         let in_place = on_device && replace.is_none() && whole;
         let staged = match in_place {
             true => target.to_path_buf(),
@@ -1556,7 +1556,7 @@ impl<'a> Runner<'a> {
                 // own copy, and remove that.
                 if remove_source
                     && replace.is_some()
-                    && device::is_server(source)
+                    && device::abilities(source).far
                     && let Some(name) = staged.file_name()
                     && device::exists(&source.with_file_name(name))
                 {
@@ -1566,7 +1566,7 @@ impl<'a> Runner<'a> {
                 self.place(&staged, target, replace.is_some())?;
                 let mut keep = self.options.keep;
                 keep.permissions |= remove_source;
-                let servers = device::is_server(source) && device::is_server(target);
+                let servers = device::abilities(source).copies && device::abilities(target).copies;
                 if replace.is_some() && keep.permissions && servers {
                     // On a server the new one got the owner and permissions of
                     // the one before. The file is in place, so no failure.
@@ -1585,7 +1585,8 @@ impl<'a> Runner<'a> {
             // A file under that name is not known to be ours.
             Err(halt) if in_place && !copied.get() => return Err(halt),
             Err(halt) => {
-                let on_server = device::is_server(source) || device::is_server(&staged);
+                let on_server =
+                    device::abilities(source).resumes || device::abilities(&staged).resumes;
                 if on_server && !copied.get() && halt.is_lost() {
                     // Trying again goes on from here.
                     self.part = Some(staged);
@@ -1646,7 +1647,7 @@ impl<'a> Runner<'a> {
         } else {
             let mut keep = self.options.keep;
             // What is only moved to another disk of a server stays the same.
-            keep.permissions |= self.moving && device::is_server(source);
+            keep.permissions |= self.moving && device::abilities(source).copies;
             let mut progress = |bytes: u64| {
                 self.shared.fly(index, bytes.min(before.size));
                 !self.shared.cancelled()
@@ -1675,11 +1676,11 @@ impl<'a> Runner<'a> {
         }
         // An archive may give no time, and many devices keep none.
         if before.modified.is_some() && !same_time(copy, before) {
-            // With WebDAV no program can count on it.
-            if device::has_permissions(staged) {
-                losses.details.push("its date".to_owned());
-            } else if !device::is_on(staged) {
+            if !device::is_on(staged) {
                 return Err(JobError::Verify("the modification time differs").into());
+            }
+            if device::abilities(staged).keeps_dates {
+                losses.details.push("its date".to_owned());
             }
         }
         if self.options.verify == Verify::Contents && !self.same_contents(source, staged)? {

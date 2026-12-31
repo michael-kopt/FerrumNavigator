@@ -52,7 +52,7 @@ const LISTINGS: usize = 200;
 pub fn register() {
     // SAFETY: the apartment is kept until the program ends.
     let _ = unsafe { CoIncrementMTAUsage() };
-    device::register(Arc::new(Portable::default()));
+    device::register(device::Kind::Device, Arc::new(Portable::default()));
 }
 
 /// Files may be larger than a piece, and small ones come in one.

@@ -1,7 +1,7 @@
 //! Checks and wording for file operations that need no job planning:
 //! making folders and describing what a delete will act on.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 use crate::remote::device;
@@ -63,6 +63,46 @@ pub fn new_file(current: &Path, typed: &str) -> Result<NewFolder, String> {
     new_folder(current, typed)
 }
 
+/// What a new name that was typed for an item leads to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewName {
+    pub path: PathBuf,
+    pub name: String,
+    /// Only the case is another one, so it is the item itself that has it.
+    pub recased: bool,
+}
+
+/// Checks a typed new name for `name` in `folder`, but not whether it is
+/// taken. `None` when it is the old one.
+pub fn new_name(folder: &Path, name: &OsStr, typed: &str) -> Result<Option<NewName>, String> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Err("Type a new name.".to_owned());
+    }
+    if name == typed {
+        return Ok(None);
+    }
+    if typed.contains(['\\', '/']) || matches!(typed, "." | "..") {
+        return Err("Type a name only. To move somewhere else, use Move.".to_owned());
+    }
+    let any_name = device::abilities(folder).like_unix;
+    let typed = match any_name {
+        true => servers::typed_name(typed)?,
+        false => typed.to_owned(),
+    };
+    if name == typed.as_str() {
+        return Ok(None);
+    }
+    if !any_name && let Some(problem) = name_problem(&typed) {
+        return Err(problem);
+    }
+    Ok(Some(NewName {
+        path: folder.join(&typed),
+        recased: !any_name && typed.to_lowercase() == name.to_string_lossy().to_lowercase(),
+        name: typed,
+    }))
+}
+
 /// Checks a typed folder name or path (`a`, `a\b\c`, or absolute) against
 /// `current`. Does not look at the disk except to report what exists.
 pub fn new_folder(current: &Path, typed: &str) -> Result<NewFolder, String> {
@@ -72,7 +112,7 @@ pub fn new_folder(current: &Path, typed: &str) -> Result<NewFolder, String> {
     }
     let address = device::typed(typed).map(|path| path.to_string_lossy().into_owned());
     let typed = address.as_deref().unwrap_or(typed);
-    if device::is_server(current) && !device::is_on(Path::new(typed)) {
+    if device::abilities(current).like_unix && !device::is_on(Path::new(typed)) {
         return new_folder_there(current, typed);
     }
     let relative = Path::new(typed);
@@ -235,5 +275,25 @@ mod tests {
             many.starts_with("8 items:") && many.ends_with("and 3 more"),
             "{many}"
         );
+    }
+
+    #[test]
+    fn a_new_name_is_checked() {
+        let folder = Path::new("/data");
+        let new = |typed: &str| new_name(folder, OsStr::new("Old.txt"), typed);
+        assert_eq!(new(" Old.txt "), Ok(None));
+        let found = new("old.TXT").unwrap().unwrap();
+        assert!(found.recased && found.name == "old.TXT");
+        let found = new(" new.txt").unwrap().unwrap();
+        assert!(!found.recased && found.path == folder.join("new.txt"));
+        for wrong in ["", " ", "..", "a/b", r"a\b", "a?b", "con"] {
+            assert!(new(wrong).is_err(), "{wrong}");
+        }
+        // There `a` and `A` are two names, and nearly every character is one.
+        let server = device::root_at(device::Kind::Ssh, "web").join("etc");
+        let new = |typed: &str| new_name(&server, OsStr::new("a"), typed);
+        assert!(!new("A").unwrap().unwrap().recased);
+        assert!(new("a?b").unwrap().is_some());
+        assert_eq!(new("a"), Ok(None));
     }
 }

@@ -128,9 +128,9 @@ fn space_text(root: &str, folder: &Path) -> Option<String> {
     let device = Path::new(root);
     if device::is_on(device) {
         let name = device::name_of(device)?;
-        let asked = match device::is_server(device) {
-            true => folder,
-            false => device,
+        let asked = match device::abilities(device).only_storages {
+            true => device,
+            false => folder,
         };
         // Some servers say nothing, or that they have nothing at all.
         let space =

@@ -145,7 +145,7 @@ static WEB: LazyLock<Web> = LazyLock::new(Web::default);
 struct Webs;
 
 pub fn register() {
-    device::register_webs(Arc::new(Webs));
+    device::register(device::Kind::WebDav, Arc::new(Webs));
 }
 
 /// The servers from the settings; those with SSH are left out.
@@ -156,8 +156,8 @@ pub fn set_own(servers: &[Server]) {
     *lock(&WEB.own) = own;
 }
 
-/// See [`ssh::connected`].
-pub fn connected() -> Vec<PathBuf> {
+/// The addresses of those that the user has signed in to.
+fn connected() -> Vec<PathBuf> {
     let hosts = lock(&WEB.hosts);
     let hosts = hosts.values();
     hosts
@@ -167,7 +167,7 @@ pub fn connected() -> Vec<PathBuf> {
 }
 
 /// Ends the connections, and forgets the password.
-pub fn disconnect(server: &str) {
+fn disconnect(server: &str) {
     let gone = lock(&WEB.hosts).remove(&server.to_lowercase());
     if let Some(host) = &gone {
         host.signed_in.store(false, Ordering::Relaxed);
@@ -854,20 +854,6 @@ pub fn test(server: Server) -> io::Result<Testing> {
     Ok(Testing::new(said, stop))
 }
 
-/// See [`ssh::reach`].
-pub fn reach(path: &Path) -> io::Result<()> {
-    host(path)?.sign_in().map(drop)
-}
-
-/// See [`ssh::is_waiting`].
-pub fn is_waiting(path: &Path) -> bool {
-    let name = device::name_of(path).unwrap_or_default().to_lowercase();
-    let hosts = lock(&WEB.hosts);
-    hosts
-        .get(&name)
-        .is_some_and(|host| host.waiting.load(Ordering::Relaxed) > 0)
-}
-
 /// Asks for something without signing in anew.
 fn with<T>(path: &Path, act: impl FnOnce(&Client, &[u8]) -> io::Result<T>) -> io::Result<T> {
     let host = host(path)?;
@@ -948,7 +934,23 @@ impl Devices for Webs {
     }
 
     fn reach(&self, path: &Path) -> io::Result<()> {
-        reach(path)
+        host(path)?.sign_in().map(drop)
+    }
+
+    fn connected(&self) -> Vec<PathBuf> {
+        connected()
+    }
+
+    fn leave(&self, place: &Path) {
+        disconnect(&device::name_of(place).unwrap_or_default());
+    }
+
+    fn is_waiting(&self, path: &Path) -> bool {
+        let name = device::name_of(path).unwrap_or_default().to_lowercase();
+        let hosts = lock(&WEB.hosts);
+        hosts
+            .get(&name)
+            .is_some_and(|host| host.waiting.load(Ordering::Relaxed) > 0)
     }
 
     fn enumerate(

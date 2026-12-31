@@ -558,7 +558,7 @@ const SHELL: &str = "exec env LC_ALL=C sh";
 
 /// Lets [`device`] reach servers.
 pub fn register() {
-    device::register_servers(Arc::new(Servers));
+    device::register(device::Kind::Ssh, Arc::new(Servers));
 }
 
 /// The window that gets [`WM_APP_ASK`].
@@ -588,18 +588,23 @@ pub fn set_own(servers: &[Server]) {
 }
 
 /// The addresses of those that the user has signed in to.
-pub fn connected() -> Vec<PathBuf> {
+fn connected() -> Vec<PathBuf> {
     let hosts = lock(&REMOTE.hosts);
     let hosts = hosts.values();
     hosts
         .filter(|host| host.signed_in.load(Ordering::Relaxed))
-        .map(|host| device::as_root(&device::server_root(&host.name), host.as_root))
+        .map(|host| {
+            device::as_root(
+                &device::root_at(device::Kind::Ssh, &host.name),
+                host.as_root,
+            )
+        })
         .collect()
 }
 
 /// Ends the connections, also those for its containers, and forgets the
 /// passwords; with `only_root` only what was for root.
-pub fn disconnect(server: &str, only_root: bool) {
+fn disconnect(server: &str, only_root: bool) {
     let mut gone = Vec::new();
     lock(&REMOTE.hosts).retain(|(name, as_root), host| {
         let stays = !name.eq_ignore_ascii_case(server) || only_root && !as_root;
@@ -616,7 +621,10 @@ pub fn disconnect(server: &str, only_root: bool) {
         host.given_up.store(true, Ordering::Relaxed);
     }
     if only_root {
-        shells::forget_place(&device::as_root(&device::server_root(server), true));
+        shells::forget_place(&device::as_root(
+            &device::root_at(device::Kind::Ssh, server),
+            true,
+        ));
     } else {
         lock(&REMOTE.tested).take_if(|(tested, _)| tested.name.eq_ignore_ascii_case(server));
         crate::remote::containers::use_sudo(server, false);
@@ -731,7 +739,7 @@ pub fn connect(server: &Server) -> io::Result<PathBuf> {
     if server.protocol == Protocol::S3 {
         return crate::remote::s3::connect(server);
     }
-    let root = device::server_root(&server.name);
+    let root = device::root_at(device::Kind::Ssh, &server.name);
     let home = home(&root).map_err(told_already)?;
     Ok(server.start().unwrap_or(home))
 }
@@ -1126,7 +1134,7 @@ impl Remote {
                 match way {
                     Way::Sftp(connection) => Ok((connection, false)),
                     Way::Shell(shell) => {
-                        let root = device::server_root(&host.name);
+                        let root = device::root_at(device::Kind::Ssh, &host.name);
                         shells::keep(&device::as_root(&root, host.as_root), shell);
                         Err(without_sftp())
                     }
@@ -1879,16 +1887,7 @@ fn pass_on(name: &str, question: &str) -> Option<String> {
 
 /// Signs in to the server of `path` again if the connection is gone, which may
 /// ask the user something.
-pub fn reach(path: &Path) -> io::Result<()> {
-    if device::is_container(path) {
-        return shells::reach(path);
-    }
-    if device::is_web(path) {
-        return crate::remote::dav::reach(path);
-    }
-    if device::is_s3(path) {
-        return crate::remote::s3::reach(path);
-    }
+fn reach(path: &Path) -> io::Result<()> {
     either!(
         path,
         REMOTE.on(path, true, &Cell::new(false), &mut |client, _| {
@@ -1905,17 +1904,6 @@ fn from_there(path: &Path, failed: ferrum_core::remote::sftp::Failed) -> Failed 
     failed
         .map(|(path, error)| (servers::path_at(root.clone(), &path), error))
         .collect()
-}
-
-/// Whether a copy from or to this path waits for its server to come back.
-pub fn is_waiting(path: &Path) -> bool {
-    if device::is_web(path) {
-        return crate::remote::dav::is_waiting(path);
-    }
-    if device::is_s3(path) {
-        return crate::remote::s3::is_waiting(path);
-    }
-    device::is_ssh(path) && REMOTE.host(path).waiting.load(Ordering::Relaxed) > 0
 }
 
 /// Copies a file with `act`, which gets what it needs to go on after the
@@ -1952,6 +1940,19 @@ impl Devices for Servers {
 
     fn reach(&self, path: &Path) -> io::Result<()> {
         reach(path)
+    }
+
+    fn connected(&self) -> Vec<PathBuf> {
+        connected()
+    }
+
+    fn leave(&self, place: &Path) {
+        let name = device::name_of(place).unwrap_or_default();
+        disconnect(&name, device::is_as_root(place));
+    }
+
+    fn is_waiting(&self, path: &Path) -> bool {
+        REMOTE.host(path).waiting.load(Ordering::Relaxed) > 0
     }
 
     fn enumerate(

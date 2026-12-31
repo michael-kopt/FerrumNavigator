@@ -232,7 +232,7 @@ impl Item {
     /// some of which has to be written in another way here.
     pub fn new_name(&self, typed: String) -> Result<String, String> {
         // That is for `check` to say.
-        if !device::is_server(&self.path) || typed.trim().is_empty() {
+        if !device::abilities(&self.path).like_unix || typed.trim().is_empty() {
             return Ok(typed);
         }
         if matches!(&*typed, "." | "..") {
@@ -243,7 +243,7 @@ impl Item {
 
     /// A name of this item, or a new one, as people read and type it.
     pub fn readable(&self, name: &str) -> String {
-        match device::is_server(&self.path) {
+        match device::abilities(&self.path).like_unix {
             true => servers::as_typed(name),
             false => name.to_owned(),
         }
@@ -1070,7 +1070,7 @@ pub fn read_folders(ops: &dyn FileOps, items: &[Item]) -> Folders {
         if folders.contains_key(folder) {
             continue;
         }
-        let on_server = device::is_server(folder);
+        let on_server = device::abilities(folder).like_unix;
         let mut state = FolderState {
             case_sensitive: on_server || ops.case_sensitive(folder),
             ..FolderState::default()
@@ -1146,7 +1146,7 @@ pub fn check(
             if name.contains(['\\', '/']) {
                 return problem("A name cannot contain \\ or /");
             }
-            if !device::is_server(&item.path)
+            if !device::abilities(&item.path).like_unix
                 && let Some(text) = name_problem(name)
             {
                 return Check::Problem(text);
@@ -1662,7 +1662,7 @@ mod tests {
 
     #[test]
     fn names_on_a_server_follow_its_rules() {
-        let home = &device::server_root("nas").join("home");
+        let home = &device::root_at(device::Kind::Ssh, "nas").join("home");
         let on = |name: &str| Item {
             path: home.join(name),
             is_folder: false,

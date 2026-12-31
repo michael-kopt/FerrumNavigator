@@ -86,7 +86,7 @@ impl FileOps for WindowsOps {
     fn at_once(&self, steps: &[Step]) -> usize {
         let afar = |step: &Step| match step {
             Step::CopyFile { source, target, .. } => {
-                device::is_server(source) || device::is_server(target)
+                device::abilities(source).far || device::abilities(target).far
             }
             _ => false,
         };
@@ -520,7 +520,7 @@ fn take_rights(entry: Option<&Entry>, copy: &Path) -> bool {
     let Some(rights) = entry.and_then(Entry::rights) else {
         return true;
     };
-    if !device::has_permissions(copy) {
+    if !device::abilities(copy).permissions {
         return true;
     }
     let on = rights.there & 0o777;
@@ -540,11 +540,11 @@ fn copy_from_device(
 ) -> io::Result<Losses> {
     let modified = device::stamp(source)?.modified;
     // Only on trying again after a lost connection there is a part already.
-    let on_server = device::is_server(source);
+    let resumes = device::abilities(source).resumes;
     let mut to = File::options()
         .write(true)
-        .create(on_server)
-        .create_new(!on_server)
+        .create(resumes)
+        .create_new(!resumes)
         .truncate(false)
         .open(staged)?;
     let mut done = to.seek(SeekFrom::End(0))?;
@@ -762,7 +762,7 @@ pub fn same_volume(a: &Path, b: &Path) -> bool {
             let text = path.to_string_lossy().to_lowercase();
             text.trim_end_matches('\\').to_owned()
         };
-        let same_server = device::is_server(a) && device::is_server(b) && device::same_place(a, b);
+        let same_server = device::abilities(a).moves && device::same_place(a, b);
         // Without an answer renaming is tried, which fails on another disk.
         return folded(a) == folded(b) || same_server && device::on_one_disk(a, b).unwrap_or(true);
     }

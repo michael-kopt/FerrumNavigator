@@ -27,7 +27,7 @@ pub fn save(
     expected: Option<Stamp>,
     progress: &Progress,
 ) -> Result<Stamp, Failure> {
-    if device::is_server(path) {
+    if device::abilities(path).far {
         let mut from = Reading {
             content,
             progress: &Progress::default(),
@@ -140,7 +140,7 @@ pub fn save_there(
             break;
         }
     }
-    let whole = device::appears_whole(path);
+    let whole = !device::abilities(path).shows_parts;
     let mut write_beside = || match whole {
         true => Err(io::ErrorKind::PermissionDenied.into()),
         false => device::write_private(&beside, size, &mut Stoppable(from, progress)),

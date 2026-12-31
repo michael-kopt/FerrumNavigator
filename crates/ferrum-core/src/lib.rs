@@ -110,7 +110,7 @@ pub mod testing {
     impl FolderDevice {
         /// `name` has to be another one for each test.
         pub fn connect(name: &str) -> Self {
-            device::register(Arc::new(Folders));
+            device::register(device::Kind::Device, Arc::new(Folders));
             let folder = temp_root().join(format!("fn-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&folder);
             std::fs::create_dir_all(folder.join("Storage")).expect("a folder for tests");
@@ -130,7 +130,7 @@ pub mod testing {
 
         /// The same as a server.
         pub fn serve(name: &str) -> Self {
-            device::register_servers(Arc::new(Folders));
+            device::register(device::Kind::Ssh, Arc::new(Folders));
             let mut server = Self::connect(name);
             server.is_server = true;
             server
@@ -138,7 +138,7 @@ pub mod testing {
 
         pub fn root(&self) -> PathBuf {
             match self.is_server {
-                true => device::server_root(&self.name),
+                true => device::root_at(device::Kind::Ssh, &self.name),
                 false => device::root(&self.name),
             }
         }
@@ -195,8 +195,8 @@ pub mod testing {
 
     fn real(path: &Path) -> io::Result<PathBuf> {
         let name = device::name_of(path).unwrap_or_default();
-        let root = match device::is_server(path) {
-            true => device::server_root(&name),
+        let root = match device::abilities(path).far {
+            true => device::root_at(device::Kind::Ssh, &name),
             false => device::root(&name),
         };
         let below = path.strip_prefix(root).unwrap_or(path);
@@ -214,7 +214,7 @@ pub mod testing {
             dir: &Path,
             sink: &mut dyn FnMut(Entry) -> ControlFlow<()>,
         ) -> io::Result<()> {
-            let exact = device::is_server(dir);
+            let exact = device::abilities(dir).like_unix;
             StdEnumerator.enumerate(&real(dir)?, &mut |entry| {
                 sink(if exact { entry.exact() } else { entry })
             })
@@ -252,7 +252,7 @@ pub mod testing {
         ) -> io::Result<()> {
             let name = device::name_of(path).unwrap_or_default();
             let (broken, part) = with(&name, |s| (s.broken_after, s.part.take()))?;
-            let is_server = device::is_server(path);
+            let is_server = device::abilities(path).resumes;
             let path = real(path)?;
             if is_server {
                 let is_part = part.as_ref() == Some(&path);

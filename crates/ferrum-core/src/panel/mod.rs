@@ -12,6 +12,7 @@ pub mod loader;
 pub mod location;
 pub mod mask;
 pub mod navigator;
+pub mod requests;
 pub mod sort;
 
 use std::collections::HashSet;
@@ -318,7 +319,9 @@ impl Panel {
     /// The listed paths that are one of `paths` (case-folded) or below one.
     /// For search results also those that are not there now.
     pub(crate) fn listed_below(&self, paths: &HashSet<String>) -> Vec<PathBuf> {
-        let exact = self.location().is_some_and(device::is_server);
+        let exact = self
+            .location()
+            .is_some_and(|path| device::abilities(path).like_unix);
         let affected = |path: &Path| {
             let key = match path.to_string_lossy() {
                 name if exact => name.into_owned(),
@@ -1926,7 +1929,7 @@ mod tests {
 
     #[test]
     fn names_on_servers_differ_by_case() {
-        let root = crate::remote::device::server_root("web");
+        let root = crate::remote::device::root_at(device::Kind::Ssh, "web");
         let named = |name: &str, size| file(name, size).exact();
         let mut panel = loaded(
             root.to_str().unwrap(),

@@ -14,17 +14,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::HSTRING;
 
 use crate::remote::containers;
-use crate::remote::dav;
-use crate::remote::s3;
-use crate::remote::shells;
-use crate::remote::ssh;
 use crate::ui::dialogs::{self, Dialog, Event, child, item};
 
 /// Their addresses: servers by name, then containers.
 pub fn all() -> Vec<PathBuf> {
-    let mut servers = ssh::connected();
-    servers.extend(dav::connected());
-    servers.extend(s3::connected());
+    let all = device::connected().into_iter();
+    let (inside, mut servers): (Vec<_>, Vec<_>) = all.partition(|root| device::is_container(root));
     let by_name = |root: &PathBuf| {
         let name = device::name_of(root).unwrap_or_default().to_lowercase();
         (name, device::is_as_root(root))
@@ -49,7 +44,7 @@ pub fn all() -> Vec<PathBuf> {
             None => root,
         }
     };
-    let mut containers: Vec<PathBuf> = shells::containers().into_iter().map(as_named).collect();
+    let mut containers: Vec<PathBuf> = inside.into_iter().map(as_named).collect();
     containers.sort_by_key(by_name);
     servers.extend(containers);
     servers
@@ -62,13 +57,7 @@ pub fn label(root: &Path) -> (String, &'static str) {
         true => format!("{name} as root"),
         false => name,
     };
-    let kind = match root {
-        _ if device::is_container(root) => "Container",
-        _ if device::is_web(root) => "WebDAV",
-        _ if device::is_s3(root) => "S3",
-        _ => "SSH",
-    };
-    (name, kind)
+    (name, device::title(root).unwrap_or_default())
 }
 
 /// Whether `path` cannot be reached any more without `place`. With a server
@@ -89,20 +78,6 @@ pub fn goes_with(place: &Path, path: &Path) -> bool {
     server
         .zip(here)
         .is_some_and(|(a, b)| a.eq_ignore_ascii_case(&b))
-}
-
-/// Ends the connections, and forgets the passwords.
-pub fn end(place: &Path) {
-    let name = device::name_of(place).unwrap_or_default();
-    if device::is_container(place) {
-        shells::forget_place(place);
-    } else if device::is_web(place) {
-        dav::disconnect(&name);
-    } else if device::is_s3(place) {
-        s3::disconnect(&name);
-    } else {
-        ssh::disconnect(&name, device::is_as_root(place));
-    }
 }
 
 const BS_DEFPUSHBUTTON: u32 = 0x0001;
@@ -200,7 +175,7 @@ mod tests {
 
     #[test]
     fn with_a_server_goes_what_is_reached_through_it() {
-        let nas = device::server_root("Nas");
+        let nas = device::root_at(device::Kind::Ssh, "Nas");
         let gone = |place: &Path, path: &str| goes_with(place, Path::new(path));
         for path in [
             r"\\ssh:\nas\etc",

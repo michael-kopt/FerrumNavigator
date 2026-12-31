@@ -299,7 +299,7 @@ pub fn run(
     let checks = rename::check(&work.items, &proposed, Some(&folders));
     let mut known = Vec::with_capacity(work.items.len());
     let current = |path: &Path| {
-        if !device::is_server(path) {
+        if !device::abilities(path).far {
             return Known::read(ops, path);
         }
         // The folder was listed just now.
@@ -433,7 +433,7 @@ impl Runner<'_> {
         }
         self.step += 1;
         let result = match self.ops.rename(from, to, false) {
-            Err(error) if device::is_server(from) && is_lost(&error) => {
+            Err(error) if device::abilities(from).far && is_lost(&error) => {
                 self.after_a_break(from, to, error)
             }
             result => result,
@@ -935,7 +935,7 @@ mod tests {
     #[test]
     fn a_crash_while_renaming_on_a_server_is_told_without_asking_it() {
         let t = Temp::new("told", &[]);
-        let home = &device::server_root("gone").join("home");
+        let home = &device::root_at(device::Kind::Ssh, "gone").join("home");
         let record = Record {
             dir: t.0.join("jobs"),
             task: Task::Rename,
