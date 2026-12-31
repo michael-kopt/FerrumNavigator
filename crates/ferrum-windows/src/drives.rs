@@ -79,6 +79,8 @@ impl Drive {
 pub struct Space {
     pub side: Side,
     pub root: String,
+    /// On a server any folder may be on another volume.
+    pub folder: PathBuf,
     /// Empty when the drive did not say.
     pub text: String,
 }
@@ -97,13 +99,18 @@ pub fn root_of(path: &Path) -> Option<String> {
 /// Posts [`WM_APP_SPACE`] to `main`. On a thread of its own, since a drive
 /// that sleeps or a server that is off takes long to answer. Returns whether
 /// it started.
-pub fn ask_space(main: HWND, side: Side, root: String) -> bool {
+pub fn ask_space(main: HWND, side: Side, root: String, folder: PathBuf) -> bool {
     let target = main.0 as usize;
     std::thread::Builder::new()
         .name("drive-space".to_owned())
         .spawn(move || {
-            let text = space_text(&root).unwrap_or_default();
-            let raw = Box::into_raw(Box::new(Space { side, root, text }));
+            let text = space_text(&root, &folder).unwrap_or_default();
+            let raw = Box::into_raw(Box::new(Space {
+                side,
+                root,
+                folder,
+                text,
+            }));
             // SAFETY: on success the main window takes ownership of the box;
             // on failure it is reclaimed here.
             unsafe {
@@ -116,10 +123,20 @@ pub fn ask_space(main: HWND, side: Side, root: String) -> bool {
         .is_ok()
 }
 
-fn space_text(root: &str) -> Option<String> {
-    if device::is_on(Path::new(root)) {
-        let name = device::name_of(Path::new(root))?;
-        let (free, total) = device::space(Path::new(root))?;
+fn space_text(root: &str, folder: &Path) -> Option<String> {
+    let device = Path::new(root);
+    if device::is_on(device) {
+        let name = device::name_of(device)?;
+        let asked = match device::is_server(device) {
+            true => folder,
+            false => device,
+        };
+        // Some servers say nothing, or that they have nothing at all.
+        let space =
+            device::space(asked).filter(|(free, total)| (1..).contains(total) && free <= total);
+        let Some((free, total)) = space else {
+            return Some(format!("[{name}]"));
+        };
         return Some(format!(
             "[{name}]  {} of {} free",
             text::human_bytes(free),
@@ -231,9 +248,9 @@ mod tests {
     #[test]
     fn the_system_drive_says_how_much_is_free() {
         let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-        let text = space_text(&format!("{system}\\")).unwrap();
+        let text = space_text(&format!("{system}\\"), Path::new("")).unwrap();
         assert!(text.starts_with('[') && text.ends_with(" free"), "{text}");
-        assert_eq!(space_text(r"Q:\no such folder\"), None);
+        assert_eq!(space_text(r"Q:\no such folder\", Path::new("")), None);
     }
 
     #[test]

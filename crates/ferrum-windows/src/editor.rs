@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use ferrum_core::device::Shown;
 use ferrum_core::edit::bytes::{Disk, Memory, Source, Stamp};
 use ferrum_core::edit::document::Content;
 use ferrum_core::edit::editor::columns;
@@ -352,7 +353,7 @@ pub fn open(path: &Path, near: HWND) -> std::result::Result<(), String> {
 }
 
 pub fn cannot_edit(path: &Path, error: &str) -> String {
-    format!("Cannot edit {}:\n{error}", path.display())
+    format!("Cannot edit {}:\n{error}", path.shown())
 }
 
 /// The same for a file out of an archive, with the state it had there.
@@ -381,10 +382,15 @@ pub fn open_packed(
 
 /// Shows the editor that has this file already, if there is one.
 pub fn come_to(path: &Path) -> bool {
+    let exact = ferrum_core::device::is_server(path);
     let known = OPEN.with_borrow(Clone::clone).into_iter().find(|&hwnd| {
         window_of(hwnd).is_some_and(|window| {
             let (a, b) = (window.path.borrow(), path);
-            window.role == Role::Edit && a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+            let same = match exact {
+                true => *a == b,
+                false => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
+            };
+            window.role == Role::Edit && same
         })
     });
     known.inspect(|&hwnd| come_forward(hwnd)).is_some()
@@ -1329,7 +1335,7 @@ impl Window {
         } else {
             "Viewer"
         };
-        let title = format!("{star}{} - {what}", self.path.borrow().display());
+        let title = format!("{star}{} - {what}", self.path.borrow().shown());
         if *self.title.borrow() != title {
             set_text(self.hwnd, &title);
             *self.title.borrow_mut() = title;
@@ -2728,7 +2734,7 @@ impl Window {
         if self.editor.borrow().dirty() {
             let text = format!(
                 "Read {} again?\n\nThe changes that are not saved are lost.",
-                self.path.borrow().display()
+                self.path.borrow().shown()
             );
             if !dialogs::ask(self.hwnd, TITLE, &text, dialogs::Weight::Careful) {
                 return;
@@ -2785,7 +2791,7 @@ impl Window {
         let text = format!(
             "Save {}?\n\nThis file is larger than 32 MB. Once it is saved, the changes made so \
              far can no longer be undone.\n\nThis is asked only once for this file.",
-            path.display()
+            path.shown()
         );
         let accepted = dialogs::ask(self.hwnd, TITLE, &text, dialogs::Weight::Plain);
         if accepted {
@@ -2848,7 +2854,7 @@ impl Window {
                 let text = format!(
                     "Replace {}?\n\nAnother program changed the file since it was read here. What \
                      that wrote is lost.",
-                    path.display()
+                    path.shown()
                 );
                 if dialogs::ask(self.hwnd, TITLE, &text, dialogs::Weight::Careful) {
                     self.save_to(path, None, close);
@@ -2873,7 +2879,7 @@ impl Window {
             return Ok(());
         }
         let disk = Disk::open(&path)
-            .map_err(|error| format!("{} cannot be read again:\n{error}", path.display()))?;
+            .map_err(|error| format!("{} cannot be read again:\n{error}", path.shown()))?;
         self.stamp.set(Some(disk.stamp()));
         self.changed.set(false);
         self.packed.take();
@@ -2924,7 +2930,7 @@ impl Window {
     /// Whether to save; `None` to go on editing.
     fn ask_save(&self) -> Option<bool> {
         let path = self.path.borrow().clone();
-        let text = format!("Save the changes?\n\n{}", path.display());
+        let text = format!("Save the changes?\n\n{}", path.shown());
         dialogs::ask_save(self.hwnd, TITLE, &text)
     }
 
@@ -2964,7 +2970,7 @@ fn not_saved(path: &Path, reason: &str) -> String {
     format!(
         "{} was not saved.\n\n{reason}\n\nThe changes are still in the editor. File > Save as \
          writes them to another file.",
-        path.display()
+        path.shown()
     )
 }
 

@@ -113,6 +113,20 @@ impl io::Read for Reading<'_> {
     }
 }
 
+impl io::Seek for Reading<'_> {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let (base, by) = match to {
+            io::SeekFrom::Start(at) => (at, 0),
+            io::SeekFrom::End(by) => (self.content.len(), by),
+            io::SeekFrom::Current(by) => (self.at, by),
+        };
+        self.at = base
+            .checked_add_signed(by)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
+    }
+}
+
 /// Saves to `target` and returns the state of the file afterwards. With
 /// `expected` the file has to be in that state still. Can take long.
 pub fn save(

@@ -1,4 +1,5 @@
 //! The settings files: `fn.ini` with what the user chooses, and
+//! `fn-remote.ini` with the servers, and
 //! `fn-state.ini` with what the program remembers by itself (open tabs, column
 //! widths, window placement, typed texts).
 //!
@@ -20,6 +21,7 @@ use crate::loader::Side;
 use crate::navigator::{TabLock, TabTag};
 use crate::plan::Overwrite;
 use crate::rename::{Preset, Typed};
+use crate::servers::{Protocol, Server};
 use crate::sort::{Sort, SortKey};
 use crate::tuning::{self, Tuning, parse_color, words};
 
@@ -86,6 +88,11 @@ pub struct Settings {
     /// The same for new folders.
     pub new_folders: Vec<String>,
     pub copy: CopySettings,
+    /// Reached over SSH.
+    pub servers: Vec<Server>,
+    /// Addresses with ports, and the fingerprints of the certificates that the
+    /// user trusts there.
+    pub certificates: Vec<(String, String)>,
     /// What only the file has.
     pub tuning: Tuning,
 }
@@ -296,6 +303,8 @@ impl Default for Settings {
             rename_typed: Typed::default(),
             sync_masks: Vec::new(),
             new_folders: Vec::new(),
+            servers: Vec::new(),
+            certificates: Vec::new(),
             copy: CopySettings::default(),
             tuning: Tuning::default(),
             keys: Vec::new(),
@@ -542,6 +551,8 @@ impl Settings {
             "rename_preset" => self.rename_presets.extend(Preset::parse(value)),
             "sync_mask" => self.sync_masks.push(value.to_owned()),
             "new_folder" => self.new_folders.push(value.to_owned()),
+            // From before the servers had a file of their own.
+            "server" => self.servers.extend(Server::parse(Protocol::Sftp, value)),
             "copy_options" => self.copy.read(value),
             "copy_show_advanced" => self.copy.advanced = value != "0",
             "packer" => {
@@ -655,6 +666,50 @@ impl Settings {
         self.tuning.write(&mut text);
         text.push_str(&format!("\n{END}\n"));
         text
+    }
+
+    /// The servers, for `fn-remote.ini`.
+    pub fn remote_to_text(&self) -> String {
+        let mut text = format!(
+            "# The connections of Ferrum Navigator. Passwords are never saved.\n\
+             # Hosts in .ssh\\config are offered as well.\n\
+             version={VERSION}\n\n[Connections]\n\
+             # sftp=name | address | user | port | file of the private key | first folder\n\
+             # The same with webdav= (HTTPS) and webdav-http= (not encrypted)\n"
+        );
+        for server in &self.servers {
+            text.push_str(&format!("{}={}\n", server.protocol.key(), server.to_line()));
+        }
+        text.push_str(
+            "\n[Trusted certificates]\n\
+             # certificate=address:port | SHA-256 fingerprint\n",
+        );
+        for (place, print) in &self.certificates {
+            text.push_str(&format!("certificate={place} | {print}\n"));
+        }
+        text.push_str(&format!("\n{END}\n"));
+        text
+    }
+
+    /// Takes the servers from the text of that file. False when it is not
+    /// complete.
+    pub fn read_remote(&mut self, text: &str) -> bool {
+        let Some(pairs) = pairs(text) else {
+            return false;
+        };
+        self.servers.clear();
+        self.certificates.clear();
+        for (key, value) in pairs {
+            if let Some(protocol) = Protocol::ALL.into_iter().find(|p| p.key() == key) {
+                self.servers.extend(Server::parse(protocol, value));
+            } else if key == "certificate"
+                && let Some((place, print)) = value.split_once('|')
+            {
+                let print = print.trim().to_lowercase();
+                self.certificates.push((place.trim().to_owned(), print));
+            }
+        }
+        true
     }
 
     /// What the program remembers, for the state file. A new key here belongs
@@ -979,7 +1034,9 @@ impl SettingsFile {
                 _ => {}
             }
             let state = self.state_path();
-            for file in [self.backup_path(), backup_of(&state), state] {
+            let remote = self.remote_path();
+            let backups = [self.backup_path(), backup_of(&state), backup_of(&remote)];
+            for file in backups.into_iter().chain([state, remote]) {
                 let _ = fs::remove_file(file);
             }
             for file in copied {
@@ -1001,8 +1058,18 @@ impl SettingsFile {
 
     /// `fn-state.ini` for `fn.ini`.
     pub fn state_path(&self) -> PathBuf {
+        self.beside("-state")
+    }
+
+    /// `fn-remote.ini` for `fn.ini`.
+    pub fn remote_path(&self) -> PathBuf {
+        self.beside("-remote")
+    }
+
+    fn beside(&self, what: &str) -> PathBuf {
         let mut name = self.path.file_stem().unwrap_or_default().to_os_string();
-        name.push("-state");
+        name.push(what);
+
         if let Some(ending) = self.path.extension() {
             name.push(".");
             name.push(ending);
@@ -1018,16 +1085,19 @@ impl SettingsFile {
     /// used to keep preferences edited in the file while the app runs.
     pub fn read(&self) -> Option<Settings> {
         let text = fs::read_to_string(&self.path).ok()?;
-        let path = self.state_path();
-        let state = match fs::read_to_string(&path) {
-            Ok(state) => Some(state),
-            // Not while another instance is just replacing it.
+        // `Err` while another instance is just replacing it.
+        let beside = |path: PathBuf| match fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
             Err(error) if error.kind() == io::ErrorKind::NotFound && !backup_of(&path).exists() => {
-                None
+                Ok(None)
             }
-            Err(_) => return None,
+            Err(_) => Err(()),
         };
-        Settings::parse(&text, state.as_deref())
+        let state = beside(self.state_path()).ok()?;
+        let remote = beside(self.remote_path()).ok()?;
+        let mut settings = Settings::parse(&text, state.as_deref())?;
+        let whole = remote.is_none_or(|remote| settings.read_remote(&remote));
+        whole.then_some(settings)
     }
 
     /// Reads the settings, falling back to the backups and then the defaults.
@@ -1036,19 +1106,25 @@ impl SettingsFile {
     pub fn load(&self) -> Loaded {
         let (own, damaged) = read_or_backup(&self.path);
         let (state, damaged_state) = read_or_backup(&self.state_path());
+        let (remote, damaged_remote) = read_or_backup(&self.remote_path());
         // Without settings the state still counts.
         let own = own.unwrap_or_else(|| format!("version={VERSION}\n{END}\n"));
+        let mut settings = Settings::parse(&own, state.as_deref()).unwrap_or_default();
+        if let Some(remote) = remote {
+            settings.read_remote(&remote);
+        }
         Loaded {
-            settings: Settings::parse(&own, state.as_deref()).unwrap_or_default(),
-            damaged: damaged.or(damaged_state),
+            settings,
+            damaged: damaged.or(damaged_state).or(damaged_remote),
         }
     }
 
-    /// Writes both files, each only if something in it is new. The settings
-    /// come last: a file from before there were two holds the state as well,
+    /// Writes the files, each only if something in it is new. The settings
+    /// come last: a file from before there were several holds the rest as well,
     /// until that has its own.
     pub fn save(&self, settings: &Settings) -> io::Result<()> {
         replace(&self.state_path(), &settings.state_to_text())?;
+        replace(&self.remote_path(), &settings.remote_to_text())?;
         replace(&self.path, &settings.to_text())
     }
 }
@@ -1350,6 +1426,38 @@ mod tests {
         assert_eq!(loaded.damaged, Some(folder.join("fn.ini.damaged")));
         assert_eq!(loaded.settings.font, "");
         assert_eq!(loaded.settings.panels, sample().panels);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn servers_have_a_file_of_their_own() {
+        let file = SettingsFile::new(scratch("remote").with_file_name("fn.ini"));
+        let folder = file.folder().to_path_buf();
+        fs::create_dir_all(&folder).unwrap();
+        // As the versions before had them.
+        fs::write(file.path(), "version=1\nserver=Web | web | ann | 22\nend\n").unwrap();
+        let mut settings = file.load().settings;
+        assert_eq!(settings.servers.len(), 1);
+        let nas = Server::parse(Protocol::Webdav, "NAS | nas | bob | 5006 | | /home");
+        settings.servers.extend(nas);
+        let trusted = ("nas:5006".to_owned(), "ab12".to_owned());
+        settings.certificates.push(trusted);
+        file.save(&settings).unwrap();
+        assert_eq!(file.remote_path(), folder.join("fn-remote.ini"));
+        let own = fs::read_to_string(file.path()).unwrap();
+        assert!(!own.contains("Web |") && !own.contains("server="), "{own}");
+        let remote = fs::read_to_string(file.remote_path()).unwrap();
+        assert!(remote.contains("\nwebdav=NAS | nas | bob | 5006 |  | /home\n"));
+        assert_eq!(file.read(), Some(settings.clone()));
+        assert_eq!(file.load().settings, settings);
+
+        // Without its end it is not used, and the backup counts.
+        fs::copy(file.remote_path(), backup_of(&file.remote_path())).unwrap();
+        fs::write(file.remote_path(), "version=1\nsftp=a | b").unwrap();
+        assert_eq!(file.read(), None);
+        let loaded = file.load();
+        assert_eq!(loaded.settings, settings);
+        assert_eq!(loaded.damaged, Some(folder.join("fn-remote.ini.damaged")));
         fs::remove_dir_all(&folder).unwrap();
     }
 

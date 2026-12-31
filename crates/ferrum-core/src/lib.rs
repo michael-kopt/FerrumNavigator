@@ -10,6 +10,7 @@
 pub mod archive;
 pub mod branch;
 pub mod compare;
+pub mod dav;
 pub mod device;
 pub mod edit;
 pub mod entry;
@@ -34,8 +35,11 @@ mod rar_key;
 pub mod rename;
 pub mod rename_job;
 pub mod search;
+pub mod servers;
 pub mod settings;
 mod seven;
+pub mod sftp;
+pub mod shell_files;
 pub mod sort;
 pub mod source;
 pub mod sync;
@@ -43,13 +47,14 @@ pub mod sync_memory;
 pub mod sync_plan;
 mod tar;
 pub mod text;
+pub mod through;
 pub mod tuning;
 mod unzip;
 pub mod update;
 pub mod zip;
 
 pub use branch::{BranchOptions, Found, Listing, Scan};
-pub use entry::{Attributes, Entry, EntryKind};
+pub use entry::{Attributes, Entry, EntryKind, Rights};
 pub use icon_kind::IconKind;
 pub use loader::{DirChange, Enumerator, Side, StdEnumerator, Waker, WatchGuard, Watcher};
 pub use mask::Filter;
@@ -85,13 +90,13 @@ mod tests {
 pub mod testing {
     use std::collections::HashMap;
     use std::ffi::OsStr;
-    use std::io::{self, Read};
+    use std::io::{self, Read, SeekFrom, Write};
     use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::SystemTime;
 
-    use crate::device::{self, Devices, Sink};
+    use crate::device::{self, Contents, Devices, Sink};
     use crate::{Entry, Enumerator, StdEnumerator};
 
     /// Where tests create files: `FERRUM_TEST_DIR` when set (the local
@@ -103,11 +108,12 @@ pub mod testing {
             .unwrap_or_else(std::env::temp_dir)
     }
 
-    /// A folder that acts as a connected device.
+    /// A folder that acts as a connected device, or as a server.
     #[derive(Debug)]
     pub struct FolderDevice {
         name: String,
         folder: PathBuf,
+        is_server: bool,
     }
 
     #[derive(Debug, Default)]
@@ -117,6 +123,8 @@ pub mod testing {
         refused: Option<(String, usize)>,
         /// Files end after so many bytes.
         broken_after: Option<u64>,
+        /// What came of a file until the connection to the server was lost.
+        part: Option<PathBuf>,
     }
 
     static CONNECTED: Mutex<Option<HashMap<String, State>>> = Mutex::new(None);
@@ -141,11 +149,26 @@ pub mod testing {
             let mut all = CONNECTED.lock().unwrap_or_else(|e| e.into_inner());
             all.get_or_insert_default().insert(name.to_owned(), state);
             let name = name.to_owned();
-            Self { name, folder }
+            Self {
+                name,
+                folder,
+                is_server: false,
+            }
+        }
+
+        /// The same as a server.
+        pub fn serve(name: &str) -> Self {
+            device::register_servers(Arc::new(Folders));
+            let mut server = Self::connect(name);
+            server.is_server = true;
+            server
         }
 
         pub fn root(&self) -> PathBuf {
-            device::root(&self.name)
+            match self.is_server {
+                true => device::server_root(&self.name),
+                false => device::root(&self.name),
+            }
         }
 
         pub fn put(&self, path: &str, text: &str) {
@@ -196,7 +219,11 @@ pub mod testing {
 
     fn real(path: &Path) -> io::Result<PathBuf> {
         let name = device::name_of(path).unwrap_or_default();
-        let below = path.strip_prefix(device::root(&name)).unwrap_or(path);
+        let root = match device::is_server(path) {
+            true => device::server_root(&name),
+            false => device::root(&name),
+        };
+        let below = path.strip_prefix(root).unwrap_or(path);
         with(&name, |state| state.folder.join(below))
     }
 
@@ -211,7 +238,10 @@ pub mod testing {
             dir: &Path,
             sink: &mut dyn FnMut(Entry) -> ControlFlow<()>,
         ) -> io::Result<()> {
-            StdEnumerator.enumerate(&real(dir)?, sink)
+            let exact = device::is_server(dir);
+            StdEnumerator.enumerate(&real(dir)?, &mut |entry| {
+                sink(if exact { entry.exact() } else { entry })
+            })
         }
 
         fn stat(&self, path: &Path) -> io::Result<Option<Entry>> {
@@ -225,23 +255,79 @@ pub mod testing {
             bytes.chunks(4).try_for_each(each)
         }
 
+        fn read_from(&self, path: &Path, from: u64, each: &mut Sink) -> io::Result<()> {
+            let bytes = std::fs::read(real(path)?)?;
+            let name = device::name_of(path).unwrap_or_default();
+            let most = with(&name, |s| s.broken_after)?.map_or(bytes.len(), |most| most as usize);
+            let rest = &bytes[from as usize..];
+            rest[..most.min(rest.len())].chunks(4).try_for_each(each)?;
+            match most < rest.len() {
+                true => Err(io::ErrorKind::ConnectionAborted.into()),
+                false => Ok(()),
+            }
+        }
+
         fn write(
             &self,
             path: &Path,
             size: u64,
-            _modified: Option<SystemTime>,
-            from: &mut dyn Read,
+            modified: Option<SystemTime>,
+            from: &mut dyn Contents,
         ) -> io::Result<()> {
-            let broken = with(&device::name_of(path).unwrap_or_default(), |s| {
-                s.broken_after
-            })?;
+            let name = device::name_of(path).unwrap_or_default();
+            let (broken, part) = with(&name, |s| (s.broken_after, s.part.take()))?;
+            let is_server = device::is_server(path);
+            let path = real(path)?;
+            if is_server {
+                let is_part = part.as_ref() == Some(&path);
+                let mut file = std::fs::File::options()
+                    .create_new(!is_part)
+                    .append(true)
+                    .open(&path)?;
+                let at = from.seek(SeekFrom::Start(file.metadata()?.len()))?;
+                let mut bytes = Vec::new();
+                from.take(broken.unwrap_or(u64::MAX))
+                    .read_to_end(&mut bytes)?;
+                file.write_all(&bytes)?;
+                if at + (bytes.len() as u64) < size {
+                    with(&name, |s| s.part = Some(path))?;
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                return modified.map_or(Ok(()), |modified| file.set_modified(modified));
+            }
             let mut bytes = Vec::new();
             from.take(broken.unwrap_or(u64::MAX))
                 .read_to_end(&mut bytes)?;
             if bytes.len() as u64 != size {
                 return Err(io::Error::other("The device was disconnected."));
             }
-            std::fs::write(real(path)?, bytes)
+            std::fs::write(path, bytes)
+        }
+
+        fn write_private(&self, path: &Path, size: u64, from: &mut dyn Contents) -> io::Result<()> {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let refuses = with(
+                &device::name_of(path).unwrap_or_default(),
+                |state| matches!(&state.refused, Some((refused, times)) if *refused == name && *times > 0),
+            )?;
+            if refuses {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            self.write(path, size, None, from)
+        }
+
+        fn rewrite(&self, path: &Path, size: u64, from: &mut dyn Contents) -> io::Result<()> {
+            let name = device::name_of(path).unwrap_or_default();
+            from.seek(SeekFrom::Start(0))?;
+            let broken = with(&name, |s| s.broken_after)?;
+            let mut bytes = Vec::new();
+            from.take(broken.unwrap_or(u64::MAX))
+                .read_to_end(&mut bytes)?;
+            std::fs::write(real(path)?, &bytes)?;
+            match (bytes.len() as u64) < size {
+                true => Err(io::ErrorKind::ConnectionAborted.into()),
+                false => Ok(()),
+            }
         }
 
         fn make_folder(&self, path: &Path) -> io::Result<()> {
@@ -271,6 +357,14 @@ pub mod testing {
             }
             let path = real(path)?;
             std::fs::rename(&path, path.with_file_name(name))
+        }
+
+        fn move_to(&self, source: &Path, target: &Path, replace: bool) -> io::Result<()> {
+            let (source, target) = (real(source)?, real(target)?);
+            if !replace && target.exists() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            std::fs::rename(source, target)
         }
 
         fn space(&self, _root: &Path) -> Option<(u64, u64)> {

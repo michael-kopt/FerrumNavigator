@@ -138,6 +138,7 @@ pub fn open(
         let _ = unsafe { SetFocus(Some(item(dialog, ID_PAGES))) };
     };
     let on = |dialog: HWND, event: Event| match event {
+        Event::Double(_) => {}
         Event::Tick => show_rar(dialog),
         Event::Command(ID_PAGES) => {
             let chosen = send(item(dialog, ID_PAGES), LB_GETCURSEL, 0, 0);
@@ -185,6 +186,7 @@ pub fn open(
         build: &build,
         on: &on,
         ready: &|_| true,
+        leave: &|_| true,
     };
     run(owner, (384, 238), &dialog);
 }

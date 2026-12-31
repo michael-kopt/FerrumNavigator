@@ -304,14 +304,14 @@ Set-Content $env:FERRUM_SETTINGS -Value "version=1`nkey.edit_path=Alt+D, Ctrl+L`
 Remove-Item "$($env:FERRUM_SETTINGS).bak", "$stateFile*" -ErrorAction SilentlyContinue
 Launch @("`"$Fixture`"")
 $menu = [W]::GetMenu($main)
-Check 'a menu bar with six menus' ([W]::GetMenuItemCount($menu) -eq 6) "count=$([W]::GetMenuItemCount($menu))"
+Check 'a menu bar with seven menus' ([W]::GetMenuItemCount($menu) -eq 7) "count=$([W]::GetMenuItemCount($menu))"
 $files = [W]::GetSubMenu($menu, 0)
 Check 'menu items show the remapped shortcut' ([W]::MenuText($files, 2) -eq "Go to folder`tAlt+D") "text='$([W]::MenuText($files, 2))'"
-Check 'Exit shows Alt+F4' ([W]::MenuText($files, 20) -eq "Exit`tAlt+F4") "text='$([W]::MenuText($files, 20))'"
+Check 'Exit shows Alt+F4' ([W]::MenuText($files, 22) -eq "Exit`tAlt+F4") "text='$([W]::MenuText($files, 22))'"
 Check 'Files has Find files with Alt+F7' ([W]::MenuText($files, 4) -eq "Find files`tAlt+F7") "text='$([W]::MenuText($files, 4))'"
-Check 'Files has Multi-rename with Ctrl+M' ([W]::MenuText($files, 13) -eq "Multi-rename`tCtrl+M") "text='$([W]::MenuText($files, 13))'"
-Check 'Files has Pack with Alt+F5' ([W]::MenuText($files, 14) -eq "Pack files`tAlt+F5") "text='$([W]::MenuText($files, 14))'"
-Check 'Files has Unpack with Alt+F9' ([W]::MenuText($files, 15) -eq "Unpack archive`tAlt+F9") "text='$([W]::MenuText($files, 15))'"
+Check 'Files has Multi-rename with Ctrl+M' ([W]::MenuText($files, 14) -eq "Multi-rename`tCtrl+M") "text='$([W]::MenuText($files, 14))'"
+Check 'Files has Pack with Alt+F5' ([W]::MenuText($files, 15) -eq "Pack files`tAlt+F5") "text='$([W]::MenuText($files, 15))'"
+Check 'Files has Unpack with Alt+F9' ([W]::MenuText($files, 16) -eq "Unpack archive`tAlt+F9") "text='$([W]::MenuText($files, 16))'"
 Check 'function-key bar: F3 View available, F5 Copy too' ((Visible (Button 25)) -and [W]::Text((Button 25)) -eq 'F3 View' -and [W]::IsWindowEnabled((Button 25)) -and [W]::Text((Button 27)) -eq 'F5 Copy' -and [W]::IsWindowEnabled((Button 27))) "text='$([W]::Text((Button 25)))'"
 Check 'function-key bar: Alt+F4 Exit, available' ([W]::Text((Button 24)) -eq 'Alt+F4 Exit' -and [W]::IsWindowEnabled((Button 24))) "text='$([W]::Text((Button 24)))'"
 Chord @(0x12) 0x44                                                  # Alt+D
@@ -333,7 +333,7 @@ Check '...and shown again' (Visible (Button 25)) "visible=$(Visible (Button 25))
 Command 4005
 Chord @(0x11) 0x4E; Wait                                            # Ctrl+N
 Check 'Reload settings applies a new shortcut' ((TabCount) -eq 2) "tabs=$(TabCount)"
-Check 'the menu shows it' ([W]::MenuText([W]::GetSubMenu([W]::GetMenu($main), 3), 0) -eq "New tab`tCtrl+N") "text='$([W]::MenuText([W]::GetSubMenu([W]::GetMenu($main), 3), 0))'"
+Check 'the menu shows it' ([W]::MenuText([W]::GetSubMenu([W]::GetMenu($main), 4), 0) -eq "New tab`tCtrl+N") "text='$([W]::MenuText([W]::GetSubMenu([W]::GetMenu($main), 4), 0))'"
 Chord @() 0x79; Start-Sleep -Milliseconds 300                       # F10
 Check 'F10 opens the menu bar' (([W]::Flags($main) -band 0x4) -ne 0) "flags=$([W]::Flags($main))"
 if (([W]::Flags($main) -band 0x4) -ne 0) { [W]::keybd_event(0x1B, 0, 0, [UIntPtr]::Zero); [W]::keybd_event(0x1B, 0, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 200 }

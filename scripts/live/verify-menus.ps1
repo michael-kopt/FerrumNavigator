@@ -60,7 +60,7 @@ Check 'and loaded; what is not here is told' ((Marks) -eq 'beta,delta' -and (Sta
 
 # Filters
 Cmd 3072; Check 'only marked files' ((Rows) -eq '..,beta,delta' -and (Status) -match 'Only what was marked') "$(Rows) / $(Status)"
-Open-Menu 0x56; $ticked = Ticked 4; Close-Menu
+Open-Menu 0x56; $ticked = Ticked 5; Close-Menu
 Check 'the menu shows it' ($ticked -eq 'Only marked files,Sort by name') $ticked
 Chord @(0x11) 0x7A; Check 'Ctrl+F11 shows programs and folders' ((Rows) -eq '..,folder,gamma' -and (Status) -match 'Only programs') "$(Rows) / $(Status)"
 Chord @(0x11) 0x79; Check 'Ctrl+F10 shows all' ((Rows) -eq $all) (Rows)
@@ -69,9 +69,9 @@ Cmd 3059; Cmd 3072; Check 'without marks it says so' ((Rows) -eq $all -and (Stat
 
 # Order
 Cmd 3074; Check 'reversed' ((Rows) -eq '..,folder,gamma,delta,beta,alpha') (Rows)
-Open-Menu 0x56; $ticked = Ticked 4; Close-Menu
+Open-Menu 0x56; $ticked = Ticked 5; Close-Menu
 Check 'the menu shows that, too' ($ticked -eq 'All files,Sort by name,Reversed order') $ticked
-Chord @(0x11) 0x76; Open-Menu 0x56; $ticked = Ticked 4; Close-Menu
+Chord @(0x11) 0x76; Open-Menu 0x56; $ticked = Ticked 5; Close-Menu
 Check 'Ctrl+F7 does not sort' ($ticked -eq 'All files,Unsorted' -and (Rows) -match '^\.\.,folder,') "$ticked / $(Rows)"
 Cmd 3005; Open-Menu 0x56; Picture 'view'; Close-Menu; Open-Menu 0x4D; Picture 'mark'; Close-Menu
 

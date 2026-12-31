@@ -1,5 +1,116 @@
 FERRUM NAVIGATOR - RELEASE NOTES
 
+NEXT VERSION
+
+Servers and containers in the panels
+  - Connected servers and containers are at the end of the drive list, and open
+    in the folder where the panel was last.
+  - Disconnect, beside the free space, leaves the server of the panel. Remote >
+    Disconnect lists all that is connected; choose one or several. Panels and
+    tabs go back to a folder on this computer, and passwords are forgotten. If
+    files are still being copied, or an edited one is not uploaded, there is a
+    question first.
+  - Addresses are written as on the server: ssh://nas/volume1/photos,
+    docker://web@nas/etc, dav://files/docs. They can be typed like that, too.
+  - The free space is that of the volume with the shown folder. Without an answer
+    from the server only its name is shown.
+  - The right mouse button and Shift+F10 open a menu with View, Edit, Rename,
+    Delete, New folder, New file, Copy server path and Properties.
+  - Properties (Alt+Enter) shows place, size, owner, group and permissions of the
+    marked files, and changes them, if wanted with everything inside the folders.
+    Users and groups come from the server; a number can be typed as well. Usually
+    only root may change the owner: see Remote > Work as root.
+
+Files
+  - Shift+F4 makes a new empty file, here and on servers.
+  - Alt+Enter opens the properties of Windows for files on this computer.
+
+Servers over SSH
+  - The new menu Remote has the connections. Ctrl+F lists them: your own, and
+    those from the file config in your .ssh folder. New connection adds one,
+    and Test connection tries it without leaving the window.
+  - When there is no connection the message says why and what to do.
+  - The SSH client of Windows makes the connection, so your keys, the agent and
+    the config work as in a terminal. A new server is shown with its fingerprint
+    first. Passwords are asked for, kept until the program ends, and not saved.
+  - If a server has SFTP switched off, its program sftp-server is started by a
+    command, where there is one. Else the files are reached through the shell of
+    the server. A copy that breaks off then starts from the beginning with Retry.
+  - The column Attr shows permissions, owner and group.
+  - Remote > Send command runs a command in the folder of the panel and shows
+    what it says. It gets no input.
+  - Ctrl+P opens a terminal in the folder of the panel, also on a server.
+  - F5 and F6 copy and move files and folders from and to servers, with the usual
+    queue, questions and checks. When the connection is lost the copy goes on
+    where it was: by itself for a minute, later with Retry.
+  - A file on a server is replaced only when the new one has arrived whole, and
+    it keeps its owner and permissions.
+  - Names that Windows cannot have, or that differ only in upper and lower case,
+    are left out; "Change names" copies those files with similar names.
+  - Links to files are copied as the files they lead to. Links to folders are
+    not followed, and links are not copied to servers.
+  - F7, Shift+F6 and F8 make folders, rename and delete there. F6 also moves
+    within a server. A server has no Recycle Bin: deleted is gone. Of a link only
+    the link is deleted.
+  - F4 edits a file on the server. It stays the same file, with its owner and
+    permissions, and a whole copy lies beside it until everything is written. If
+    someone else changed it meanwhile, the editor asks.
+  - Alt+F3 opens a copy in your own editor. Each time you save, Ferrum Navigator
+    offers to upload it. What is not uploaded is offered again at the end, and
+    after a crash at the next start.
+  - Not yet: renaming several files at once on a server.
+
+Copying from server to server
+  - F5 and F6 work within one server, between servers and containers, and from
+    one kind to another: SSH, WebDAV and Docker.
+  - Within one the server does it by itself, and nothing comes over the network.
+    SSH servers need to let your user run commands for that.
+  - Else the files go through this computer, piece by piece and without a file on
+    its disk. The window says which way it is.
+  - F6 to another disk of a server copies first and deletes then. A copy within
+    a server keeps its permissions, and what is moved its owner, too.
+  - Links to folders are left out, as in other copies; F6 on the same disk moves
+    them.
+
+Working as root
+  - Remote > Work as root opens the folder of the panel again as the user root, on
+    a server with SSH or in a container. The same command goes back.
+  - On a server sudo does it, so your user has to be allowed to use it. Its
+    password is kept until the program ends, and not saved.
+  - The panel says AS ROOT in red, its address starts with ssh-root or
+    docker-root, and questions say it, too. Uploads from your own editor are
+    asked about each time.
+  - It is never on by itself: the next start opens such folders as the usual user.
+
+Servers with WebDAV
+  - New connection has the protocols SFTP, WebDAV (HTTPS) and WebDAV (HTTP). A
+    whole address such as https://files.example/dav can be pasted.
+  - Viewing, editing, copying, moving, renaming and deleting work as over SSH.
+    Permissions, commands and the terminal are only for SSH.
+  - A certificate that Windows cannot check is shown with its fingerprint before
+    anything is sent. If it is another one later, there is a warning.
+  - Signing in is with name and password (Basic). Over HTTP anyone on the way can
+    read them, and the window says so.
+  - Not every server keeps the dates of files that are copied to it.
+
+Docker containers
+  - Remote > Docker containers (Ctrl+D) lists those that run on this computer, or
+    on the server that the panel shows, if it has SSH. If only root may use
+    Docker there, it offers to ask with sudo. Such a container is called web@nas.
+  - Open one and its files are in the panel: view, edit, copy, move, rename,
+    delete and change permissions. Ctrl+P opens a terminal in the folder, and
+    Remote > Send command runs a command there.
+  - Nothing is installed in the container. Docker starts a shell there, so the
+    image needs one (sh); some very small images have none.
+  - Files are reached as the user that the container runs its programs with.
+  - Changes are lost when a container is made anew, unless they are in a volume.
+  - Copying into a container is as slow as Docker takes it: with Docker Desktop
+    some 15 MB a second.
+
+Settings
+  - Your connections are in a file of their own, fn-remote.ini, beside fn.ini.
+    Passwords are in neither.
+
 VERSION 1.5
 
 Pictures

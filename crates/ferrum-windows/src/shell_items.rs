@@ -23,7 +23,7 @@ use windows::Win32::UI::Shell::{
     CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN, CMIC_MASK_PTINVOKE,
     CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2,
     IContextMenu3, ILFindChild, ILFindLastID, ILFree, IShellFolder, SHBindToParent, SHDoDragDrop,
-    SHGetDesktopFolder, SHOpenFolderAndSelectItems, SHParseDisplayName,
+    SHGetDesktopFolder, SHMultiFileProperties, SHOpenFolderAndSelectItems, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
@@ -256,6 +256,13 @@ pub fn drag(hwnd: HWND, folder: &Path, names: &[OsString]) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Windows' own window with the properties of `names` in `folder`.
+pub fn properties(hwnd: HWND, folder: &Path, names: &[OsString]) -> Result<()> {
+    let data: IDataObject = ui_object(hwnd, folder, names)?;
+    // SAFETY: the shell keeps the object as long as its window is open.
+    unsafe { SHMultiFileProperties(&data, 0) }
 }
 
 #[cfg(test)]

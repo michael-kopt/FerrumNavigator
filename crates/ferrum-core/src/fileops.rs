@@ -4,7 +4,8 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
-use crate::device;
+use crate::device::Shown;
+use crate::{device, servers};
 
 /// Names Windows reserves for devices, with or without an extension.
 const RESERVED: [&str; 22] = [
@@ -50,12 +51,28 @@ pub fn name_problem(name: &str) -> Option<String> {
     None
 }
 
+/// The same for the name of a new file.
+pub fn new_file(current: &Path, typed: &str) -> Result<NewFolder, String> {
+    if typed.trim().is_empty() {
+        return Err("Type a name for the new file.".to_owned());
+    }
+    if typed.contains(['/', '\\']) {
+        return Err("Type only a name. The file is made in the folder of the panel.".to_owned());
+    }
+    new_folder(current, typed)
+}
+
 /// Checks a typed folder name or path (`a`, `a\b\c`, or absolute) against
 /// `current`. Does not look at the disk except to report what exists.
 pub fn new_folder(current: &Path, typed: &str) -> Result<NewFolder, String> {
     let typed = typed.trim();
     if typed.is_empty() {
         return Err("Type a name for the new folder.".to_owned());
+    }
+    let address = device::typed(typed).map(|path| path.to_string_lossy().into_owned());
+    let typed = address.as_deref().unwrap_or(typed);
+    if device::is_server(current) && !device::is_on(Path::new(typed)) {
+        return new_folder_there(current, typed);
     }
     let relative = Path::new(typed);
     let absolute = relative.is_absolute();
@@ -98,9 +115,42 @@ pub fn new_folder(current: &Path, typed: &str) -> Result<NewFolder, String> {
         false => path.exists(),
     };
     if there {
-        return Err(format!("{} already exists.", path.display()));
+        return Err(format!("{} already exists.", path.shown()));
     }
     Ok(NewFolder { path, focus })
+}
+
+/// The same on a server, where names may have what Windows does not allow, and
+/// both kinds of slashes are typed between folders.
+fn new_folder_there(current: &Path, typed: &str) -> Result<NewFolder, String> {
+    let absolute = typed.starts_with(['/', '\\']);
+    let root = device::root_of(current);
+    let mut path = if absolute {
+        root
+    } else {
+        current.to_path_buf()
+    };
+    let mut focus = None;
+    for name in typed.split(['/', '\\']) {
+        match name {
+            "" | "." => continue,
+            ".." => return Err("A new folder path cannot contain '..'.".to_owned()),
+            _ => {}
+        }
+        let name = servers::typed_name(name)?;
+        if focus.is_none() && path == current {
+            focus = Some(OsString::from(&name));
+        }
+        path.push(name);
+    }
+    if path == current || path.parent().is_none() {
+        return Err("Type a name for the new folder.".to_owned());
+    }
+    match device::stat(&path) {
+        Ok(None) => Ok(NewFolder { path, focus }),
+        Ok(Some(_)) => Err(format!("{} already exists.", path.shown())),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Names a set of items for a confirmation: the name when there is one,
@@ -141,7 +191,7 @@ mod tests {
         assert_eq!(nested.focus, Some(OsString::from("a")));
         let elsewhere = new_folder(&root, "D:\\FerrumNavigator\\x\\y").unwrap();
         assert_eq!(elsewhere.focus, None);
-        let here = new_folder(&root, &root.join("z").display().to_string()).unwrap();
+        let here = new_folder(&root, &root.join("z").shown()).unwrap();
         assert_eq!(here.focus, Some(OsString::from("z")));
 
         for bad in [
@@ -159,6 +209,10 @@ mod tests {
             ".",
         ] {
             assert!(new_folder(&root, bad).is_err(), "{bad:?} should be refused");
+        }
+        assert_eq!(new_file(&root, " a.txt").unwrap().path, root.join("a.txt"));
+        for bad in ["", "a/b", "a\\b", "nul", "taken"] {
+            assert!(new_file(&root, bad).is_err(), "{bad:?} should be refused");
         }
         let taken = new_folder(&root, "taken").unwrap_err();
         assert!(taken.contains("already exists"), "{taken}");

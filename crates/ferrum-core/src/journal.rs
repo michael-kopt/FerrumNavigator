@@ -16,6 +16,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::device::Shown;
 use crate::job::FileOps;
 use crate::plan::{Operation, Step};
 use crate::rename_job::{Known, Renamed};
@@ -250,6 +251,9 @@ fn read(path: PathBuf) -> io::Result<Interrupted> {
         let mut folders = vec![header.to.clone()];
         folders.extend(last.filter(|folder| *folder != header.to));
         for folder in folders {
+            if crate::device::is_on(&folder) {
+                continue;
+            }
             for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
                 if is_staged(&entry.file_name().to_string_lossy(), tag)
                     && (header.task == Task::Pack || entry.file_type().is_ok_and(|t| t.is_file()))
@@ -314,7 +318,7 @@ impl Interrupted {
         let Some(header) = &self.header else {
             return format!(
                 "A copy or move was interrupted, but its record is damaged:\n{}",
-                self.path.display()
+                self.path.shown()
             );
         };
         let what = match header.task {
@@ -326,8 +330,8 @@ impl Interrupted {
                     "Packing was interrupted.\n\nFrom: {}\nTo an archive in: {}\nStarted: {}\n\n\
                      An archive that was there before is unharmed: a new one takes its place only \
                      when it is complete. Nothing will be continued by itself.",
-                    header.from.display(),
-                    header.to.display(),
+                    header.from.shown(),
+                    header.to.shown(),
                     when(header.started)
                 );
             }
@@ -339,8 +343,8 @@ impl Interrupted {
         };
         let mut text = format!(
             "{what} was interrupted.\n\n{from}: {}\n{to}: {}\nStarted: {}\nSteps done: {} of {}",
-            header.from.display(),
-            header.to.display(),
+            header.from.shown(),
+            header.to.shown(),
             when(header.started),
             self.done,
             header.steps
@@ -370,7 +374,7 @@ impl Interrupted {
         const SHOWN: usize = 5;
         let mut text = format!(
             "Renaming was interrupted.\n\nFolder: {}\nStarted: {}\nItems with a new name now: {}",
-            header.from.display(),
+            header.from.shown(),
             when(header.started),
             renamed.len()
         );
@@ -420,12 +424,21 @@ impl Interrupted {
 
     /// Where the step that was cut short stands, going by the disk now.
     fn describe(&self, current: &Current) -> String {
-        let there = |path: &Path| fs::symlink_metadata(path).is_ok();
+        // What is not on this computer cannot be asked now, and stays until
+        // its copy is complete.
+        let there = |path: &Path| crate::device::is_on(path) || fs::symlink_metadata(path).is_ok();
         let (source, target) = (&current.source, &current.target);
         match current.kind.as_str() {
             "copy" if !self.temporary.is_empty() && there(source) => format!(
                 "This file was being copied. The original is still there:\n{}",
-                source.display()
+                source.shown()
+            ),
+            // Without a connection nobody can say more.
+            "copy" if crate::device::is_server(target) => format!(
+                "This file was being copied:\n{}\nto {}\nLook there whether it has arrived. A part of \
+                 it may be left beside it, with a name that starts with \"{STAGED_START}\".",
+                source.shown(),
+                target.shown()
             ),
             "copy" | "link" | "rename" => {
                 let state = match (there(source), there(target)) {
@@ -439,8 +452,8 @@ impl Interrupted {
                 };
                 format!(
                     "The last item was:\n{}\nto {}\n{state}.",
-                    source.display(),
-                    target.display()
+                    source.shown(),
+                    target.shown()
                 )
             }
             "recycle" => format!(
@@ -450,9 +463,9 @@ impl Interrupted {
                 } else {
                     "gone now"
                 },
-                target.display()
+                target.shown()
             ),
-            _ => format!("The last folder was:\n{}", target.display()),
+            _ => format!("The last folder was:\n{}", target.shown()),
         }
     }
 

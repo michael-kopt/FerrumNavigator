@@ -1,0 +1,13 @@
+# A throwaway server without SFTP that has the docker program, for run.ps1. It
+# is published on 127.0.0.1 only, and lets in nobody without the key.
+FROM alpine
+RUN apk add --no-cache openssh-server openssh-sftp-server sudo docker-cli && ssh-keygen -A && mkdir /work && \
+    for u in key ann free nobody2 files; do adduser -D -s /bin/sh $u; done && \
+    printf '%s\n' 'ann ALL=(ALL) ALL' 'free ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/test && \
+    printf for\ root > /root/closed.txt && chmod 700 /root && mkdir /opt/spare && mv $(find /usr/lib -name sftp-server) /opt/spare/ && \
+    printf '%s\n' "ann:right 'Pass' \$1" nobody2:none-Pass1 | chpasswd && sed -i -E 's/^(key|free|files):!/\1:*/; s/^root:.*/root:*::0:::::/' /etc/shadow && \
+    sed -i 's|^root:.*|root:x:0:0:root:/work:/bin/sh|' /etc/passwd && \
+    printf '%s\n' 'PasswordAuthentication no' 'PermitRootLogin prohibit-password' 'StrictModes no' \
+      'AuthorizedKeysFile /etc/ssh/keys' 'LogLevel ERROR' \
+      'Match User files' 'ForceCommand /opt/spare/sftp-server' > /etc/ssh/sshd_config
+CMD ["/usr/sbin/sshd", "-D", "-e"]

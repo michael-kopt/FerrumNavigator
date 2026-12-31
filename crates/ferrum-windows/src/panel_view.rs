@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use ferrum_core::device;
+use ferrum_core::device::Shown;
 use ferrum_core::tuning::{self, Colors};
 use ferrum_core::{Entry, IconKind, Panel, Row, Side, SortKey, ViewChange, text};
 use windows::Win32::Graphics::Gdi::{
@@ -34,7 +35,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
     COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, FillRect, FrameRect, GetDC, GetSysColor,
-    HBRUSH, HDC, HFONT, InflateRect, InvalidateRect, MapWindowPoints, ReleaseDC, SelectObject,
+    GetTextExtentPoint32W, HBRUSH, HDC, HFONT, InflateRect, InvalidateRect, MapWindowPoints,
+    ReleaseDC, SelectObject,
 };
 use windows::Win32::System::SystemServices::{
     SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFTNOWORDWRAP, SS_NOPREFIX, SS_NOTIFY, SS_PATHELLIPSIS,
@@ -67,7 +69,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_STYLE, WM_GETFONT, WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_TABSTOP,
     WS_VISIBLE,
 };
-use windows::core::{HSTRING, PWSTR, Result};
+use windows::core::{HSTRING, PWSTR, Result, w};
 
 /// Column titles, widths at 96 DPI, alignment and sort key, if it has one.
 /// The last one is there only in a branch view.
@@ -279,6 +281,11 @@ pub struct PanelView {
     pub drive: HWND,
     /// The drive's name and free space.
     pub space: HWND,
+    /// Beside it on a server: disconnects.
+    pub leave: HWND,
+    leave_shown: Cell<bool>,
+    /// Where the space and that button are: left, width and height.
+    drive_row: Cell<(i32, i32, i32)>,
     /// The tab strip above the path bar, shown while either panel has more
     /// than one tab. It never takes focus: tabs are switched by keyboard
     /// through the model.
@@ -294,6 +301,8 @@ pub struct PanelView {
     names: Cell<NameLook>,
     /// The columns are as wide as what is in them.
     fit_columns: Cell<bool>,
+    /// Set while the attributes are wider than the user's width, as on a server.
+    wide_rights: Cell<bool>,
     /// The list keeps what it showed until the next folder is read.
     waiting: Cell<bool>,
     /// The user's widths of the fixed columns at 96 DPI. Behind the ones in
@@ -382,8 +391,16 @@ impl PanelView {
             SS_NOPREFIX.0 | SS_ENDELLIPSIS.0 | SS_CENTERIMAGE.0,
             8,
         )?;
+        let leave = child(
+            WC_BUTTONW,
+            WINDOW_EX_STYLE::default(),
+            BS_PUSHBUTTON as u32,
+            10,
+        )?;
+        // SAFETY: names a live control.
+        let _ = unsafe { SetWindowTextW(leave, w!("Disconnect")) };
         accessible::name(path_edit, "Path");
-        for hidden in [prompt_label, prompt, path_edit, tabs] {
+        for hidden in [prompt_label, prompt, path_edit, tabs, leave] {
             // SAFETY: hides a live child window until the prompt opens.
             let _ = unsafe { ShowWindow(hidden, SW_HIDE) };
         }
@@ -409,6 +426,9 @@ impl PanelView {
             path_edit,
             drive,
             space,
+            leave,
+            leave_shown: Cell::new(false),
+            drive_row: Cell::default(),
             tabs,
             tabs_shown: Cell::new(false),
             cover: Cell::new(None),
@@ -416,6 +436,7 @@ impl PanelView {
             branch: Cell::new(false),
             names: Cell::default(),
             fit_columns: Cell::new(false),
+            wide_rights: Cell::new(false),
             waiting: Cell::new(false),
             widths: RefCell::new(COLUMNS[1..FOLDER].iter().map(|c| c.1).collect()),
         })
@@ -434,6 +455,7 @@ impl PanelView {
             self.path_edit,
             self.drive,
             self.space,
+            self.leave,
             self.tabs,
         ] {
             send(hwnd, WM_SETFONT, font.0 as usize, 1);
@@ -452,14 +474,6 @@ impl PanelView {
         // SAFETY: moves live child windows of this thread.
         unsafe {
             let _ = MoveWindow(self.drive, x, 0, button, drives, true);
-            let _ = MoveWindow(
-                self.space,
-                x + beside,
-                0,
-                (width - beside).max(0),
-                drives,
-                true,
-            );
             let _ = MoveWindow(self.tabs, x, drives, width, tabs, true);
             let _ = MoveWindow(self.path, x, top, width, bar, true);
             let _ = MoveWindow(self.path_edit, x, top, width, bar, true);
@@ -483,7 +497,31 @@ impl PanelView {
                 move_to(self.prompt, &home);
             }
         }
+        self.drive_row
+            .set((x + beside, (width - beside).max(0), drives));
+        self.place_space();
         self.fit_name_column();
+    }
+
+    /// Puts the button right after the text beside it.
+    fn place_space(&self) {
+        let (left, width, height) = self.drive_row.get();
+        let wide = |control: HWND| text_width(control, &window_text(control));
+        let button = match self.leave_shown.get() {
+            true => (wide(self.leave) + height).min(width),
+            false => 0,
+        };
+        let space = match button {
+            0 => width,
+            _ => (wide(self.space) + height / 2).min(width - button),
+        };
+        // SAFETY: moves live child windows of this thread.
+        unsafe {
+            let _ = MoveWindow(self.space, left, 0, space, height, true);
+            let _ = MoveWindow(self.leave, left + space, 0, button, height, true);
+            // What was drawn already may have been shortened.
+            let _ = InvalidateRect(Some(self.space), None, true);
+        }
     }
 
     fn columns(&self) -> usize {
@@ -556,16 +594,30 @@ impl PanelView {
         let name = match root.strip_suffix(":\\") {
             Some(letter) => letter,
             None if root.is_empty() => "",
+            None if device::is_web(root.as_ref()) => "DAV",
+            None if device::is_container(root.as_ref()) => "CT",
+            None if device::is_server(root.as_ref()) => "SSH",
             None if device::is_on(root.as_ref()) => "USB",
             None => "\\\\",
         };
         let label = HSTRING::from(format!("{name} \u{25BE}"));
+        let space = &match device::is_as_root(root.as_ref()) {
+            true => format!("AS ROOT  {space}"),
+            false => space.to_owned(),
+        };
         // SAFETY: both are live controls.
         unsafe {
             let _ = SetWindowTextW(self.drive, &label);
             let _ = SetWindowTextW(self.space, &HSTRING::from(space));
         }
         accessible::name(self.drive, &format!("Drive {name}"));
+        let on_server = device::is_server(root.as_ref());
+        if self.leave_shown.replace(on_server) != on_server {
+            let show = if on_server { SW_SHOW } else { SW_HIDE };
+            // SAFETY: shows or hides a live control.
+            let _ = unsafe { ShowWindow(self.leave, show) };
+        }
+        self.place_space();
     }
 
     /// Shows the tab labels with `active` selected.
@@ -687,7 +739,9 @@ impl PanelView {
     pub fn column_widths(&self, dpi: u32) -> Vec<i32> {
         let mut widths = self.widths.borrow().clone();
         for (column, width) in (1..).zip(&mut widths) {
-            if !self.fit_columns.get() && !(self.names.get().full && column == EXTENSION) {
+            let differs = (self.names.get().full && column == EXTENSION)
+                || (self.wide_rights.get() && column == ATTRIBUTES);
+            if !self.fit_columns.get() && !differs {
                 let live = send(self.list, LVM_GETCOLUMNWIDTH, column, 0).0 as i32;
                 *width = live * 96 / dpi.max(1) as i32;
             }
@@ -717,6 +771,43 @@ impl PanelView {
             };
             send(self.list, LVM_SETCOLUMNWIDTH, column, scaled as isize);
         }
+        self.wide_rights.set(false);
+        self.fit_name_column();
+    }
+
+    /// Permissions and owners on a server need more room than the letters
+    /// for attributes elsewhere. The user's width comes back after that.
+    fn widen_for_rights(&self, panel: &Panel) {
+        if self.fit_columns.get() {
+            return;
+        }
+        let mut longest = String::new();
+        for row in 0..panel.row_count() {
+            if let Some(Row::Entry { entry, .. }) = panel.row(row)
+                && entry.rights().is_some()
+            {
+                let text = entry.attributes_text();
+                if text.chars().count() > longest.chars().count() {
+                    longest = text;
+                }
+            }
+        }
+        // An empty folder on a server keeps what the last one needed.
+        let on_server = panel.location().is_some_and(device::is_server);
+        if longest.is_empty() && (on_server || !self.wide_rights.get()) {
+            return;
+        }
+        // SAFETY: reads the DPI of a live window.
+        let dpi = unsafe { GetDpiForWindow(self.list) };
+        let widths = self.column_widths(dpi);
+        let usual = widths[ATTRIBUTES - 1] * dpi as i32 / 96;
+        *self.widths.borrow_mut() = widths;
+        let width = match longest.is_empty() {
+            true => usual,
+            false => usual.max(self.cell_width(&longest)),
+        };
+        self.wide_rights.set(!longest.is_empty());
+        send(self.list, LVM_SETCOLUMNWIDTH, ATTRIBUTES, width as isize);
         self.fit_name_column();
     }
 
@@ -735,6 +826,7 @@ impl PanelView {
         self.fit_columns.set(fit);
         self.restore_widths(dpi);
         self.fit_to_content(panel, separator);
+        self.widen_for_rights(panel);
         // SAFETY: repaints a live control.
         let _ = unsafe { InvalidateRect(Some(self.list), None, true) };
     }
@@ -770,6 +862,9 @@ impl PanelView {
             };
             folders |= entry.is_dir();
             largest = largest.max(entry.size());
+            if entry.rights().is_some() {
+                grow(&mut longest[ATTRIBUTES], entry.attributes_text());
+            }
             let length = entry.sort_ext().chars().count();
             if length > extension_length {
                 (extension, extension_length) = (entry.sort_ext(), length);
@@ -895,8 +990,8 @@ impl PanelView {
             self.set_branch(panel.branch().is_some());
             // A leading space keeps the text off the control's edge.
             let path = panel.location().map(|p| match panel.branch() {
-                Some(listing) => format!(" {} \u{2014} {}", p.display(), listing.title()),
-                None => format!(" {}", p.display()),
+                Some(listing) => format!(" {} \u{2014} {}", p.shown(), listing.title()),
+                None => format!(" {}", p.shown()),
             });
             if self.cover.get().is_none() {
                 self.set_title(&path.unwrap_or_default());
@@ -924,6 +1019,7 @@ impl PanelView {
             // The vertical scroll bar may have just appeared or gone.
             self.fit_name_column();
             self.fit_to_content(panel, separator);
+            self.widen_for_rights(panel);
         }
         if rows > 0 && (change.layout || change.cursor_from.is_some()) {
             let cursor = panel.cursor();
@@ -1486,11 +1582,30 @@ fn cell_text(panel: &Panel, row: usize, column: i32, separator: &str, look: Name
                 .modified()
                 .map(crate::format::date_time)
                 .unwrap_or_default(),
-            4 => entry.attributes().letters(),
+            4 => entry.attributes_text(),
+            5 if panel.location().is_some_and(device::is_server) => {
+                device::shown_below(&entry.folder())
+            }
             5 => entry.folder().into_owned(),
             _ => String::new(),
         },
     }
+}
+
+/// How wide a line is in the font of a control.
+fn text_width(control: HWND, text: &str) -> i32 {
+    let text: Vec<u16> = text.encode_utf16().collect();
+    let mut size = windows::Win32::Foundation::SIZE::default();
+    // SAFETY: measures in the control's own DC, which gets its font back.
+    unsafe {
+        let hdc = GetDC(Some(control));
+        let font = HFONT(send(control, WM_GETFONT, 0, 0).0 as *mut _);
+        let before = SelectObject(hdc, font.into());
+        let _ = GetTextExtentPoint32W(hdc, &text, &mut size);
+        SelectObject(hdc, before);
+        ReleaseDC(Some(control), hdc);
+    }
+    size.cx
 }
 
 pub fn window_text(hwnd: HWND) -> String {

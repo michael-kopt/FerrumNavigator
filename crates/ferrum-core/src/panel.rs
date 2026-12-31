@@ -15,6 +15,7 @@ use crate::branch::{BranchOptions, Found, Listing, Scan};
 use crate::compare;
 use crate::device;
 use crate::entry::Entry;
+use crate::entry::key_of;
 use crate::mask::{Filter, Mask};
 use crate::metrics;
 use crate::picture;
@@ -336,12 +337,12 @@ impl Panel {
         {
             std::sync::Arc::make_mut(found).rename(new_path);
         }
+        let location = self.location.as_deref();
         if let Some(filter) = &mut self.filter {
             let renamed = |key: &String| new_path(Path::new(key));
             filter.also_show(|keys| {
                 let new = keys.iter().filter_map(renamed);
-                new.map(|path| path.to_string_lossy().to_lowercase())
-                    .collect()
+                new.map(|path| key_of(location, &path)).collect()
             });
         }
     }
@@ -553,13 +554,13 @@ impl Panel {
         if self.location.as_ref() != Some(&path) {
             self.archive = may_be_inside(&path).then(Inside::default);
         }
+        self.pending_focus = focus.map(|name| key_of(Some(&path), Path::new(&name)));
         self.location = Some(path);
         self.entries.clear();
         self.marked.clear();
         self.order.clear();
         self.cursor = 0;
         self.cursor_at_top = true;
-        self.pending_focus = focus.map(|name| name.to_string_lossy().to_lowercase());
         self.deferred.clear();
         self.scan = None;
         self.state = LoadState::Loading;
@@ -731,7 +732,7 @@ impl Panel {
             _ => None,
         };
         let cursor_key = match &update.focus {
-            Some(focus) => Some(focus.to_string_lossy().to_lowercase()),
+            Some(focus) => Some(key_of(self.location(), Path::new(focus))),
             None => cursor_key,
         };
 
@@ -743,7 +744,7 @@ impl Panel {
             .collect();
         let mut keep = vec![!update.full; self.entries.len()];
         for name in &update.removes {
-            if let Some(&i) = index_of.get(&name.to_string_lossy().to_lowercase()) {
+            if let Some(&i) = index_of.get(&key_of(self.location(), Path::new(name))) {
                 keep[i] = false;
             }
         }
@@ -1050,8 +1051,9 @@ impl Panel {
 
     /// Has a fixed list of items show this one, too.
     pub(crate) fn also_show(&mut self, name: &std::ffi::OsStr) {
+        let key = key_of(self.location.as_deref(), Path::new(name));
         if let Some(filter) = &mut self.filter {
-            filter.also_show(|_| vec![name.to_string_lossy().to_lowercase()]);
+            filter.also_show(|_| vec![key.clone()]);
         }
     }
 
@@ -1907,5 +1909,31 @@ mod tests {
         panel.cursor_up(100);
         assert_eq!(panel.cursor(), 0);
         assert!(panel.cursor_up(1).is_empty());
+    }
+
+    #[test]
+    fn names_on_servers_differ_by_case() {
+        let root = crate::device::server_root("web");
+        let named = |name: &str, size| file(name, size).exact();
+        let mut panel = loaded(
+            root.to_str().unwrap(),
+            vec![named("File", 1), named("file", 2)],
+        );
+        let rows = 0..panel.row_count();
+        let row = |panel: &Panel, name: &str| {
+            let named = |&row: &usize| names(panel)[row] == name;
+            rows.clone().find(named).unwrap()
+        };
+        let at = row(&panel, "file");
+        panel.toggle_mark(at);
+        assert_eq!(panel.target_names(), ["file"]);
+        let update = Update {
+            full: true,
+            upserts: vec![named("file", 2), named("File", 1)],
+            ..Update::default()
+        };
+        panel.reconcile(update);
+        assert_eq!(panel.target_names(), ["file"]);
+        assert_eq!(panel.row_count(), rows.len());
     }
 }

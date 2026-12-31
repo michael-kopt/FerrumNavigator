@@ -1,4 +1,4 @@
-//! The window that asks for the password of an archive.
+//! The window that asks for the password of an archive, or for a server.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -33,6 +33,7 @@ const ID_STATE: u16 = 103;
 const DOT: usize = 0x25CF;
 /// The program for RAR archives takes no more.
 const LONGEST: usize = 127;
+const LONGEST_FOR_SERVER: usize = 1000;
 
 type Checked = std::io::Result<()>;
 
@@ -43,7 +44,8 @@ pub fn unlock(owner: HWND, archives: &Arc<Archives>, archive: &Path, locked: Loc
     let trying: RefCell<Option<Receiver<Checked>>> = RefCell::new(None);
     let done = Cell::new(false);
     let build = |dialog: HWND| {
-        build(dialog, archive);
+        let name = archive.file_name().unwrap_or_default().to_string_lossy();
+        build(dialog, &name, "&Password of this archive:", LONGEST);
         if locked.wrong {
             say(dialog, WRONG);
         }
@@ -75,14 +77,7 @@ pub fn unlock(owner: HWND, archives: &Arc<Archives>, archive: &Path, locked: Loc
         false
     };
     let on = |dialog: HWND, event: Event| match event {
-        Event::Command(ID_SHOW) => {
-            let shown = checked(item(dialog, ID_SHOW));
-            let dot = if shown { 0 } else { DOT };
-            let edit = item(dialog, ID_PASSWORD);
-            // SAFETY: plain values for a live child.
-            unsafe { SendMessageW(edit, EM_SETPASSWORDCHAR, Some(WPARAM(dot)), None) };
-            select(dialog);
-        }
+        Event::Command(ID_SHOW) => show_or_hide(dialog),
         Event::Tick => {
             let result = match trying.borrow().as_ref().map(Receiver::try_recv) {
                 None | Some(Err(TryRecvError::Empty)) => return,
@@ -119,23 +114,67 @@ pub fn unlock(owner: HWND, archives: &Arc<Archives>, archive: &Path, locked: Loc
         build: &build,
         on: &on,
         ready: &ready,
+        leave: &|_| true,
     };
     dialogs::run(owner, (256, 92), &dialog) && done.get()
 }
 
+/// Asks for something secret that `question` names. `None` after Cancel. Runs
+/// a modal loop: hold no borrows.
+pub fn ask(owner: HWND, server: &str, question: &str, wrong: bool) -> Option<String> {
+    let typed = RefCell::new(String::new());
+    let build = |dialog: HWND| {
+        build(dialog, server, question, LONGEST_FOR_SERVER);
+        if wrong {
+            say(dialog, WRONG);
+        }
+    };
+    let ready = |dialog: HWND| {
+        typed.replace(get_text(item(dialog, ID_PASSWORD)));
+        true
+    };
+    let on = |dialog: HWND, event: Event| {
+        if let Event::Command(ID_SHOW) = event {
+            show_or_hide(dialog);
+        }
+    };
+    let dialog = Dialog {
+        title: "Sign in",
+        build: &build,
+        on: &on,
+        ready: &ready,
+        leave: &|_| true,
+    };
+    dialogs::run(owner, (256, 92), &dialog).then(|| typed.take())
+}
+
+fn show_or_hide(dialog: HWND) {
+    let shown = checked(item(dialog, ID_SHOW));
+    let dot = if shown { 0 } else { DOT };
+    let edit = item(dialog, ID_PASSWORD);
+    // SAFETY: plain values for a live child.
+    unsafe { SendMessageW(edit, EM_SETPASSWORDCHAR, Some(WPARAM(dot)), None) };
+    select(dialog);
+}
+
 const WRONG: &str = "This password is wrong. Please try again.";
 
-fn build(dialog: HWND, archive: &Path) {
-    let name = archive.file_name().unwrap_or_default().to_string_lossy();
+fn build(dialog: HWND, name: &str, label: &str, longest: usize) {
     let plain = SS_NOPREFIX | SS_ENDELLIPSIS;
-    child(dialog, WC_STATICW, &name, plain, 0, [7, 7, 242, 9]);
-    let label = "&Password of this archive:";
-    child(dialog, WC_STATICW, label, 0, 0, [7, 21, 242, 9]);
+    child(dialog, WC_STATICW, name, plain, 0, [7, 7, 242, 9]);
+    child(
+        dialog,
+        WC_STATICW,
+        label,
+        SS_ENDELLIPSIS,
+        0,
+        [7, 21, 242, 9],
+    );
     let tab = WS_TABSTOP.0;
     let style = tab | (ES_AUTOHSCROLL | ES_PASSWORD) as u32;
     let place = [7, 32, 242, 14];
     child(dialog, WC_EDITW, "", style, ID_PASSWORD, place);
-    let limit = Some(WPARAM(LONGEST));
+    let limit = Some(WPARAM(longest));
     // SAFETY: plain values for a live child.
     unsafe {
         let edit = item(dialog, ID_PASSWORD);

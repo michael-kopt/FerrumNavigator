@@ -85,7 +85,7 @@ Check 'the files are free' $ok 'refused'; Wait
 Goto 'aplain'; Chord @(0x11) 0x51; [void](WaitFor { (Info 1 (Quick)) -like 'PNG*×*' })
 $b = Grab (Quick) 'quick'; Check 'the quick view shows a picture' ((Info 1 (Quick)) -eq 'PNG · 1,600 × 1,200' -and (Share $b Red) -gt 10 -and (Share $b Blue) -gt 10) "$(Info 1 (Quick)) red $(Share $b Red)"
 Check 'the panel keeps the focus' ([W]::Focus($main) -eq $listL) "focus=$([W]::Focus($main))"
-Key @(0x28); [void](WaitFor { (Info 1 (Quick)) -like 'JPEG*' }); Check 'it follows to the next' ((Info 1 (Quick)) -eq 'JPEG · 1,200 × 1,600') (Info 1 (Quick))
+Key @(0x28); [void](WaitFor { (Info 1 (Quick)) -like 'JPEG*×*' }); Check 'it follows to the next' ((Info 1 (Quick)) -eq 'JPEG · 1,200 × 1,600') (Info 1 (Quick))
 Key @(0x28); [void](WaitFor { (Info 1 (Quick)) -like 'Hex*' }); (Grab (Quick) 'quick-broken').Dispose(); Check 'a broken one in hex' ((Info 1 (Quick)) -like 'Hex*') (Info 1 (Quick))
 Goto 'ftext'; [void](WaitFor { (Info 1 (Quick)) -like 'Text*' }); Check 'text as before' ((Info 1 (Quick)) -like 'Text*' -and (Info 0 (Quick)) -match '^10 bytes') "$(Info 0 (Quick)) $(Info 1 (Quick))"
 Goto 'gpack'; Key @(0x0D); Wait; Key @(0x24, 0x28); [void](WaitFor { (Info 1 (Quick)) -like 'PNG*×*' }); Check 'a picture in an archive' ((Info 1 (Quick)) -eq 'PNG · 1,600 × 1,200') (Info 1 (Quick))

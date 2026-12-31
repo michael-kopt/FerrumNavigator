@@ -1128,6 +1128,7 @@ mod tests {
                 unpack: Unpack::No,
                 into: Some(archive),
                 only: None,
+                new_names: false,
             };
             let planner = Planner {
                 enumerator: &self.ops(|_, _| Ok(())),
@@ -1149,6 +1150,7 @@ mod tests {
                 unpack: Unpack::No,
                 into: Some(self.at(archive)),
                 only: None,
+                new_names: false,
             };
             let planner = Planner {
                 enumerator: &self.ops(|_, _| Ok(())),

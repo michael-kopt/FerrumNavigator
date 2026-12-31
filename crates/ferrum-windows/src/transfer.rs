@@ -27,7 +27,9 @@ use std::time::{Duration, Instant};
 
 use ferrum_core::archive;
 use ferrum_core::archive::{Archives, Extracting, Format};
-use ferrum_core::job::{Answer, Failure, FileOps, Job, Keep, Options, Report, Verify};
+use ferrum_core::device;
+use ferrum_core::device::Shown;
+use ferrum_core::job::{Answer, Failure, FileOps, Job, Keep, Options, Progress, Report, Verify};
 use ferrum_core::journal::{self, Interrupted, Record};
 use ferrum_core::mask::Mask;
 use ferrum_core::pack::{self, Packing};
@@ -143,6 +145,7 @@ const ID_LIST: u16 = 104;
 const ID_PATHS: u16 = 108;
 const ID_OWN_FOLDER: u16 = 109;
 const ID_USE_PATHS: u16 = 114;
+const ID_NEW_NAMES: u16 = 149;
 const ID_OVERWRITE: u16 = 110;
 const ID_OLDER: u16 = 111;
 const ID_SKIP: u16 = 112;
@@ -275,7 +278,7 @@ impl Unpacking {
         });
         Some(format!(
             "This unpacks {size} in {count} to\n{}{room}\n\nGo on?",
-            target.display()
+            target.shown()
         ))
     }
 }
@@ -406,6 +409,8 @@ struct Transfer {
     share: Cell<f64>,
     /// The review offers to keep paths.
     same_names: Cell<bool>,
+    /// Whether names from a server cannot be used here.
+    odd_names: Cell<bool>,
     mailbox: Arc<Mutex<Option<Mail>>>,
     cancel: Arc<AtomicBool>,
     /// When the work began that may show progress.
@@ -484,7 +489,7 @@ pub fn temporary_question(job: &Interrupted) -> String {
     }
     let mut text = "\n\nDelete the unfinished copy it left?".to_owned();
     for path in &job.temporary {
-        text.push_str(&format!("\n{}", path.display()));
+        text.push_str(&format!("\n{}", path.shown()));
     }
     text
 }
@@ -578,7 +583,7 @@ pub fn synchronize(main: HWND, owner: HWND, separator: &str, plan: sync_plan::Pl
         }
         let mut lines = String::new();
         for (path, why) in ready.left_out.iter().take(refusals_shown()) {
-            lines.push_str(&format!("\n{}: {why}", path.display()));
+            lines.push_str(&format!("\n{}: {why}", path.shown()));
         }
         if ready.left_out.len() > refusals_shown() {
             let more = ready.left_out.len() - refusals_shown();
@@ -621,6 +626,25 @@ pub fn running() -> bool {
     })
     .into_iter()
     .any(|busy| busy)
+}
+
+/// Those that take something from, or bring something to, what `there` says.
+pub fn using(there: &dyn Fn(&Path) -> bool) -> Vec<usize> {
+    each(|t| {
+        let busy = !matches!(&*t.phase.borrow(), Phase::Ask | Phase::Report);
+        let used = there(&t.sources.folder) || there(&t.target.borrow());
+        (busy && used).then_some(t.hwnd.0 as usize)
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Stops these.
+pub fn stop(ids: &[usize]) {
+    let these = |t: &Transfer| ids.contains(&(t.hwnd.0 as usize));
+    each(|t| these(t).then(|| t.drop_waiting()));
+    each(|t| these(t).then(|| t.stop()));
 }
 
 /// Stops every job. They end soon after, and say so to the main window.
@@ -811,6 +835,7 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
             (ID_SKIP, WC_BUTTONW, w!("&Skip"), tab),
             (ID_BOTH, WC_BUTTONW, w!("&Keep both"), tab),
             (ID_USE_PATHS, WC_BUTTONW, w!("Keep &folders"), tab),
+            (ID_NEW_NAMES, WC_BUTTONW, w!("Change &names"), tab),
             (ID_DETAIL, WC_STATICW, w!(""), SS_CENTER | SS_NOPREFIX),
             (ID_FROM, WC_STATICW, w!(""), path),
             (ID_TO, WC_STATICW, w!(""), path),
@@ -949,6 +974,7 @@ fn create<'a>(main: HWND, owner: HWND, separator: &str, sources: Sources) -> Res
         brief: Cell::new(false),
         share: Cell::new(0.0),
         same_names: Cell::new(false),
+        odd_names: Cell::new(false),
         mailbox: Arc::default(),
         cancel: Arc::default(),
         since: Cell::new(Instant::now()),
@@ -1083,10 +1109,48 @@ fn describe(kind: NodeKind, stamp: plan::Stamp) -> String {
     }
 }
 
+/// Whether nothing goes on because the server is gone for the moment.
+fn waits_for_server(progress: &Progress) -> bool {
+    crate::ssh::is_waiting(&progress.current) || crate::ssh::is_waiting(&progress.target)
+}
+
+/// How long the window waits for a server to tell what a typed path is.
+const SERVER_ANSWER: Duration = Duration::from_secs(5);
+
+/// Reads a typed destination. One on a server is looked up only where that
+/// matters, and from another thread, as it may have to sign in again and ask
+/// for something. Planning checks the rest.
+fn find_destination(
+    base: &Path,
+    folder: &Path,
+    names: &[OsString],
+    typed: &str,
+) -> std::result::Result<Destination, String> {
+    let path = ferrum_core::location::resolve_input(Some(base), typed);
+    let Some(server) = path.filter(|path| device::is_server(path)) else {
+        return plan::destination_from(base, folder, names, typed);
+    };
+    let is_folder = typed.trim().trim_matches('"').trim().ends_with(['\\', '/']);
+    if is_folder || names.len() != 1 {
+        return Ok(Destination::Folder(server));
+    }
+    let (base, folder) = (base.to_path_buf(), folder.to_path_buf());
+    let (names, typed) = (names.to_vec(), typed.to_owned());
+    let found = crate::probe::within(SERVER_ANSWER, move || {
+        plan::destination_from(&base, &folder, &names, &typed)
+    });
+    found.unwrap_or_else(|| {
+        let name = device::name_of(&server).unwrap_or_default();
+        Err(format!(
+            "{name} does not answer yet. Try again in a moment."
+        ))
+    })
+}
+
 fn refusals(refused: &[Refusal]) -> String {
     let mut text = String::new();
     for refusal in refused.iter().take(refusals_shown()) {
-        text.push_str(&format!("\n{}: {}", refusal.path.display(), refusal.reason));
+        text.push_str(&format!("\n{}: {}", refusal.path.shown(), refusal.reason));
     }
     if refused.len() > refusals_shown() {
         text.push_str(&format!("\nand {} more", refused.len() - refusals_shown()));
@@ -1195,7 +1259,8 @@ impl Transfer {
             }
             (Page::Review, ID_OLDER) => self.choose(Choice::OverwriteOlder, false),
             (Page::Review, ID_SKIP) => self.choose(Choice::Skip, false),
-            (Page::Review, ID_USE_PATHS) => self.use_paths(),
+            (Page::Review, ID_USE_PATHS) => self.plan_again(|request| request.keep_paths = true),
+            (Page::Review, ID_NEW_NAMES) => self.plan_again(|request| request.new_names = true),
             (Page::Review, ID_BOTH) => self.choose(Choice::KeepBoth, false),
             // Enter: Retry is the default.
             (Page::Question, ID_RETRY | ID_OK) => self.answer(Answer::Retry),
@@ -1271,10 +1336,9 @@ impl Transfer {
         };
         let base = self.sources.base();
         let (folder, names) = (&self.sources.folder, &self.sources.names);
-        let to = self.archive_target(&base, &typed).unwrap_or_else(|| {
-            let to = plan::destination_from(&base, folder, names, &typed)?;
-            Ok((to, None))
-        });
+        let to = self
+            .archive_target(&base, &typed)
+            .unwrap_or_else(|| Ok((find_destination(&base, folder, names, &typed)?, None)));
         match to {
             Ok((to, into)) => {
                 let verify = if self.checked(ID_VERIFY) {
@@ -1382,7 +1446,7 @@ impl Transfer {
                 return Some(Err(format!(
                     "{} is there already. Files can only be added to ZIP and RAR archives. \
                      Choose another name, or delete it first.",
-                    path.display()
+                    path.shown()
                 )));
             }
             return Some(Ok((Destination::Folder(path.clone()), Some(path))));
@@ -1416,7 +1480,7 @@ impl Transfer {
             let is_folder = match there {
                 _ if folder => true,
                 Some(Ok(Some(entry))) => entry.is_dir(),
-                Some(Err(error)) => return Err(format!("{}: {error}", found.display())),
+                Some(Err(error)) => return Err(format!("{}: {error}", found.shown())),
                 _ => false,
             };
             let to = if is_folder {
@@ -1643,7 +1707,7 @@ impl Transfer {
                 }
                 Err(error) => self.warn(&format!(
                     "Nothing goes to {}:\n{}",
-                    folder.display(),
+                    folder.shown(),
                     error.message()
                 )),
             }
@@ -1714,15 +1778,16 @@ impl Transfer {
             },
             into,
             only: None,
+            new_names: false,
         }
     }
 
-    /// Plans again so that files with the same name do not collide.
-    fn use_paths(&self) {
+    /// Plans again, so that fewer items are left out.
+    fn plan_again(&self, change: impl FnOnce(&mut Request)) {
         let Some(mut request) = self.request.take() else {
             return;
         };
-        request.keep_paths = true;
+        change(&mut request);
         self.plan(request);
     }
 
@@ -1822,7 +1887,8 @@ impl Transfer {
                         && matches!(r.destination, Destination::Folder(_))
                 }),
         );
-        if plan.is_empty() {
+        self.odd_names.set(plan.has_odd_names());
+        if plan.is_empty() && !self.odd_names.get() {
             let typed = self
                 .request
                 .borrow()
@@ -1847,6 +1913,13 @@ impl Transfer {
                      \"Keep folders\" copies them with their folders instead.",
                 );
             }
+            if self.odd_names.get() {
+                text.push_str(
+                    "\n\nWindows cannot have some of these names, or not beside others here. \
+                     \"Change names\" copies the files with similar ones; on the server they stay \
+                     as they are.",
+                );
+            }
         }
         if !conflicts.is_empty() {
             if !text.is_empty() {
@@ -1861,12 +1934,13 @@ impl Transfer {
             text.push_str(&format!(
                 "{count} {items} already in {}\nDecide for the selected rows, or for all when \
                  none is selected.",
-                plan.target().display()
+                plan.target().shown()
             ));
         }
         set_text(self.control(ID_LABEL), &text);
         let count = conflicts.len();
         let overwrite = conflicts.iter().any(Conflict::can_overwrite);
+        let ready = count == 0 && !plan.is_empty();
         *self.phase.borrow_mut() = Phase::Review(Review {
             plan,
             choices: vec![None; count],
@@ -1876,7 +1950,7 @@ impl Transfer {
         for id in [ID_OVERWRITE, ID_OVERWRITE_ALL, ID_OLDER] {
             enable(self.control(id), overwrite);
         }
-        enable(self.control(ID_OK), count == 0);
+        enable(self.control(ID_OK), ready);
         self.set_modal(!self.apart.get());
         self.show(Page::Review);
     }
@@ -2041,7 +2115,7 @@ impl Transfer {
         let path = failure.source.as_ref().unwrap_or(&failure.target);
         set_text(
             self.control(ID_LABEL),
-            &format!("{}\n\n{}", path.display(), failure.error),
+            &format!("{}\n\n{}", path.shown(), failure.error),
         );
         self.guard.set(None);
         // SAFETY: reads which window has the input.
@@ -2172,7 +2246,7 @@ impl Transfer {
             return;
         };
         let mut meter = self.meter.borrow_mut();
-        if job.paused() {
+        if job.paused() || waits_for_server(&job.progress()) {
             return meter.restart();
         }
         let (progress, totals) = (job.progress(), job.totals());
@@ -2208,8 +2282,17 @@ impl Transfer {
         let _ = unsafe { InvalidateRect(Some(self.control(ID_BAR)), None, false) };
         let separator = &self.separator;
         let (mut headline, mut rate) = (self.verb().to_owned(), String::new());
+        let ends = [&progress.current, &progress.target];
+        if ends.iter().all(|path| device::is_server(path)) {
+            headline.push_str(match crate::ssh::goes_through_here(ends[0], ends[1]) {
+                true => " through this computer",
+                false => " on the server",
+            });
+        }
         if paused {
             headline.push_str(": paused");
+        } else if waits_for_server(&progress) {
+            headline.push_str(": connection lost, trying again...");
         } else if totals.bytes > 0
             && let Some(speed) = self.speed_text()
         {
@@ -2236,7 +2319,7 @@ impl Transfer {
         };
         let place = |what: &str, path: &Path| match path.as_os_str().is_empty() {
             true => String::new(),
-            false => format!("{what}: {}", path.display()),
+            false => format!("{what}: {}", path.shown()),
         };
         for (id, text) in [
             (ID_SHARE, share),
@@ -2315,6 +2398,8 @@ impl Transfer {
                 let mut state = format!("{} %", self.percent());
                 if paused {
                     state.push_str(", paused");
+                } else if waits_for_server(&job.progress()) {
+                    state.push_str(", connection lost");
                 } else if job.totals().bytes > 0
                     && let Some(speed) = self.speed_text()
                 {
@@ -2336,8 +2421,8 @@ impl Transfer {
         Some(Line {
             id: self.hwnd.0 as usize,
             verb: self.verb(),
-            from: from.display().to_string(),
-            to: self.target.borrow().display().to_string(),
+            from: from.shown(),
+            to: self.target.borrow().shown(),
             percent: self.percent(),
             background: self.background.get(),
             waiting: matches!(*self.phase.borrow(), Phase::Waiting),
@@ -2449,12 +2534,13 @@ impl Transfer {
         let target = self.control(ID_TARGET);
         let typed = crate::panel_view::window_text(target);
         let mut path = typed.trim().trim_matches('"').trim().to_owned();
+        let slash = if path.contains("://") { '/' } else { '\\' };
         if !path.is_empty() && !path.ends_with(['\\', '/']) {
-            path.push('\\');
+            path.push(slash);
         }
         let start = path.encode_utf16().count();
         path.push_str(NAME);
-        path.push('\\');
+        path.push(slash);
         set_text(target, &path);
         focus(target);
         let end = start + NAME.len();
@@ -2676,7 +2762,7 @@ impl Transfer {
                 .target
                 .strip_prefix(review.plan.target())
                 .unwrap_or(&conflict.target)
-                .display()
+                .shown()
                 .to_string(),
             1 => describe(conflict.incoming.0, conflict.incoming.1),
             2 => describe(conflict.existing.0, conflict.existing.1),
@@ -2811,8 +2897,12 @@ impl Transfer {
             y += gap;
         }
         let buttons: &[u16] = match page {
-            Page::Review if self.same_names.get() => &[ID_CANCEL, ID_OK, ID_USE_PATHS],
-            Page::Review => &[ID_CANCEL, ID_OK],
+            Page::Review => match (self.same_names.get(), self.odd_names.get()) {
+                (true, true) => &[ID_CANCEL, ID_OK, ID_USE_PATHS, ID_NEW_NAMES],
+                (true, false) => &[ID_CANCEL, ID_OK, ID_USE_PATHS],
+                (false, true) => &[ID_CANCEL, ID_OK, ID_NEW_NAMES],
+                (false, false) => &[ID_CANCEL, ID_OK],
+            },
             Page::Question => &[ID_CANCEL, ID_PASS_ALL, ID_PASS, ID_RETRY],
             Page::Progress => &[ID_BACKGROUND, ID_CANCEL, ID_PAUSE],
             Page::Report => &[ID_OK],
@@ -3044,7 +3134,7 @@ pub fn suggestion(sources: &Sources, other: Option<&Path>) -> String {
     match (other, &sources.names[..]) {
         (Some(other), _) if !same(other) => into_folder(other),
         _ if sources.unpacking.is_some() => into_folder(&sources.base()),
-        (_, [name]) => sources.folder.join(name).display().to_string(),
+        (_, [name]) => sources.folder.join(name).shown(),
         _ => into_folder(&sources.folder),
     }
 }
@@ -3073,7 +3163,7 @@ pub fn archive_name(folder: &Path, names: &[OsString]) -> String {
 
 /// The path with a trailing separator, which means "into this folder".
 pub fn into_folder(folder: &Path) -> String {
-    folder.join("").display().to_string()
+    folder.join("").shown()
 }
 
 #[cfg(test)]

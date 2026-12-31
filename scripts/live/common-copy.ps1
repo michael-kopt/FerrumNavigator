@@ -37,7 +37,8 @@ function Shown([int]$id) {
 function Closed { WaitFor { (Win) -eq [IntPtr]::Zero } }
 function Click([int]$id) { [W]::PostMessage((C $id), 0x00F5, 0, 0) | Out-Null; Start-Sleep -Milliseconds 150 }
 function Goto($name) { for ($i = 0; $i -lt 10; $i++) { Key @(0x24); Char $name; Start-Sleep -Milliseconds 120; if ([F]::Item($listL, (Focused), 0) -like "$name*") { return } } }
-function Read-Text($p) { if (Test-Path -LiteralPath $p) { [IO.File]::ReadAllText($p) } }
+# Whatever writes the file may still have it open: then there is no text yet.
+function Read-Text($p) { if (Test-Path -LiteralPath $p) { try { [IO.File]::ReadAllText($p) } catch [IO.IOException] { } } }
 function Temps { @(Get-ChildItem $fx -Recurse -Force -Filter '~fn-*').Count }
 function Open([string]$name, [int]$key) { Goto $name; Chord @() $key; [void](WaitFor { Shown 101 }) }
 function Dialog { $sw = [Diagnostics.Stopwatch]::StartNew()

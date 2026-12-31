@@ -150,3 +150,24 @@ pub fn ask_save_as(owner: HWND, path: &Path) -> Option<PathBuf> {
         show(&dialog, owner).ok()
     }
 }
+
+/// The file of a private key, starting in the user's `.ssh` folder. `None`
+/// when the user cancels, as above.
+pub fn ask_key(owner: HWND) -> Option<PathBuf> {
+    // SAFETY: as above.
+    unsafe {
+        let dialog: IFileDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM;
+        dialog.SetOptions(options).ok()?;
+        dialog.SetTitle(w!("Private key")).ok()?;
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let folder = HSTRING::from(Path::new(&home).join(".ssh").as_os_str());
+            let folder: Result<IShellItem> = SHCreateItemFromParsingName(&folder, None);
+            if let Ok(folder) = folder {
+                dialog.SetFolder(&folder).ok()?;
+            }
+        }
+        show(&dialog, owner).ok()
+    }
+}

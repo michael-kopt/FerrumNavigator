@@ -23,6 +23,7 @@ use ferrum_core::archive::{Archives, Extracting, Format};
 use ferrum_core::branch::{self, Contents};
 use ferrum_core::compare::{self, Comparison, Listed};
 use ferrum_core::device;
+use ferrum_core::device::Shown as _;
 use ferrum_core::edit;
 use ferrum_core::fileops::{self, NewFolder};
 use ferrum_core::journal::Interrupted;
@@ -34,6 +35,7 @@ use ferrum_core::plan::{self, Destination, Operation};
 use ferrum_core::rar::Locked;
 use ferrum_core::rename::{self, Preset, Typed};
 use ferrum_core::rename_job::{self, Renamed, Work};
+use ferrum_core::servers::{self, Server};
 use ferrum_core::settings::{
     CopySettings, ExtensionColor, Icons, Loaded, PanelSettings, SavedTab, Settings, SettingsFile,
     TabFile, ThemeChoice, WindowPlacement, editor_command, parse_font,
@@ -82,10 +84,10 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect,
-    GetCursorPos, GetMenu, GetMessageTime, GetMessageW, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, HTCLIENT, IDC_ARROW, IDC_SIZEWE, IsChild, IsIconic, IsZoomed, KillTimer,
-    LoadCursorW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
+    GetCursorPos, GetLastActivePopup, GetMenu, GetMessageTime, GetMessageW, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, HTCLIENT, IDC_ARROW, IDC_SIZEWE, IsChild, IsIconic,
+    IsZoomed, KillTimer, LoadCursorW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, STN_CLICKED, SW_RESTORE,
     SW_SHOW, SW_SHOWDEFAULT, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetMenu,
@@ -105,11 +107,17 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 use crate::background;
 use crate::chrome::{self, FunctionStrip, MenuCommand, PopupItem};
 use crate::clipboard;
+use crate::command_window;
+use crate::connected;
+use crate::containers;
+use crate::containers_window;
 use crate::copy_ops::WindowsOps;
 use crate::dark;
+use crate::dav;
 use crate::dialogs::{self, Weight};
 use crate::drives::{self, Space, WM_APP_SPACE};
 use crate::drop_target::{self, Dropped};
+use crate::edited;
 use crate::editor;
 use crate::file_dialog;
 use crate::find;
@@ -122,10 +130,13 @@ use crate::multi_rename;
 use crate::new_folder;
 use crate::panel_view::{NameLook, Palette, PanelView, Theme, WAIT_TIMER, column_sort_key};
 use crate::probe;
+use crate::properties;
+use crate::servers_window;
 use crate::settings_window::{self, Place};
 use crate::shell;
 use crate::shell_items;
 use crate::shell_ops::{self, DeleteMode, Outcome, Watch};
+use crate::ssh;
 use crate::sync_window;
 use crate::transfer::{self, Finished, IntoArchive, Sources, Unpacking as FromArchive};
 use crate::update_check::{self, Checked, WM_APP_UPDATE};
@@ -177,6 +188,9 @@ pub fn run() -> Result<u8> {
     // balanced by OleUninitialize below.
     let ole = unsafe { OleInitialize(None) };
     crate::portable::register();
+    ssh::register();
+    dav::register();
+    containers::register();
     lent::sweep();
     if let Some(folder) = drives::linked_folder() {
         device::keep(folder);
@@ -197,6 +211,7 @@ pub fn run() -> Result<u8> {
         // SAFETY: stores a pointer that stays valid until after the message
         // loop; WM_NCDESTROY clears it before the box is freed below.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize) };
+        ssh::set_window(hwnd);
         // SAFETY: `app` was just created from a live Box.
         unsafe { (*app).start(loaded, command_line_locations()) };
         let outcome = message_loop();
@@ -270,7 +285,8 @@ fn restored_tabs(saved: &[SavedTab]) -> Vec<(TabState, TabTag)> {
         .iter()
         .filter_map(|tab| {
             let state = TabState {
-                location: Some(existing_location(&tab.location)?),
+                // Nobody is root without having asked for it.
+                location: Some(existing_location(&device::as_root(&tab.location, false))?),
                 sort: tab.sort,
                 ..TabState::default()
             };
@@ -338,6 +354,12 @@ fn post_quick(main: usize, cancel: Arc<AtomicBool>, loaded: Opened) {
 /// The devices in the menu of drives, whose items are their letters.
 const DEVICE_ITEMS: usize = 0x1000;
 
+/// lParam is a `Box<Connected>`.
+const WM_APP_CONNECTED: u32 = WM_APP + 13;
+
+/// The panel, the server, and the folder to start in or what went wrong.
+type Connected = (Side, String, std::io::Result<PathBuf>);
+
 /// A file on a device, for the viewer.
 fn read_from_device(path: &Path, cancel: &AtomicBool) -> std::io::Result<Subject> {
     let most = tuning::numbers().archive_view_mb * 1024 * 1024;
@@ -348,8 +370,12 @@ fn read_from_device(path: &Path, cancel: &AtomicBool) -> std::io::Result<Subject
 
 /// How a list of names gives an item: folders end in a backslash.
 fn listed(entry: &Entry, path: &Path) -> String {
-    let end = if entry.is_dir() { "\\" } else { "" };
-    format!("{}{end}", path.display())
+    let end = match entry.is_dir() {
+        true if device::is_server(path) => "/",
+        true => "\\",
+        false => "",
+    };
+    format!("{}{end}", path.shown())
 }
 
 fn open_tab_at(path: PathBuf) -> (TabState, TabTag) {
@@ -474,6 +500,10 @@ struct App {
     tab_dragged: Cell<Option<usize>>,
     /// The space of each panel's drive.
     space: RefCell<[DriveSpace; 2]>,
+    /// The last folder shown on each server, by its address.
+    server_places: RefCell<HashMap<String, PathBuf>>,
+    /// Servers to leave when what uses them has stopped, and since when.
+    leaving: RefCell<Option<(Vec<PathBuf>, Instant)>>,
     /// Exit as soon as the stopped jobs have ended.
     closing: Cell<bool>,
     /// The last mask used for marking, offered again next time.
@@ -500,6 +530,9 @@ const RENAME_TIMER: usize = 0xF402;
 /// Of the main window.
 const TRANSFER_TIMER: usize = 0xF403;
 const QUICK_TIMER: usize = 0xF404;
+const LEAVE_TIMER: usize = 0xF406;
+/// So long a stopped copy may take to tidy up before its server is left.
+const LEAVE_WAIT: Duration = Duration::from_secs(10);
 /// Clicks further apart than this are not one gesture.
 const SLOW_CLICK: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -510,6 +543,7 @@ type Clicked = ((Side, usize, OsString), Instant);
 #[derive(Debug, Default)]
 struct DriveSpace {
     root: String,
+    folder: PathBuf,
     text: String,
     /// An answer is on its way, and whether to ask again after it.
     asked: bool,
@@ -541,6 +575,8 @@ enum Member {
     Edit(Vec<u8>, Option<edit::bytes::Stamp>),
     /// A copy for another program.
     Open(PathBuf),
+    /// One that goes back when it was changed.
+    Outside(edited::Fetched),
 }
 
 /// Preferences from the settings file that are not part of the session.
@@ -575,6 +611,8 @@ struct Prefs {
     sync_masks: Vec<String>,
     new_folders: Vec<String>,
     copy: CopySettings,
+    servers: Vec<Server>,
+    certificates: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -664,6 +702,8 @@ impl App {
             tab_chosen: Cell::default(),
             tab_dragged: Cell::default(),
             space: RefCell::default(),
+            server_places: RefCell::default(),
+            leaving: RefCell::default(),
             right_press: Cell::new(None),
             clicked: RefCell::new(None),
             renaming: RefCell::new(None),
@@ -721,6 +761,9 @@ impl App {
     /// window placement), with command-line locations replacing the active
     /// tabs, and shows the window.
     fn start(&self, loaded: Loaded, args: [Option<PathBuf>; 2]) {
+        ssh::set_own(&loaded.settings.servers);
+        dav::set_trusted(&loaded.settings.certificates);
+        edited::find_lost(self.hwnd);
         for side in [Side::Left, Side::Right] {
             let main = self.hwnd;
             let folder_at = move |at| {
@@ -811,7 +854,7 @@ impl App {
                 format!(
                     "The settings file was damaged and has been set aside as\n{}\n\n\
                      The last good settings were restored where possible.",
-                    aside.display()
+                    aside.shown()
                 ),
             );
         }
@@ -856,6 +899,8 @@ impl App {
             rename_typed: prefs.rename_typed,
             sync_masks: prefs.sync_masks,
             new_folders: prefs.new_folders,
+            servers: prefs.servers,
+            certificates: prefs.certificates,
             copy: prefs.copy,
             ..Settings::default()
         };
@@ -897,7 +942,7 @@ impl App {
             eprintln!(
                 "{}: could not save settings to {}: {error}",
                 ferrum_core::APP_NAME,
-                self.settings.borrow().path().display()
+                self.settings.borrow().path().shown()
             );
         }
     }
@@ -959,6 +1004,11 @@ impl App {
     /// Shows a panel's drive, and asks it anew how much is free.
     fn show_space(&self, side: Side, location: Option<&Path>) {
         let root = location.and_then(drives::root_of).unwrap_or_default();
+        let folder = location.unwrap_or(Path::new("")).to_path_buf();
+        if device::is_server(&folder) {
+            let mut places = self.server_places.borrow_mut();
+            places.insert(root.to_lowercase(), folder.clone());
+        }
         let Ok(mut space) = self.space.try_borrow_mut() else {
             return;
         };
@@ -970,10 +1020,11 @@ impl App {
             };
             self.view(side).set_drive(&root, "");
         }
+        space.folder.clone_from(&folder);
         if space.asked {
             space.again = true;
         } else if !root.is_empty() {
-            space.asked = drives::ask_space(self.hwnd, side, root);
+            space.asked = drives::ask_space(self.hwnd, side, root, folder);
         }
     }
 
@@ -985,12 +1036,13 @@ impl App {
             return;
         }
         space.asked = false;
-        if space.text != told.text {
+        let current = space.folder == told.folder;
+        if current && space.text != told.text {
             self.view(told.side).set_drive(&told.root, &told.text);
             space.text = told.text;
         }
-        if std::mem::take(&mut space.again) {
-            space.asked = drives::ask_space(self.hwnd, told.side, told.root);
+        if std::mem::take(&mut space.again) || !current {
+            space.asked = drives::ask_space(self.hwnd, told.side, told.root, space.folder.clone());
         }
     }
 
@@ -1144,7 +1196,7 @@ impl App {
             .enumerate()
             .map(|(index, label)| {
                 let folder = nav.tab_location(side, index);
-                let folder = folder.map(|p| p.display().to_string()).unwrap_or_default();
+                let folder = folder.map(|p| p.shown()).unwrap_or_default();
                 PopupItem {
                     // Ampersands would turn into mnemonics.
                     text: format!("{label}\t{folder}").replace('&', "&&"),
@@ -1400,6 +1452,10 @@ impl App {
             return;
         };
         let point = at.map_or_else(|| self.view(side).menu_point(row), |(point, _)| point);
+        if device::is_on(&folder) {
+            let clicked = at.and_then(|(_, row)| row);
+            return self.show_file_menu(side, &folder, &names, clicked, point);
+        }
         let shown = shell_items::context_menu(self.hwnd, &folder, &names).and_then(|menu| {
             shell_items::track(self.hwnd, &menu, point, &folder, &self.shell_menu)
         });
@@ -1408,13 +1464,82 @@ impl App {
                 self.hwnd.0 as usize,
                 format!(
                     "The Explorer menu failed for {}:\n{}",
-                    folder.display(),
+                    folder.shown(),
                     error.message()
                 ),
             );
         }
         // SAFETY: moves focus back to a live list of this thread.
         let _ = unsafe { SetFocus(Some(self.view(side).list)) };
+    }
+
+    /// The menu where Explorer's cannot be used. A click on an item that is
+    /// not marked takes the marks off the others: the commands are for the
+    /// marked ones.
+    fn show_file_menu(
+        &self,
+        side: Side,
+        folder: &Path,
+        names: &[OsString],
+        clicked: Option<usize>,
+        point: POINT,
+    ) {
+        self.execute(Command::Activate(side));
+        if let Some(row) = clicked {
+            let marked = self.nav.try_borrow().is_ok_and(|nav| {
+                matches!(
+                    nav.panel(side).row(row),
+                    Some(Row::Entry { marked: true, .. })
+                )
+            });
+            if !marked {
+                self.execute(Command::UnmarkAll);
+            }
+            self.execute(Command::SetCursor(row));
+        }
+        let items = match self.keymap.try_borrow() {
+            Ok(keymap) => chrome::file_menu(
+                &keymap,
+                !names.is_empty(),
+                device::is_server(folder),
+                device::has_permissions(folder),
+            ),
+            Err(_) => return,
+        };
+        // SAFETY: moves focus to a live list of this thread.
+        let _ = unsafe { SetFocus(Some(self.view(side).list)) };
+        let chosen = self.popup(&items, point);
+        match chosen.and_then(|id| chrome::command_for(id as u16)) {
+            Some(MenuCommand::Action(Action::CopyServerPath)) => {
+                self.copy_server_paths(side, folder, names);
+            }
+            Some(command) => self.on_menu_command(command),
+            None => {}
+        }
+    }
+
+    /// Puts the paths as the server has them on the clipboard; without `names`
+    /// that of the folder.
+    fn copy_server_paths(&self, side: Side, folder: &Path, names: &[OsString]) {
+        let there = |path: &Path| {
+            let path = ferrum_core::servers::remote_path(path);
+            String::from_utf8_lossy(&path).into_owned()
+        };
+        let paths: Vec<String> = match names {
+            [] => vec![there(folder)],
+            names => names.iter().map(|name| there(&folder.join(name))).collect(),
+        };
+        let message = match clipboard::set_text(self.hwnd, &paths.join("\r\n")) {
+            Ok(()) if paths.len() == 1 => format!("On the clipboard: {}", paths[0]),
+            Ok(()) => {
+                let digits = text::group_digits(paths.len() as u64, &self.separator);
+                format!("{digits} paths are on the clipboard.")
+            }
+            Err(error) => {
+                return self.warn(&format!("Cannot use the clipboard:\n{}", error.message()));
+            }
+        };
+        self.view(side).show_message(&message);
     }
 
     /// The right button went down: a short click marks the item, holding the
@@ -1567,11 +1692,7 @@ impl App {
         if let Err(error) = shell_items::drag(self.hwnd, &folder, &names) {
             post_error(
                 self.hwnd.0 as usize,
-                format!(
-                    "Cannot drag from {}:\n{}",
-                    folder.display(),
-                    error.message()
-                ),
+                format!("Cannot drag from {}:\n{}", folder.shown(), error.message()),
             );
         }
         true
@@ -1623,6 +1744,11 @@ impl App {
         self.nav
             .try_borrow()
             .is_ok_and(|nav| nav.panel(side).on_device())
+    }
+
+    fn on_server(&self, side: Side) -> bool {
+        let nav = self.nav.try_borrow();
+        nav.is_ok_and(|nav| nav.panel(side).location().is_some_and(device::is_server))
     }
 
     fn needs_reading(&self, side: Side) -> bool {
@@ -1746,7 +1872,7 @@ impl App {
                 path, in_archive, ..
             } => (path, in_archive),
         };
-        self.view(side).set_title(&format!(" {}", path.display()));
+        self.view(side).set_title(&format!(" {}", path.shown()));
         let archives = self.archives.clone();
         let target = self.hwnd.0 as usize;
         let started = std::thread::Builder::new()
@@ -1910,6 +2036,18 @@ impl App {
     /// Copies a file from a device and opens the copy as Explorer would. Esc
     /// stops; so does another file.
     fn lend(&self, side: Side, path: PathBuf) {
+        self.fetch(side, path, |path, cancel| {
+            lent::lend(path, cancel).map(Member::Open)
+        });
+    }
+
+    /// Gets a copy of a file on a thread, for another program.
+    fn fetch(
+        &self,
+        side: Side,
+        path: PathBuf,
+        copy: impl FnOnce(&Path, &AtomicBool) -> std::io::Result<Member> + Send + 'static,
+    ) {
         self.stop_unpacking();
         let cancel = Arc::new(AtomicBool::new(false));
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -1923,7 +2061,7 @@ impl App {
         let started = std::thread::Builder::new()
             .name("lend".to_owned())
             .spawn(move || {
-                let copy = lent::lend(&path, &cancel).map(Member::Open);
+                let copy = copy(&path, &cancel);
                 let raw = Box::into_raw(Box::new((cancel, path, copy) as Unpacked));
                 // SAFETY: on success the main window takes ownership of the
                 // box; on failure it is reclaimed here.
@@ -1992,6 +2130,10 @@ impl App {
                 let target = self.hwnd.0 as usize;
                 shell::open(copy, move |message| post_error(target, message));
             }
+            Ok(Member::Outside(fetched)) => {
+                let copy = edited::add(self.hwnd, fetched);
+                self.edit_path(&copy);
+            }
             Ok(Member::Edit(bytes, stamp)) => {
                 let archive = path.parent().and_then(|at| self.archives.archive_of(at));
                 let way = match archive {
@@ -2008,7 +2150,7 @@ impl App {
                 }
             }
             Err(error) if edit => self.warn(&editor::cannot_edit(&path, &error.to_string())),
-            Err(error) => self.warn(&format!("Cannot open {}:\n{error}", path.display())),
+            Err(error) => self.warn(&format!("Cannot open {}:\n{error}", path.shown())),
         }
     }
 
@@ -2132,20 +2274,42 @@ impl App {
     /// Whether `action` cannot be done where the panel is; says so.
     fn refused_in_archive(&self, side: Side, action: Action) -> bool {
         use Action as A;
+        if action == A::Permissions {
+            let nav = self.nav.try_borrow();
+            if nav.is_ok_and(|nav| {
+                nav.panel(side)
+                    .location()
+                    .is_some_and(|here| device::has_permissions(here) || !device::is_on(here))
+            }) && !self.in_archive(side)
+            {
+                return false;
+            }
+            self.warn(
+                "Properties are shown for files on this computer, on servers with SSH and in \
+                 containers.",
+            );
+            return true;
+        }
         if self.on_device(side) {
             let what = match action {
-                A::EditExternally => "The editor of this program (F4) opens files on a device.",
+                A::EditExternally if !self.on_server(side) => {
+                    "The editor of this program (F4) opens files on a device."
+                }
                 A::MultiRename => "Files on a device can only be renamed one at a time.",
                 A::Pack | A::Unpack => {
                     "Archives on a device cannot be made or opened. Copy the files to a folder on \
                      this computer first."
                 }
-                A::ContextMenu => "Explorer's menu does not work on a device.",
                 A::FindFiles => {
                     "Searching on a device is not supported. The branch view lists the files of \
                      all folders below this one, and the quick filter finds names in it."
                 }
                 _ => return false,
+            };
+            let what = if self.on_server(side) {
+                what.replace("on a device", "on a server")
+            } else {
+                what.to_owned()
             };
             self.warn(&format!(
                 "{} is not available here.\n\n{what}",
@@ -2157,7 +2321,7 @@ impl App {
             A::EditExternally => {
                 "The editor of this program (F4) opens files in ZIP and RAR archives."
             }
-            A::Move | A::Rename | A::MultiRename | A::NewFolder | A::Pack => {
+            A::Move | A::Rename | A::MultiRename | A::NewFolder | A::NewFile | A::Pack => {
                 "Files in an archive can only be copied to a folder (F5) or deleted (F8)."
             }
             A::ContextMenu => "Explorer's menu does not work inside an archive.",
@@ -2198,7 +2362,9 @@ impl App {
         let Some(path) = self.cursor_file(side) else {
             return;
         };
-        if external {
+        if external && device::is_server(&path) {
+            self.edit_copy(side, path);
+        } else if external {
             self.edit_path(&path);
         } else if self.needs_reading(side) {
             if editor::come_to(&path) {
@@ -2291,8 +2457,12 @@ impl App {
         let check = |typed: &str| -> std::result::Result<Vec<NewFolder>, String> {
             let names = rename::folder_names(typed, &under, name.is_some(), multi_rename::CLOCK)?;
             let made = names.iter();
-            made.map(|name| fileops::new_folder(&current, &expand_environment(name)))
-                .collect()
+            made.map(|name| match device::is_server(&current) {
+                // `%` is an ordinary character there.
+                true => on_time(&current, name, fileops::new_folder),
+                false => fileops::new_folder(&current, &expand_environment(name)),
+            })
+            .collect()
         };
         let offered = name.as_deref().unwrap_or(Path::new("")).to_string_lossy();
         let before = self.prefs.borrow().new_folders.clone();
@@ -2302,17 +2472,56 @@ impl App {
         Typed::remember(&mut self.prefs.borrow_mut().new_folders, &typed);
         let failed = made.iter().find_map(|folder| {
             let made = match device::is_on(&folder.path) {
+                true if device::is_server(&folder.path) => on_time(&folder.path, "", |path, _| {
+                    device::make_folders(path).map_err(|error| error.to_string())
+                })
+                .map_err(std::io::Error::other),
                 true => device::make_folders(&folder.path),
                 false => std::fs::create_dir_all(&folder.path),
             };
             let error = made.err()?;
-            Some(format!("Cannot create {}:\n{error}", folder.path.display()))
+            Some(format!("Cannot create {}:\n{error}", folder.path.shown()))
         });
         if let Some(focus) = made.into_iter().find_map(|folder| folder.focus) {
             self.edit_model(|nav| nav.reload_with_focus(side, focus));
         }
         if let Some(failed) = failed {
             self.warn(&failed);
+        }
+    }
+
+    /// Shift+F4: makes an empty file and puts the cursor on it.
+    fn new_file(&self, side: Side) {
+        let nav = self.nav.try_borrow();
+        let current = nav
+            .ok()
+            .and_then(|nav| nav.panel(side).location().map(Path::to_path_buf));
+        let Some(current) = current else {
+            return self.warn("This panel shows no folder.");
+        };
+        let check = |typed: &str| match device::is_server(&current) {
+            true => on_time(&current, typed, fileops::new_file),
+            false => fileops::new_file(&current, typed),
+        };
+        let Some(file) = new_folder::ask_file(self.hwnd, &check) else {
+            return;
+        };
+        let make = |path: &Path, _: &str| {
+            let made = match device::is_on(path) {
+                true => device::write(path, 0, None, &mut std::io::Cursor::new([0u8; 0])),
+                false => std::fs::File::create_new(path).map(drop),
+            };
+            made.map_err(|error| error.to_string())
+        };
+        let made = match device::is_server(&file.path) {
+            true => on_time(&file.path, "", make),
+            false => make(&file.path, ""),
+        };
+        if let Err(error) = made {
+            return self.warn(&format!("Cannot create {}:\n{error}", file.path.shown()));
+        }
+        if let Some(focus) = file.focus {
+            self.edit_model(|nav| nav.reload_with_focus(side, focus));
         }
     }
 
@@ -2386,7 +2595,7 @@ impl App {
             let name = transfer::archive_name(&folder, &names);
             let other = nav.panel(side.other());
             let to = other.location().filter(|_| !other.needs_reading());
-            let to = to.unwrap_or(&folder).join(&name).display().to_string();
+            let to = to.unwrap_or(&folder).join(&name).shown();
             let sources = Sources {
                 operation: Operation::Copy,
                 folder,
@@ -2545,7 +2754,7 @@ impl App {
             let failed: String = job
                 .dismiss(delete)
                 .iter()
-                .map(|(path, error)| format!("\n{}: {error}", path.display()))
+                .map(|(path, error)| format!("\n{}: {error}", path.shown()))
                 .collect();
             if !failed.is_empty() {
                 self.warn(&format!("Could not delete:{failed}"));
@@ -2663,12 +2872,25 @@ impl App {
         if typed.contains(['\\', '/']) || matches!(typed, "." | "..") {
             return Err("Type a name only. To move somewhere else, use Move.".to_owned());
         }
-        if let Some(problem) = fileops::name_problem(typed) {
+        let on_server = device::is_server(&folder);
+        let typed = match on_server {
+            true => &servers::typed_name(typed)?,
+            false => typed,
+        };
+        if name == typed {
+            return Ok(None);
+        }
+        if !on_server && let Some(problem) = fileops::name_problem(typed) {
             return Err(problem);
         }
         let to = folder.join(typed);
-        let recase = typed.to_lowercase() == name.to_string_lossy().to_lowercase();
+        let recase = !on_server && typed.to_lowercase() == name.to_string_lossy().to_lowercase();
         let there = || match device::is_on(&to) {
+            // Unsure is no: the rename itself replaces nothing.
+            true if on_server => {
+                on_time(&to, "", |to, _| Ok(matches!(device::stat(to), Ok(Some(_)))))
+                    .unwrap_or(false)
+            }
             true => device::exists(&to),
             false => std::fs::symlink_metadata(&to).is_ok(),
         };
@@ -2791,28 +3013,94 @@ impl App {
 
     /// The same on a device, which has no Recycle Bin.
     fn delete_on_device(&self, side: Side, folder: PathBuf, names: Vec<OsString>, what: &str) {
-        let question = format!("Delete from the device? This cannot be undone.\n\n{what}");
+        let place = match device::is_server(&folder) {
+            true => {
+                let name = device::name_of(&folder).unwrap_or_default();
+                let who = if device::is_as_root(&folder) {
+                    " as root"
+                } else {
+                    ""
+                };
+                format!("{} {name}{who}", device::word(&folder))
+            }
+            false => "device".to_owned(),
+        };
+        let question = format!("Delete from the {place}? This cannot be undone.\n\n{what}");
         if !self.confirm(&question, Weight::Final) {
             return;
         }
-        self.view(side).show_message("Deleting\u{2026}");
+        let work = |path: &Path, go_on: &mut device::GoOn| match device::delete(path, go_on) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            done => done,
+        };
+        self.work_there(side, folder, names, ["Deleting", "Not deleted"], work);
+    }
+
+    /// Does something with items on a device or a server, on a thread. Esc
+    /// stops. `words` say what is done, and what was not if something failed.
+    fn work_there(
+        &self,
+        side: Side,
+        folder: PathBuf,
+        names: Vec<OsString>,
+        words: [&'static str; 2],
+        work: impl Fn(&Path, &mut device::GoOn) -> std::io::Result<device::Failed> + Send + 'static,
+    ) {
+        let [doing, not_done] = words;
+        self.view(side)
+            .show_message(&format!("{doing}\u{2026} (Esc stops)"));
+        let stop = Arc::new(AtomicBool::new(false));
+        self.deleting.borrow_mut().push((stop.clone(), side));
         let target = self.hwnd.0 as usize;
         let started = std::thread::Builder::new()
-            .name("device-delete".to_owned())
+            .name("work-there".to_owned())
             .spawn(move || {
                 let mut failed = Vec::new();
+                let (mut before, mut told) = (0, Instant::now());
                 for name in &names {
-                    match device::remove(&folder.join(name)) {
-                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                            failed.push(format!("{}: {error}", Path::new(name).display()));
+                    let mut last = 0;
+                    let done = work(&folder.join(name), &mut |count| {
+                        last = count;
+                        if told.elapsed() >= Duration::from_millis(300) {
+                            told = Instant::now();
+                            // SAFETY: carries no pointers.
+                            let _ = unsafe {
+                                PostMessageW(
+                                    Some(HWND(target as *mut _)),
+                                    WM_APP_DELETING,
+                                    WPARAM((before + count) as usize),
+                                    LPARAM(1),
+                                )
+                            };
+                        }
+                        !stop.load(Ordering::Relaxed)
+                    });
+                    before += last.max(1);
+                    match done {
+                        Ok(more) => failed.extend(more),
+                        Err(_) if stop.load(Ordering::Relaxed) => break,
+                        Err(error) => {
+                            let gone = ferrum_core::sftp::carry::is_lost(&error);
+                            failed.push((folder.join(name), error));
                             // The others would not fare better.
-                            if error.kind() == std::io::ErrorKind::NotConnected {
+                            if gone {
                                 break;
                             }
                         }
-                        _ => {}
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
                     }
                 }
+                // Tells the window that this one has ended.
+                stop.store(true, Ordering::Relaxed);
+                let failed: Vec<String> = failed
+                    .iter()
+                    .map(|(path, error)| {
+                        let path = path.strip_prefix(&folder).unwrap_or(path);
+                        format!("{}: {error}", path.shown())
+                    })
+                    .collect();
                 let raw = Box::into_raw(Box::new((folder, names)));
                 // SAFETY: on success the main window takes ownership of the
                 // box; on failure it is reclaimed here.
@@ -2825,17 +3113,107 @@ impl App {
                 }
                 if !failed.is_empty() {
                     let more = failed.len().saturating_sub(10);
-                    failed.truncate(10);
+                    let mut lines = failed[..failed.len() - more].join("\n");
                     if more > 0 {
-                        failed.push(format!("and {more} more"));
+                        lines.push_str(&format!("\nand {more} more"));
                     }
-                    post_error(target, format!("Not deleted:\n{}", failed.join("\n")));
+                    post_error(target, format!("{not_done}:\n{lines}"));
                 }
             });
         if let Err(error) = started {
+            self.stop_deleting(false);
             self.restore_status(side);
-            self.warn(&format!("Cannot delete:\n{error}"));
+            self.warn(&format!("{not_done}:\n{error}"));
         }
+    }
+
+    /// Alt+Enter: the properties of the marked files, in Windows' own window or
+    /// for a server in ours.
+    fn show_properties(&self, side: Side) {
+        let chosen = self.nav.try_borrow().ok().and_then(|nav| {
+            let panel = nav.panel(side);
+            let entries = panel.target_entries();
+            let rights: Vec<_> = entries.iter().filter_map(|e| e.rights().cloned()).collect();
+            // A link to a folder is not gone into.
+            let is_folder = |e: &&Entry| e.is_dir() && !e.attributes().reparse_point;
+            let folders = entries.iter().any(is_folder);
+            let folder = panel.location()?.to_path_buf();
+            let files = entries.iter().filter(|entry| !entry.is_dir());
+            let bytes: u64 = files.clone().map(|entry| entry.size()).sum();
+            let exact = text::group_digits(bytes, &self.separator);
+            let size = match (files.count(), entries.len()) {
+                (0, 1) => "Folder".to_owned(),
+                (_, 1) => format!("{} ({exact} bytes)", text::human_bytes(bytes)),
+                (files, all) => format!(
+                    "{} in {files} of {all} items, without what is in folders",
+                    text::human_bytes(bytes)
+                ),
+            };
+            let date = match &entries[..] {
+                [entry] => entry.modified().map(crate::format::date_time),
+                _ => None,
+            };
+            let about = (size, date.unwrap_or_default());
+            Some((folder, panel.target_names(), rights, folders, about))
+        });
+        let Some((folder, names, rights, folders, (size, modified))) =
+            chosen.filter(|c| !c.1.is_empty())
+        else {
+            return beep();
+        };
+        if !device::is_on(&folder) {
+            if let Err(error) = shell_items::properties(self.hwnd, &folder, &names) {
+                self.warn(&format!(
+                    "Windows cannot show the properties:\n{}",
+                    error.message()
+                ));
+            }
+            return;
+        }
+        if rights.len() != names.len() {
+            return self.warn("This server does not tell permissions.");
+        }
+        let what = match &names[..] {
+            [name] => device::shown_below(&name.to_string_lossy()),
+            names => format!("{} items", names.len()),
+        };
+        let location =
+            String::from_utf8_lossy(&ferrum_core::servers::remote_path(&folder)).into_owned();
+        let about = properties::About {
+            what: &what,
+            location: &location,
+            size: &size,
+            modified: &modified,
+            rights: &rights,
+            folders,
+            folder: &folder,
+        };
+        let Some((modes, below)) = properties::open(self.hwnd, &about) else {
+            return;
+        };
+        let work =
+            move |path: &Path, go_on: &mut device::GoOn| device::permit(path, modes, below, go_on);
+        let not_done = match modes.has_owner() && !device::is_as_root(&folder) {
+            true => {
+                "Not everything was changed. Usually only root may give files to another user: \
+                 Remote > Work as root opens this folder as root"
+            }
+            false => "Not everything was changed",
+        };
+        let words = ["Changing properties", not_done];
+        self.work_there(side, folder, names, words, work);
+    }
+
+    /// Alt+F3 on a server: opens a copy in the editor from the settings, which
+    /// goes back whenever it was saved.
+    fn edit_copy(&self, side: Side, path: PathBuf) {
+        if let Some(copy) = edited::copy_of(&path) {
+            return self.edit_path(&copy);
+        }
+        let known = edited::known(&path);
+        self.fetch(side, path, move |path, cancel| {
+            edited::fetch(path, known, cancel).map(Member::Outside)
+        });
     }
 
     /// The same in an archive, where the Recycle Bin is no help.
@@ -3057,6 +3435,36 @@ impl App {
                 self.show_drive_menu(Side::Right);
                 return true;
             }
+            A::SendCommand => {
+                self.send_command(side);
+                return true;
+            }
+            A::Containers => {
+                // Those of the server that the panel shows.
+                let nav = self.nav.try_borrow();
+                let server = nav.ok().and_then(|nav| match nav.panel(side).location()? {
+                    here if device::is_container(here) => containers::parts(here).1,
+                    here if device::is_ssh(here) => device::name_of(here),
+                    _ => None,
+                });
+                if let Some(name) = containers_window::open(self.hwnd, server.as_deref()) {
+                    let folder = name.clone();
+                    self.connect(side, name, move || containers::connect(&folder));
+                }
+                return true;
+            }
+            A::AsRoot => {
+                self.work_as_root(side);
+                return true;
+            }
+            A::NewConnection | A::Connections => {
+                self.show_connections(side, action == A::NewConnection);
+                return true;
+            }
+            A::Terminal => {
+                self.open_terminal(side);
+                return true;
+            }
             A::Exit => {
                 // SAFETY: posts to the live main window.
                 let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -3068,6 +3476,10 @@ impl App {
             }
             A::Edit | A::EditExternally => {
                 self.edit_file(side, action == A::EditExternally);
+                return true;
+            }
+            A::Permissions => {
+                self.show_properties(side);
                 return true;
             }
             A::ContextMenu => {
@@ -3085,6 +3497,34 @@ impl App {
             }
             A::NewFolder => {
                 self.new_folder(side);
+                return true;
+            }
+            A::NewFile => {
+                self.new_file(side);
+                return true;
+            }
+            A::CopyServerPath => {
+                let chosen = self.nav.try_borrow().ok().and_then(|nav| {
+                    let panel = nav.panel(side);
+                    Some((panel.location()?.to_path_buf(), panel.target_names()))
+                });
+                match chosen.filter(|(folder, _)| device::is_server(folder)) {
+                    Some((folder, names)) => self.copy_server_paths(side, &folder, &names),
+                    None => self.warn("This panel does not show a server."),
+                }
+                return true;
+            }
+            A::Disconnect => {
+                let places = connected::all();
+                if places.is_empty() {
+                    self.warn("There is no connection to a server or container.");
+                    return true;
+                }
+                let nav = self.nav.try_borrow();
+                let here = nav
+                    .ok()
+                    .and_then(|nav| nav.panel(side).location().map(Path::to_path_buf));
+                self.disconnect(connected::choose(self.hwnd, &places, here.as_deref()));
                 return true;
             }
             A::Delete => {
@@ -3311,7 +3751,7 @@ impl App {
                         false => String::new(),
                     };
                     let date = entry.modified().map(crate::format::date_time);
-                    let letters = entry.attributes().letters();
+                    let letters = entry.attributes_text();
                     format!("{line}\t{size}\t{}\t{letters}", date.unwrap_or_default())
                 })
                 .collect()
@@ -3449,9 +3889,9 @@ impl App {
         let view = self.view(side);
         self.prompt.set(Some((side, kind)));
         match kind {
-            PromptKind::Path => view.show_path_edit(&current(&|panel| {
-                panel.location().map(|p| p.display().to_string())
-            })),
+            PromptKind::Path => {
+                view.show_path_edit(&current(&|panel| panel.location().map(|p| p.shown())))
+            }
             PromptKind::Filter => view.show_prompt(
                 "Filter:",
                 &current(&|panel| {
@@ -3480,6 +3920,15 @@ impl App {
                     view.show_prompt("Rename:", &name.to_string_lossy());
                     let path = folder.join(&name);
                     let is_folder = match device::is_on(&path) {
+                        // The panel knows it, without asking the server.
+                        true if device::is_server(&path) => {
+                            let nav = self.nav.try_borrow();
+                            nav.is_ok_and(|nav| {
+                                let panel = nav.panel(side);
+                                let row = panel.row(panel.cursor());
+                                matches!(row, Some(Row::Entry { entry, .. }) if entry.is_dir())
+                            })
+                        }
                         true => matches!(device::stat(&path), Ok(Some(entry)) if entry.is_dir()),
                         false => path.is_dir(),
                     };
@@ -3624,7 +4073,12 @@ impl App {
                 return Some(false);
             }
             if device::is_on(&asked) {
-                return device::stat(&asked).ok()?.map(|entry| !entry.is_dir());
+                return match device::stat(&asked) {
+                    Ok(found) => found.map(|entry| !entry.is_dir()),
+                    // The panel signs in, and says what is wrong.
+                    Err(_) if device::is_server(&asked) => Some(false),
+                    Err(_) => None,
+                };
             }
             std::fs::metadata(&asked).ok().map(|found| !found.is_dir())
         });
@@ -3664,6 +4118,11 @@ impl App {
                 .into_iter()
                 .map(|(name, storage)| (name, "Phone Link", storage)),
         );
+        let first_server = devices.len();
+        for root in connected::all() {
+            let (name, kind) = connected::label(&root);
+            devices.push((name, kind, root));
+        }
         if drives.is_empty() {
             return;
         }
@@ -3675,7 +4134,7 @@ impl App {
         let device_here = here.as_deref().and_then(|here| {
             devices
                 .iter()
-                .position(|(_, _, root)| here.starts_with(root))
+                .position(|(_, _, root)| here.starts_with(root) || device::same_place(here, root))
         });
         let current = here
             .as_deref()
@@ -3699,6 +4158,9 @@ impl App {
                 let _ = AppendMenuW(menu, flags, drive.letter as usize, &text);
             }
             for (index, (name, kind, _)) in devices.iter().enumerate() {
+                if index == first_server {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                }
                 let flags = if device_here == Some(index) {
                     MF_STRING | MF_CHECKED
                 } else {
@@ -3707,8 +4169,10 @@ impl App {
                 let text = HSTRING::from(format!("{}\t{kind}", name.replace('&', "&&")));
                 let _ = AppendMenuW(menu, flags, DEVICE_ITEMS + index, &text);
             }
-            let known = current.and_then(|c| drives.iter().position(|d| d.letter == c));
-            if let Some(index) = known.or(device_here.map(|index| drives.len() + index)) {
+            let known = current
+                .and_then(|c| drives.iter().position(|d| d.letter == c))
+                .or(device_here.map(|index| drives.len() + index));
+            if let Some(index) = known {
                 for _ in 0..=index {
                     let _ = PostMessageW(
                         Some(self.hwnd),
@@ -3734,7 +4198,11 @@ impl App {
         let device = (chosen as usize).checked_sub(DEVICE_ITEMS);
         if let Some((_, _, root)) = device.and_then(|index| devices.get(index)) {
             self.execute(Command::Activate(side));
-            self.edit_model(|nav| nav.navigate(side, root.clone(), None));
+            // On a server where it was last.
+            let key = drives::root_of(root).unwrap_or_default().to_lowercase();
+            let last = self.server_places.borrow().get(&key).cloned();
+            let to = last.unwrap_or_else(|| root.clone());
+            self.edit_model(|nav| nav.navigate(side, to, None));
             // SAFETY: moves focus to a live list of this thread.
             let _ = unsafe { SetFocus(Some(self.view(side).list)) };
             return;
@@ -3759,6 +4227,288 @@ impl App {
         let _ = unsafe { SetFocus(Some(self.view(side).list)) };
     }
 
+    /// Leaves servers and containers. Asks first when something is not done.
+    fn disconnect(&self, places: Vec<PathBuf>) {
+        if places.is_empty() {
+            return;
+        }
+        let there = |path: &Path| places.iter().any(|place| connected::goes_with(place, path));
+        let names: Vec<String> = places
+            .iter()
+            .map(|place| connected::label(place).0)
+            .collect();
+        let names = names.join(", ");
+        let unsent = match edited::unsent(&there) {
+            Ok(unsent) => unsent,
+            Err(file) => {
+                return self.warn(&format!(
+                    "This file is being uploaded. Disconnect from {names} when that is \
+                     done.\n\n{file}"
+                ));
+            }
+        };
+        let running = transfer::using(&there);
+        let working = self.nav.try_borrow().is_ok_and(|nav| {
+            let sides = self.deleting.borrow();
+            let mut places = sides.iter().map(|(_, side)| nav.panel(*side).location());
+            places.any(|location| location.is_some_and(there))
+        });
+        let mut question = String::new();
+        if !running.is_empty() || working {
+            question.push_str("\n\nFiles there are still being worked on. That stops.");
+        }
+        if !unsent.is_empty() {
+            let more = unsent.len().saturating_sub(10);
+            let mut list = unsent[..unsent.len() - more].join("\n");
+            if more > 0 {
+                list.push_str(&format!("\nand {more} more"));
+            }
+            question.push_str(&format!(
+                "\n\nThese files were changed in another program and are not on the server yet. \
+                 The changes stay in the copies on this computer; uploading them signs in \
+                 again.\n\n{list}"
+            ));
+        }
+        if !question.is_empty()
+            && !self.confirm(
+                &format!("Disconnect from {names}?{question}"),
+                Weight::Think,
+            )
+        {
+            return;
+        }
+        if working {
+            self.stop_deleting(true);
+        }
+        if running.is_empty() {
+            return self.leave(&places);
+        }
+        // They tidy up on the server, and need the connection for that.
+        transfer::stop(&running);
+        self.leaving.replace(Some((places, Instant::now())));
+        // SAFETY: starts a timer of a live window.
+        unsafe { SetTimer(Some(self.hwnd), LEAVE_TIMER, 100, None) };
+    }
+
+    fn on_leave_timer(&self) {
+        let Some((places, since)) = self.leaving.take() else {
+            return;
+        };
+        let there = |path: &Path| places.iter().any(|place| connected::goes_with(place, path));
+        if !transfer::using(&there).is_empty() && since.elapsed() < LEAVE_WAIT {
+            self.leaving.replace(Some((places, since)));
+            return;
+        }
+        // SAFETY: ends a timer of a live window.
+        let _ = unsafe { KillTimer(Some(self.hwnd), LEAVE_TIMER) };
+        self.leave(&places);
+    }
+
+    fn leave(&self, places: &[PathBuf]) {
+        let there = |path: &Path| places.iter().any(|place| connected::goes_with(place, path));
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let home = home.filter(|home| home.is_dir());
+        let home = home.unwrap_or_else(|| location::drive_root('C'));
+        self.edit_model(|nav| nav.leave(&there, &home));
+        for place in places {
+            connected::end(place);
+        }
+    }
+
+    /// Opens a server or a container on a thread, and then goes there.
+    fn connect(
+        &self,
+        side: Side,
+        name: String,
+        connect: impl FnOnce() -> std::io::Result<PathBuf> + Send + 'static,
+    ) {
+        self.execute(Command::Activate(side));
+        self.view(side)
+            .show_message(&format!("Connecting to {name}\u{2026}"));
+        let target = self.hwnd.0 as usize;
+        let started = std::thread::Builder::new()
+            .name("connect".to_owned())
+            .spawn(move || {
+                let start = connect();
+                let raw = Box::into_raw(Box::new((side, name, start) as Connected));
+                // SAFETY: on success the main window takes ownership of the
+                // box; on failure it is reclaimed here.
+                unsafe {
+                    let main = Some(HWND(target as *mut _));
+                    let lparam = LPARAM(raw as isize);
+                    if PostMessageW(main, WM_APP_CONNECTED, WPARAM(0), lparam).is_err() {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+            });
+        if let Err(error) = started {
+            self.restore_status(side);
+            self.warn(&format!("Cannot connect:\n{error}"));
+        }
+    }
+
+    fn on_connected(&self, (side, _, start): Connected) {
+        self.restore_status(side);
+        match start {
+            Ok(folder) => {
+                self.edit_model(|nav| nav.navigate(side, folder, None));
+                // SAFETY: moves focus to a live list of this thread.
+                let _ = unsafe { SetFocus(Some(self.view(side).list)) };
+            }
+            // The user has just closed the window that asked.
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => self.warn(&error.to_string()),
+        }
+    }
+
+    /// Ctrl+F: the servers, to connect to one or change them.
+    fn show_connections(&self, side: Side, new: bool) {
+        // The window would hide what the file says otherwise.
+        self.reload_settings();
+        let before = self.prefs.borrow().servers.clone();
+        let Some((servers, chosen)) =
+            servers_window::open(self.hwnd, &before, &ssh::configured(), new)
+        else {
+            return;
+        };
+        ssh::set_own(&servers);
+        self.prefs.borrow_mut().servers = servers;
+        self.save_settings();
+        if let Some(server) = chosen {
+            self.connect(side, server.name.clone(), move || ssh::connect(&server));
+        }
+    }
+
+    /// Opens the folder of the panel again, as root or as the usual user.
+    fn work_as_root(&self, side: Side) {
+        let nav = self.nav.try_borrow();
+        let here = nav
+            .ok()
+            .and_then(|nav| nav.panel(side).location().map(Path::to_path_buf));
+        let Some(folder) = here.filter(|folder| device::has_permissions(folder)) else {
+            return self.warn(
+                "Working as root is for servers with SSH and for containers. Open one first, \
+                 with Remote > Connections list or Remote > Docker containers.",
+            );
+        };
+        let on = !device::is_as_root(&folder);
+        let there = device::as_root(&folder, on);
+        let name = device::name_of(&folder).unwrap_or_default();
+        let name = if on { format!("{name} as root") } else { name };
+        self.connect(side, name, move || {
+            ssh::reach(&there).map_err(ssh::told_already)?;
+            Ok(there)
+        });
+    }
+
+    /// Runs commands on the server or in the container of the panel, in its folder.
+    fn send_command(&self, side: Side) {
+        let nav = self.nav.try_borrow();
+        let here = nav
+            .ok()
+            .and_then(|nav| nav.panel(side).location().map(Path::to_path_buf));
+        let Some(folder) = here.filter(|folder| device::has_permissions(folder)) else {
+            return self.warn(
+                "Commands go to the server with SSH or the container that the panel shows. Open \
+                 one first, with Remote > Connections list or Remote > Docker containers.",
+            );
+        };
+        command_window::open(self.hwnd, &folder);
+        // The command may have changed something in the folder.
+        self.run_action(side, Action::Refresh);
+    }
+
+    /// What `ssh.exe` wants to know while it signs in.
+    fn on_question(&self, question: ssh::Question) {
+        // Another window of the program may be open, and wait for this one.
+        // SAFETY: reads which window of this live one was last in front.
+        let owner = unsafe { GetLastActivePopup(self.hwnd) };
+        let yes = |text: &str, weight| {
+            dialogs::ask(owner, ferrum_core::APP_NAME, text, weight).then(|| "yes".to_owned())
+        };
+        let server = &question.server;
+        let answer = match question.kind {
+            ssh::Kinds::Trust => {
+                let said = question
+                    .text
+                    .lines()
+                    .filter(|line| !line.contains("(yes/no"));
+                let said: Vec<&str> = said.map(str::trim).filter(|l| !l.is_empty()).collect();
+                let text = format!(
+                    "{server} is not known on this computer yet.\n\n{}\n\nConnect, and trust it \
+                     from now on?",
+                    said.join("\n")
+                );
+                yes(&text, Weight::Careful)
+            }
+            ssh::Kinds::Changed => {
+                let text = format!(
+                    "{server} has another fingerprint than before.\n\nEither the server was set \
+                     up anew, or someone else answers in its place, so there is no connection.\n\n\
+                     If you know that it was set up anew, remove its line from the file \
+                     known_hosts in your .ssh folder."
+                );
+                dialogs::warn(owner, ferrum_core::APP_NAME, &text);
+                None
+            }
+            ssh::Kinds::Certificate { place, changed } => {
+                let bytes: Vec<&str> = (0..question.text.len() / 2)
+                    .filter_map(|at| question.text.get(2 * at..2 * at + 2))
+                    .collect();
+                let rows: Vec<String> = bytes.chunks(16).map(|row| row.join(":")).collect();
+                let before = match changed {
+                    true => {
+                        "has another certificate than the one you trusted. Either it was renewed, \
+                         or someone else answers in its place."
+                    }
+                    false => {
+                        "has a certificate that Windows cannot check. That is usual for a server \
+                         at home that has made its own. It could also be that someone else \
+                         answers in its place."
+                    }
+                };
+                let text = format!(
+                    "{server} {before}\n\nIts SHA-256 fingerprint:\n{}\n\nTrust this certificate \
+                     from now on?",
+                    rows.join("\n").to_uppercase()
+                );
+                let answer = yes(&text, Weight::Careful);
+                if answer.is_some() {
+                    let mut prefs = self.prefs.borrow_mut();
+                    prefs.certificates.retain(|(known, _)| *known != place);
+                    prefs.certificates.push((place, question.text.clone()));
+                    drop(prefs);
+                    self.save_settings();
+                }
+                answer
+            }
+            ssh::Kinds::Confirm => yes(&format!("{server}:\n\n{}", question.text), Weight::Think),
+            ssh::Kinds::Secret { wrong } => {
+                crate::password::ask(owner, server, &ssh::short(&question.text), wrong)
+            }
+        };
+        // Nobody waits any more if the server has ended the connection.
+        let _ = question.reply.send(answer);
+    }
+
+    /// Ctrl+P: a terminal in the panel's folder.
+    fn open_terminal(&self, side: Side) {
+        let folder = match self.nav.try_borrow() {
+            Ok(nav) => nav.panel(side).location().map(Path::to_path_buf),
+            Err(_) => return,
+        };
+        let is_local = |path: &Path| !device::is_on(path) || device::has_permissions(path);
+        let Some(folder) = folder.filter(|path| is_local(path) && !self.in_archive(side)) else {
+            return self.warn(
+                "A terminal can only be opened in a folder on a drive, a server with SSH or in a \
+                 container.",
+            );
+        };
+        if let Err(error) = ssh::open_terminal(&folder) {
+            self.warn(&format!("Cannot open a terminal:\n{error}"));
+        }
+    }
+
     /// Alt+Down: the panel's history as a menu under its path bar.
     fn show_history_menu(&self, side: Side) {
         self.execute(Command::Activate(side));
@@ -3781,7 +4531,7 @@ impl App {
         }
         let label = |path: &Path| -> HSTRING {
             // Ampersands would turn into mnemonics.
-            HSTRING::from(path.display().to_string().replace('&', "&&"))
+            HSTRING::from(path.shown().replace('&', "&&"))
         };
         let mut bar = RECT::default();
         // SAFETY: builds, shows and destroys a popup menu owned by this
@@ -3968,6 +4718,15 @@ impl App {
         } else {
             (palette.bar_text, palette.bar, theme.brushes[2])
         };
+        let nav = self.nav.try_borrow().ok();
+        let as_root = nav.is_some_and(|nav| {
+            let here = nav.panel(view.side).location();
+            here.is_some_and(device::is_as_root)
+        });
+        let text = match view.space == control && as_root {
+            true => palette.danger,
+            false => text,
+        };
         // SAFETY: `hdc` is the control's DC for this message; the brush is
         // owned by the theme and outlives the paint.
         unsafe {
@@ -4077,6 +4836,8 @@ impl App {
         let mut prefs = self.prefs.borrow_mut();
         prefs.take_changes(before, after);
         self.archives.set_rar(&prefs.unrar, &prefs.rar);
+        ssh::set_own(&prefs.servers);
+        dav::set_trusted(&prefs.certificates);
         tuning::set(&prefs.tuning);
         drop(prefs);
         self.apply_preferences();
@@ -4140,7 +4901,7 @@ impl App {
                 self.save_settings();
                 self.warn(&format!(
                     "The settings stay where they are. They could not be moved to\n{}\n\n{error}",
-                    folder.display()
+                    folder.shown()
                 ));
             }
         }
@@ -4211,6 +4972,7 @@ impl App {
         let theme = create_theme(self.dpi.get(), &self.prefs.borrow());
         for view in &self.views {
             dark::control(view.drive, theme.palette.is_dark());
+            dark::control(view.leave, theme.palette.is_dark());
             view.set_fonts(theme.font, theme.list);
             view.apply_palette(&theme.palette);
         }
@@ -4275,6 +5037,27 @@ impl App {
                 let key = VIRTUAL_KEY(wparam.0 as u16);
                 Some(LRESULT(self.on_quick_key(key, lparam.0 != 0).into()))
             }
+            WM_TIMER if wparam.0 == edited::TIMER => {
+                edited::look(self.hwnd);
+                Some(LRESULT(0))
+            }
+            edited::WM_APP_EDITED => {
+                // SAFETY: posted only by `edited`, which leaks the box into
+                // lParam; ownership returns here.
+                let event = unsafe { Box::from_raw(lparam.0 as *mut edited::Event) };
+                edited::on_event(self.hwnd, *event);
+                if let Ok(side) = self.nav.try_borrow().map(|nav| nav.active()) {
+                    match edited::doing() {
+                        Some(text) => self.view(side).show_message(&text),
+                        None => self.restore_status(side),
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == LEAVE_TIMER => {
+                self.on_leave_timer();
+                Some(LRESULT(0))
+            }
             WM_TIMER if wparam.0 == TRANSFER_TIMER => {
                 self.show_transfers();
                 Some(LRESULT(0))
@@ -4332,7 +5115,11 @@ impl App {
                     .map(|(_, side)| *side)
                     .collect();
                 for side in sides {
-                    let text = format!("Deleting\u{2026} {}%. Esc stops.", wparam.0);
+                    let text = match lparam.0 {
+                        0 => format!("Deleting\u{2026} {}%. Esc stops.", wparam.0),
+                        // On a server nobody knows how many there will be.
+                        _ => format!("{} done\u{2026} Esc stops.", wparam.0),
+                    };
                     self.view(side).show_message(&text);
                 }
                 Some(LRESULT(0))
@@ -4368,7 +5155,7 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
-                if editor::may_close_all() && self.may_close() {
+                if editor::may_close_all() && self.may_close() && edited::may_close(self.hwnd) {
                     None
                 } else {
                     Some(LRESULT(0))
@@ -4426,6 +5213,20 @@ impl App {
                 // lParam; ownership returns here.
                 let unpacked = unsafe { Box::from_raw(lparam.0 as *mut Unpacked) };
                 self.on_unpacked(*unpacked, wparam.0 != 0);
+                Some(LRESULT(0))
+            }
+            ssh::WM_APP_ASK => {
+                // SAFETY: posted only by `ssh`, which leaks the box into
+                // lParam; ownership returns here.
+                let question = unsafe { Box::from_raw(lparam.0 as *mut ssh::Question) };
+                self.on_question(*question);
+                Some(LRESULT(0))
+            }
+            WM_APP_CONNECTED => {
+                // SAFETY: posted only by `connect`, which leaks the box into
+                // lParam; ownership returns here.
+                let connected = unsafe { Box::from_raw(lparam.0 as *mut Connected) };
+                self.on_connected(*connected);
                 Some(LRESULT(0))
             }
             WM_APP_SPACE => {
@@ -4507,6 +5308,21 @@ impl App {
                 // The button took the focus.
                 // SAFETY: moves focus to a live list of this thread.
                 let _ = unsafe { SetFocus(Some(view.list)) };
+                Some(LRESULT(0))
+            }
+            WM_COMMAND
+                if (wparam.0 >> 16) as u32 == 0
+                    && let Some(view) =
+                        self.views.iter().find(|v| v.leave.0 as isize == lparam.0) =>
+            {
+                // The button took the focus.
+                // SAFETY: moves focus to a live list of this thread.
+                let _ = unsafe { SetFocus(Some(view.list)) };
+                let nav = self.nav.try_borrow();
+                let here = nav
+                    .ok()
+                    .and_then(|nav| nav.panel(view.side).location().map(device::root_of));
+                self.disconnect(here.into_iter().collect());
                 Some(LRESULT(0))
             }
             WM_COMMAND
@@ -4637,6 +5453,7 @@ impl App {
                 multi_rename::close();
                 editor::close_all();
                 self.save_settings();
+                edited::take_back();
                 lent::take_back();
                 // SAFETY: posts WM_QUIT to this thread's queue.
                 unsafe { PostQuitMessage(0) };
@@ -4645,6 +5462,18 @@ impl App {
             _ => None,
         }
     }
+}
+
+/// Asks a server something for the window, which does not wait for long. What
+/// comes later is not heard any more.
+fn on_time<T: Send + 'static>(
+    path: &Path,
+    name: &str,
+    ask: impl FnOnce(&Path, &str) -> std::result::Result<T, String> + Send + 'static,
+) -> std::result::Result<T, String> {
+    let (path, name) = (path.to_path_buf(), name.to_owned());
+    crate::probe::within(Duration::from_secs(8), move || ask(&path, &name))
+        .unwrap_or_else(|| Err("The server does not answer at the moment.".to_owned()))
 }
 
 /// The system warning sound.
@@ -5283,7 +6112,7 @@ impl Prefs {
         }
         take!(theme font function_keys programs_first full_names fit_columns folder_brackets);
         take!(icons tuning keys extension_colors editor unrar rar unpack_ask_gb unpack_ask_files);
-        take!(compare_seconds update_check lock_split);
+        take!(compare_seconds update_check lock_split servers certificates);
     }
 }
 
@@ -5316,6 +6145,8 @@ impl From<&Settings> for Prefs {
             rename_typed: settings.rename_typed.clone(),
             sync_masks: settings.sync_masks.clone(),
             new_folders: settings.new_folders.clone(),
+            servers: settings.servers.clone(),
+            certificates: settings.certificates.clone(),
             copy: settings.copy.clone(),
         }
     }

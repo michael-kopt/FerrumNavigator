@@ -7,18 +7,25 @@ use ferrum_core::tuning;
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 /// The answer of `ask`, or `None` when it takes too long. `ask` then runs to
 /// its end on its thread, unheard.
 pub fn in_time<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    within(tuning::ms(tuning::numbers().drive_answer_ms), ask)
+}
+
+/// The same with another limit.
+pub fn within<T: Send + 'static>(
+    limit: Duration,
+    ask: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     let (tell, answer) = mpsc::channel();
     let asked = thread::Builder::new()
         .name("probe".to_owned())
         .spawn(move || drop(tell.send(ask())));
     asked.ok()?;
-    answer
-        .recv_timeout(tuning::ms(tuning::numbers().drive_answer_ms))
-        .ok()
+    answer.recv_timeout(limit).ok()
 }
 
 /// Whether `path` is known not to be a folder. No answer in time is not a no.
@@ -30,7 +37,6 @@ pub fn is_no_folder(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use std::time::Instant;
 
     #[test]

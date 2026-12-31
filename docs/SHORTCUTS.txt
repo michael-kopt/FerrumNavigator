@@ -63,6 +63,7 @@ Num/                    Bring them back, also after a job       restore_marks
                         The same, with their path               copy_paths
                         With size, date and attributes          copy_details
                         With all of that                        copy_path_details
+                        Paths as the server has them            copy_server_path
 
 Ctrl+F10                Show all files                          show_all
 Ctrl+F11                Show only programs and folders          show_programs
@@ -76,17 +77,26 @@ Ctrl+F6                 Sort by size                            sort_size
 Ctrl+F7                 Not sorted: as Windows lists the files  sort_none
                         The same order the other way round      sort_reverse
 Ctrl+Q                  Quick view of the file under the cursor quick_view
+Ctrl+P                  Open terminal in this folder            terminal
+                        New connection to a server              new_connection
+Ctrl+F                  Connections list                        connections
+Ctrl+D                  Docker containers here or on the server containers
+                        Disconnect from servers                 disconnect
+                        Send a command to server or container   send_command
+                        Work as root there, and back            as_root
 Ctrl+B                  Branch view: all files below, and back  branch_view
 Ctrl+Shift+B            Branch view with depth and exclusions   branch_options
 
 F3                      View                                    view
 F4                      Edit                                    edit
 Alt+F3                  Edit in external editor                 edit_external
+Alt+Enter               Properties, on a server with the owner  permissions
 F5                      Copy                                    copy
 F6                      Move                                    move
                         Background transfers                    background_transfers
                         Settings                                settings
 F7                      New folder                              new_folder
+Shift+F4                New file                                new_file
 F8, Delete              Move to the Recycle Bin                 delete
 Shift+F8, Shift+Delete  Delete permanently                      delete_permanently
 Shift+F6                Rename                                  rename
@@ -99,7 +109,7 @@ Shift+F2                Compare the panels, mark differences    compare
 Ctrl+F2                 The same, by contents                   compare_contents
                         Compare, and hide the same files        compare_hide_same
 Ctrl+Shift+S            Synchronize two folder trees            synchronize
-Shift+F10, Menu         Explorer's menu for the marked items    context_menu
+Shift+F10, Menu         Menu for the marked items               context_menu
 Alt+F4                  Exit                                    exit
 
 
@@ -117,9 +127,11 @@ nothing is marked.
 Choosing a drive that the other panel shows opens the folder it shows there;
 choosing it again goes to the root. Connected phones, tablets and cameras are at
 the end of that list; unlock an Android phone and set it to "File transfer".
-On a device Enter opens a read-only copy of a file, F8 deletes for good, and
-Ctrl+R shows what changed there. Phones linked with Phone Link follow after them;
-only Explorer can delete files there, and F8 opens it with the files selected.
+On a device, a server or in a container Enter opens a read-only copy of a file,
+F8 deletes for good, and Ctrl+R shows what changed there. Alt+F3 on a server or
+in a container opens a copy, too, and FN offers to upload it each time you save.
+Phones linked with Phone Link follow after the devices; only Explorer can delete
+files there, and F8 opens it with the files selected.
 
 With the mouse in the panels
   Click, double click                     Move the cursor; open

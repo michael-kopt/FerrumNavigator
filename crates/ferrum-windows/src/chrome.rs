@@ -120,13 +120,52 @@ pub fn tab_menu(keymap: &Keymap, lock: &TabLock) -> Vec<PopupItem> {
     items
 }
 
+/// The menu of files on a server or device, where Explorer's cannot be used;
+/// without `items` that of the folder itself. `rights`: files there have
+/// permissions.
+pub fn file_menu(keymap: &Keymap, items: bool, on_server: bool, rights: bool) -> Vec<PopupItem> {
+    use Action as A;
+    let groups: [&[Action]; 3] = [
+        if items {
+            &[A::View, A::Edit, A::Rename, A::Delete]
+        } else {
+            &[]
+        },
+        &[A::NewFolder, A::NewFile],
+        match (on_server, items && rights) {
+            (true, true) => &[A::CopyServerPath, A::Permissions],
+            (true, false) => &[A::CopyServerPath],
+            _ => &[],
+        },
+    ];
+    let mut menu = Vec::new();
+    for group in groups.into_iter().filter(|group| !group.is_empty()) {
+        if !menu.is_empty() {
+            menu.push(PopupItem {
+                text: String::new(),
+                id: 0,
+                checked: false,
+            });
+        }
+        menu.extend(group.iter().map(|&action| PopupItem {
+            text: match shortcut(keymap, action) {
+                Some(keys) => format!("{}\t{keys}", action.label()),
+                None => action.label().to_owned(),
+            },
+            id: usize::from(action_id(action)),
+            checked: false,
+        }));
+    }
+    menu
+}
+
 /// The compact menu bar. Menu text shows the effective shortcut after a
 /// tab, so remapped keys are visible where commands are found.
 /// `newer` is a newer version, for an item of its own in the bar.
 pub fn build_menu(keymap: &Keymap, newer: Option<&str>) -> Result<HMENU> {
     use Action as A;
     use Item::{Action as Do, Other, Separator};
-    let menus: [(&str, Vec<Item>); 6] = [
+    let menus: [(&str, Vec<Item>); 7] = [
         (
             "&Files",
             vec![
@@ -139,6 +178,7 @@ pub fn build_menu(keymap: &Keymap, newer: Option<&str>) -> Result<HMENU> {
                 Do(A::View),
                 Do(A::Edit),
                 Do(A::EditExternally),
+                Do(A::Permissions),
                 Do(A::Copy),
                 Do(A::Move),
                 Do(A::BackgroundTransfers),
@@ -147,6 +187,7 @@ pub fn build_menu(keymap: &Keymap, newer: Option<&str>) -> Result<HMENU> {
                 Do(A::Pack),
                 Do(A::Unpack),
                 Do(A::NewFolder),
+                Do(A::NewFile),
                 Do(A::Delete),
                 Do(A::DeletePermanently),
                 Separator,
@@ -176,6 +217,7 @@ pub fn build_menu(keymap: &Keymap, newer: Option<&str>) -> Result<HMENU> {
                 Do(A::CopyPaths),
                 Do(A::CopyDetails),
                 Do(A::CopyPathDetails),
+                Do(A::CopyServerPath),
                 Separator,
                 Do(A::Compare),
                 Do(A::CompareContents),
@@ -193,6 +235,20 @@ pub fn build_menu(keymap: &Keymap, newer: Option<&str>) -> Result<HMENU> {
                 Do(A::DriveLeft),
                 Do(A::DriveRight),
                 Do(A::SwitchPanel),
+                Separator,
+                Do(A::Terminal),
+            ],
+        ),
+        (
+            "&Remote",
+            vec![
+                Do(A::NewConnection),
+                Do(A::Connections),
+                Do(A::Containers),
+                Do(A::Disconnect),
+                Do(A::SendCommand),
+                Separator,
+                Do(A::AsRoot),
             ],
         ),
         (
@@ -315,6 +371,12 @@ pub fn show_state(bar: HMENU, panel: &Panel, quick_view: bool) {
         (A::QuickView, quick_view),
         (A::BranchView, panel.branch().is_some()),
         (A::ReverseSort, sort.descending),
+        (
+            A::AsRoot,
+            panel
+                .location()
+                .is_some_and(ferrum_core::device::is_as_root),
+        ),
     ];
     let set = |action, on| {
         let state = if on { MF_CHECKED } else { MF_UNCHECKED };

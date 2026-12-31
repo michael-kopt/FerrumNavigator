@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::device;
+use crate::device::Shown;
 use crate::entry::Entry;
 use crate::journal::{self, Journal, Record};
 use crate::loader::{Enumerator, Waker};
@@ -248,7 +249,7 @@ impl std::fmt::Display for JobError {
                 return write!(
                     f,
                     "Not deleted, because this in it is new or changed: {}",
-                    inside.display()
+                    inside.shown()
                 );
             }
             JobError::Verify(what) => return write!(f, "The copy does not match: {what}."),
@@ -407,7 +408,7 @@ impl Report {
                 .iter()
                 .map(|f| {
                     let path = f.source.as_ref().unwrap_or(&f.target);
-                    format!("{} - {}", path.display(), f.error)
+                    format!("{} - {}", path.shown(), f.error)
                 })
                 .collect(),
         );
@@ -424,7 +425,7 @@ impl Report {
                             format!("the copy may not be on the disk yet: {error}")
                         }
                     };
-                    format!("{} - {why}", path.display())
+                    format!("{} - {why}", path.shown())
                 })
                 .collect(),
         );
@@ -432,15 +433,12 @@ impl Report {
             "Copied without:",
             self.lost
                 .iter()
-                .map(|(path, what)| format!("{} - {}", path.display(), what.join(", ")))
+                .map(|(path, what)| format!("{} - {}", path.shown(), what.join(", ")))
                 .collect(),
         );
         section(
             "Temporary files that could not be removed:",
-            self.leftovers
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect(),
+            self.leftovers.iter().map(|path| path.shown()).collect(),
         );
         text
     }
@@ -627,6 +625,17 @@ pub(crate) enum Halt {
     Failed(JobError),
 }
 
+impl Halt {
+    /// Whether it was the connection to a server that failed.
+    fn is_lost(&self) -> bool {
+        use io::ErrorKind::{ConnectionAborted, NotConnected};
+        matches!(
+            self,
+            Halt::Failed(JobError::Io(ConnectionAborted | NotConnected, _))
+        )
+    }
+}
+
 impl<E: Into<JobError>> From<E> for Halt {
     fn from(error: E) -> Self {
         Halt::Failed(error.into())
@@ -640,6 +649,8 @@ pub(crate) struct Runner<'a> {
     waker: &'a (dyn Fn() + Send + Sync),
     pub report: Report,
     skip_all: bool,
+    /// The file that is being copied goes away.
+    moving: bool,
     /// Target folders that do not exist because making them failed.
     unmade: HashSet<PathBuf>,
     /// Their sources, which a move must not remove, even when empty.
@@ -650,6 +661,8 @@ pub(crate) struct Runner<'a> {
     copied: HashMap<FileId, PathBuf>,
     /// Without it, moved files are finished one after the other.
     settler: Option<Settler>,
+    /// An unfinished copy that trying again goes on with.
+    part: Option<PathBuf>,
     /// Part of the temporary names, unique to this job.
     pub tag: String,
     pub journal: Option<Journal>,
@@ -673,11 +686,13 @@ impl<'a> Runner<'a> {
             waker,
             report: Report::default(),
             skip_all: false,
+            moving: false,
             unmade: HashSet::new(),
             unmoved: HashSet::new(),
             folder_times: HashMap::new(),
             copied: HashMap::new(),
             settler: None,
+            part: None,
             tag: format!(
                 "{:x}-{time:x}-{:x}",
                 std::process::id(),
@@ -765,6 +780,11 @@ impl<'a> Runner<'a> {
                 current_bytes: 0,
                 current_size: size,
             };
+            if let Step::FinishFolder { source, .. } = step {
+                let next = steps.get(index + 1);
+                self.moving =
+                    matches!(next, Some(Step::RemoveFolder { source: gone }) if gone == source);
+            }
             if self.shared.cancelled() || !self.run_recorded(index, step) {
                 self.report.cancelled = true;
                 self.report.not_run += steps.len() - index;
@@ -836,7 +856,10 @@ impl<'a> Runner<'a> {
                 Ok(()) => return true,
                 Err(Halt::Cancelled) => return false,
                 // Stopped meanwhile: no news, and no question.
-                Err(Halt::Failed(_)) if self.shared.cancel.load(Ordering::Relaxed) => return false,
+                Err(Halt::Failed(_)) if self.shared.cancel.load(Ordering::Relaxed) => {
+                    self.drop_part();
+                    return false;
+                }
                 Err(Halt::Failed(error)) => error,
             };
             let (source, target) = match step {
@@ -853,7 +876,11 @@ impl<'a> Runner<'a> {
                 target: target.clone(),
                 error,
             };
-            match self.ask(&failure) {
+            let answer = self.ask(&failure);
+            if answer != Answer::Retry {
+                self.drop_part();
+            }
+            match answer {
                 Answer::Retry => {}
                 Answer::Skip | Answer::SkipAll => {
                     self.report.failed.push(failure);
@@ -1002,10 +1029,9 @@ impl<'a> Runner<'a> {
             Step::FinishFolder { source, target } => {
                 // The contents are safe: report, rather than fail.
                 let modified = self.folder_times.get(source).copied();
-                let lost = match self
-                    .ops
-                    .finish_folder(source, target, modified, self.options.keep)
-                {
+                let mut keep = self.options.keep;
+                keep.permissions |= self.moving && device::is_server(source);
+                let lost = match self.ops.finish_folder(source, target, modified, keep) {
                     Ok(losses) => {
                         if !losses.data.is_empty() {
                             self.unmoved.insert(source.clone());
@@ -1186,6 +1212,26 @@ impl<'a> Runner<'a> {
         placed
     }
 
+    /// Removes the unfinished copy, if there is one.
+    fn drop_part(&mut self) {
+        if let Some(part) = self.part.take() {
+            self.remove_staged(part);
+        }
+    }
+
+    fn remove_staged(&mut self, staged: PathBuf) {
+        match self.ops.remove_file(&staged) {
+            // "Not found" says little when the whole drive is gone.
+            Err(error)
+                if error.kind() != io::ErrorKind::NotFound
+                    || !staged.parent().is_some_and(is_folder) =>
+            {
+                self.report.leftovers.push(staged);
+            }
+            _ => {}
+        }
+    }
+
     fn copy(
         &mut self,
         index: usize,
@@ -1208,7 +1254,7 @@ impl<'a> Runner<'a> {
         }
         // Some devices cannot rename, and an unfinished file does not stay
         // there anyway.
-        let in_place = on_device && replace.is_none();
+        let in_place = on_device && replace.is_none() && !device::is_server(target);
         let staged = match in_place {
             true => target.to_path_buf(),
             false => target.with_file_name(journal::staged_name(&self.tag, index)),
@@ -1224,14 +1270,41 @@ impl<'a> Runner<'a> {
         let other = id.and_then(|id| self.copied.get(&id).cloned());
         // Kept permissions may not allow opening the copy again to flush it.
         let written = remove_source && self.options.keep.permissions;
+        self.moving = remove_source;
         let result = self
             .stage(source, &staged, before, written, other.as_deref(), &copied)
-            .and_then(|losses| {
+            .and_then(|mut losses| {
                 if in_place {
                     return Ok(losses);
                 }
                 self.check_target(target, replace)?;
+                // One folder may be reached in two ways, such as with two
+                // connections. Then the move would replace a file with its
+                // own copy, and remove that.
+                if remove_source
+                    && replace.is_some()
+                    && device::is_server(source)
+                    && let Some(name) = staged.file_name()
+                    && device::exists(&source.with_file_name(name))
+                {
+                    let text = "This file and the one to replace are the same.";
+                    return Err(io::Error::other(text).into());
+                }
                 self.place(&staged, target, replace.is_some())?;
+                let mut keep = self.options.keep;
+                keep.permissions |= remove_source;
+                let servers = device::is_server(source) && device::is_server(target);
+                if replace.is_some() && keep.permissions && servers {
+                    // On a server the new one got the owner and permissions of
+                    // the one before. The file is in place, so no failure.
+                    match self
+                        .ops
+                        .finish_folder(source, target, before.modified, keep)
+                    {
+                        Ok(more) => losses.details.extend(more.details),
+                        Err(_) => losses.details.push("its permissions".to_owned()),
+                    }
+                }
                 Ok(losses)
             });
         let losses = match result {
@@ -1239,20 +1312,19 @@ impl<'a> Runner<'a> {
             // A file under that name is not known to be ours.
             Err(halt) if in_place && !copied.get() => return Err(halt),
             Err(halt) => {
-                // A name this unique is ours even when the copy failed.
-                match self.ops.remove_file(&staged) {
-                    // "Not found" says little when the whole drive is gone.
-                    Err(error)
-                        if error.kind() != io::ErrorKind::NotFound
-                            || !staged.parent().is_some_and(is_folder) =>
-                    {
-                        self.report.leftovers.push(staged);
-                    }
-                    _ => {}
+                let on_server = device::is_server(source) || device::is_server(&staged);
+                if on_server && !copied.get() && halt.is_lost() {
+                    // Trying again goes on from here.
+                    self.part = Some(staged);
+                    return Err(halt);
                 }
+                // A name this unique is ours even when the copy failed.
+                self.part = None;
+                self.remove_staged(staged);
                 return Err(halt);
             }
         };
+        self.part = None;
         let mut losses = losses;
         if let Some(id) = id.filter(|_| names > 1) {
             self.copied.insert(id, target.to_path_buf());
@@ -1293,13 +1365,15 @@ impl<'a> Runner<'a> {
             // The copy may have been changed or removed since it was made.
             let same = real_metadata(other).is_ok_and(|m| similar(real_stamp(&m), before));
             if !same || self.ops.hard_link(other, staged).is_err() {
-                unlinked = Some(format!("the hard link to {}", other.display()));
+                unlinked = Some(format!("the hard link to {}", other.shown()));
             }
         }
-        let losses = if other.is_some() && unlinked.is_none() {
+        let mut losses = if other.is_some() && unlinked.is_none() {
             Losses::default()
         } else {
-            let keep = self.options.keep;
+            let mut keep = self.options.keep;
+            // What is only moved to another disk of a server stays the same.
+            keep.permissions |= self.moving && device::is_server(source);
             let mut progress = |bytes: u64| {
                 self.shared.lock().progress.current_bytes = bytes.min(before.size);
                 !self.shared.cancelled()
@@ -1327,8 +1401,13 @@ impl<'a> Runner<'a> {
             return Err(JobError::Verify("the size differs").into());
         }
         // An archive may give no time, and many devices keep none.
-        if before.modified.is_some() && !device::is_on(staged) && !same_time(copy, before) {
-            return Err(JobError::Verify("the modification time differs").into());
+        if before.modified.is_some() && !same_time(copy, before) {
+            // With WebDAV no program can count on it.
+            if device::has_permissions(staged) {
+                losses.details.push("its date".to_owned());
+            } else if !device::is_on(staged) {
+                return Err(JobError::Verify("the modification time differs").into());
+            }
         }
         if self.options.verify == Verify::Contents && !self.same_contents(source, staged)? {
             return Err(JobError::Verify("the contents differ").into());
@@ -1414,6 +1493,13 @@ fn similar(a: Stamp, b: Stamp) -> bool {
 }
 
 fn check_link(path: &Path) -> Result<(), JobError> {
+    if device::is_on(path) {
+        // The rename there moves whatever has this name.
+        return match device::stat(path)? {
+            Some(_) => Ok(()),
+            None => Err(JobError::SourceGone),
+        };
+    }
     if real_metadata(path)?.file_type().is_symlink() {
         Ok(())
     } else {
@@ -1596,6 +1682,7 @@ pub(crate) mod tests {
                 unpack: Unpack::No,
                 into: None,
                 only: None,
+                new_names: false,
             })
             .unwrap();
             plan.decide_all(Choice::Overwrite);

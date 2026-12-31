@@ -305,6 +305,7 @@ pub(crate) mod tests {
             unpack: Unpack::Contents,
             into: None,
             only: None,
+            new_names: false,
         };
         let planner = extracting();
         let mut plan = Planner {

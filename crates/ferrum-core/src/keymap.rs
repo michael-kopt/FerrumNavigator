@@ -99,10 +99,25 @@ pub enum Action {
     MoveTabRight,
     /// In the editor from the settings.
     EditExternally,
+    Permissions,
+    /// The window with the servers.
+    NewConnection,
+    Connections,
+    SendCommand,
+    Containers,
+    /// The same folder as the user root, or as the usual one again.
+    AsRoot,
+    /// Leaves servers, chosen from a list.
+    Disconnect,
+    NewFile,
+    /// The path as programs on the server know it.
+    CopyServerPath,
+    /// A terminal in the folder of the panel, on a server there.
+    Terminal,
 }
 
 impl Action {
-    pub const ALL: [Action; 79] = [
+    pub const ALL: [Action; 89] = [
         Action::Open,
         Action::GoParent,
         Action::SwitchPanel,
@@ -183,6 +198,16 @@ impl Action {
         Action::MoveTabLeft,
         Action::MoveTabRight,
         Action::EditExternally,
+        Action::Permissions,
+        Action::NewConnection,
+        Action::Connections,
+        Action::SendCommand,
+        Action::Containers,
+        Action::AsRoot,
+        Action::Disconnect,
+        Action::NewFile,
+        Action::CopyServerPath,
+        Action::Terminal,
     ];
 
     /// The name used in the settings file (`key.<id>=…`).
@@ -241,6 +266,7 @@ impl Action {
             Action::View => ("view", "View"),
             Action::Edit => ("edit", "Edit"),
             Action::EditExternally => ("edit_external", "Edit in external editor"),
+            Action::Permissions => ("permissions", "Properties"),
             Action::Copy => ("copy", "Copy"),
             Action::Move => ("move", "Move"),
             Action::NewFolder => ("new_folder", "New folder"),
@@ -280,6 +306,15 @@ impl Action {
             Action::Unsorted => ("sort_none", "Unsorted"),
             Action::ReverseSort => ("sort_reverse", "Reversed order"),
             Action::QuickView => ("quick_view", "Quick view panel"),
+            Action::NewConnection => ("new_connection", "New connection"),
+            Action::Connections => ("connections", "Connections list"),
+            Action::SendCommand => ("send_command", "Send command"),
+            Action::Containers => ("containers", "Docker containers"),
+            Action::AsRoot => ("as_root", "Work as root"),
+            Action::Disconnect => ("disconnect", "Disconnect"),
+            Action::NewFile => ("new_file", "New file"),
+            Action::CopyServerPath => ("copy_server_path", "Copy server path"),
+            Action::Terminal => ("terminal", "Open terminal here"),
         }
     }
 }
@@ -505,9 +540,12 @@ impl Default for Keymap {
             (Chord::new(0x5D), A::ContextMenu),
             (Chord::alt(0x76), A::FindFiles),
             (Chord::ctrl(0x51), A::QuickView),
+            (Chord::ctrl(0x50), A::Terminal),
             (Chord::ctrl(0x42), A::BranchView),
             (Chord::ctrl_shift(0x42), A::BranchOptions),
             (Chord::ctrl(0x4D), A::MultiRename),
+            (Chord::ctrl(0x46), A::Connections),
+            (Chord::ctrl(0x44), A::Containers),
             (Chord::shift(0x71), A::Compare),
             (Chord::ctrl(0x71), A::CompareContents),
             (Chord::ctrl_shift(0x53), A::Synchronize),
@@ -515,10 +553,12 @@ impl Default for Keymap {
             (Chord::alt(0x78), A::Unpack),
             (Chord::new(0x73), A::Edit),
             (Chord::alt(0x72), A::EditExternally),
+            (Chord::alt(0x0D), A::Permissions),
             (Chord::new(0x74), A::Copy),
             (Chord::new(0x75), A::Move),
             (Chord::shift(0x75), A::Rename),
             (Chord::new(0x76), A::NewFolder),
+            (Chord::shift(0x73), A::NewFile),
             (Chord::new(0x77), A::Delete),
             (Chord::new(0x2E), A::Delete),
             (Chord::shift(0x77), A::DeletePermanently),

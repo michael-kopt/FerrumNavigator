@@ -60,12 +60,18 @@ fn counted(count: usize, one: &str, many: &str, separator: &str) -> String {
     format!("{} {noun}", group_digits(count as u64, separator))
 }
 
+/// The reason in one line: a status line has no more.
+fn unreadable(error: &str) -> String {
+    let words: Vec<&str> = error.split_whitespace().collect();
+    format!("Cannot read folder: {}", words.join(" "))
+}
+
 /// Status line for a panel.
 pub fn status_line(totals: &Totals, state: &LoadState, separator: &str) -> String {
     let text = summary(totals, true, separator);
     match state {
         LoadState::Loading => text + " \u{2014} loading\u{2026}",
-        LoadState::Failed(error) => format!("Cannot read folder: {error}"),
+        LoadState::Failed(error) => unreadable(error),
         LoadState::Idle | LoadState::Complete | LoadState::Stopped => text,
     }
 }
@@ -85,7 +91,7 @@ pub fn branch_status(
         Listing::Found(found) => Some(found),
     };
     let lead = match state {
-        LoadState::Failed(error) => return format!("Cannot read folder: {error}"),
+        LoadState::Failed(error) => return unreadable(error),
         LoadState::Loading => "INCOMPLETE, scanning (Esc stops)".to_owned(),
         LoadState::Stopped => "INCOMPLETE, stopped".to_owned(),
         LoadState::Idle | LoadState::Complete => match scan {
@@ -261,6 +267,11 @@ mod tests {
             marked_bytes: 0,
             ..totals
         };
+        let failed = LoadState::Failed("Cannot connect to web:\nssh: refused\r\n".to_owned());
+        assert_eq!(
+            status_line(&unmarked, &failed, ","),
+            "Cannot read folder: Cannot connect to web: ssh: refused"
+        );
         assert_eq!(
             status_line(&unmarked, &LoadState::Complete, ","),
             "2.0 KB in 1,200 files, 1 folder"

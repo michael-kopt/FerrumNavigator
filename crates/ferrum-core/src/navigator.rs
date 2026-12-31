@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use crate::branch::{BranchOptions, Found, Listing, after_rename, relative_to};
 use crate::compare::{Comparison, Listed};
+use crate::device;
+use crate::entry::key_of;
 use crate::loader::{Enumerator, LoadEvent, Loader, Side, Waker, Watcher};
 use crate::location;
 use crate::mask::{Filter, Mask};
@@ -590,6 +592,48 @@ impl Navigator {
         effects
     }
 
+    /// Takes all tabs out of places that are `gone`: the shown ones back to
+    /// where they were before, the others to `home`. A tab locked to a folder
+    /// that is still there goes to that and stays locked.
+    pub fn leave(&mut self, gone: &dyn Fn(&Path) -> bool, home: &Path) -> Effects {
+        let mut effects = Effects::default();
+        for side in [Side::Left, Side::Right] {
+            let at = side.index();
+            for index in 0..self.tabs[at].list.len() {
+                if !self.tab_location(side, index).is_some_and(gone) {
+                    continue;
+                }
+                let shown = index == self.tabs[at].active;
+                let tab = &mut self.tabs[at].list[index];
+                let own = match &tab.tag.lock {
+                    TabLock::Home(own) if !gone(own) => Some(own.clone()),
+                    _ => None,
+                };
+                if own.is_none() {
+                    tab.tag.lock = TabLock::Open;
+                }
+                effects.tabs[at] = true;
+                if !shown {
+                    tab.state = TabState {
+                        location: Some(own.unwrap_or_else(|| home.to_path_buf())),
+                        sort: tab.state.sort,
+                        ..TabState::default()
+                    };
+                    continue;
+                }
+                let before = self.history[at].back.iter().rev();
+                let before = before.map(|place| &place.path);
+                let before = before.into_iter().find(|path| !device::is_on(path));
+                let to = own.as_ref().or(before).map_or(home, PathBuf::as_path);
+                let to = to.to_path_buf();
+                let moved = self.navigate(side, to, None);
+                effects.panels[at] = moved.panels[at].clone();
+                effects.failed[at] = moved.failed[at];
+            }
+        }
+        effects
+    }
+
     fn place(&self, side: Side) -> Option<Place> {
         let (path, focus) = self.panel(side).place()?;
         Some(Place { path, focus })
@@ -942,14 +986,17 @@ impl Navigator {
         let side = self.active;
         let panel = &mut self.panels[side.index()];
         let root = panel.location().map(|at| {
-            let mut root = at.to_string_lossy().to_lowercase();
+            let mut root = key_of(Some(at), at);
             if !root.ends_with(['\\', '/']) {
                 root.push(std::path::MAIN_SEPARATOR);
             }
             root
         });
         let keys = lines.iter().map(|line| {
-            let line = line.trim_end_matches(['\\', '/']).to_lowercase();
+            let line = key_of(
+                panel.location(),
+                Path::new(line.trim_end_matches(['\\', '/'])),
+            );
             let below = root.as_ref().and_then(|root| line.strip_prefix(root));
             below.map(str::to_owned).unwrap_or(line)
         });
@@ -1028,7 +1075,7 @@ impl Navigator {
             let panel = &mut self.panels[side.index()];
             if hide_same {
                 let same = found.same_paths[side.index()].iter();
-                let same = same.map(|path| path.to_string_lossy().to_lowercase());
+                let same = same.map(|path| key_of(panel.location(), path));
                 let filter = Filter::except_same(same.collect());
                 effects.panel(side).merge(panel.show_only(Some(filter)));
             }
@@ -1215,7 +1262,9 @@ fn tabs_changed(side: Side) -> Effects {
 }
 
 fn same_place(a: &Path, b: &Path) -> bool {
-    a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    a == b
+        || (!device::is_server(a)
+            && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
 }
 
 /// A tab's label: the folder name, or the drive or share for a root.
@@ -1713,6 +1762,54 @@ mod tests {
             name: name.map(str::to_owned),
             lock,
         }
+    }
+
+    #[test]
+    fn leaving_a_place_moves_its_tabs() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/".into(), None);
+        nav.navigate(Side::Right, "/".into(), None);
+        settle(&mut nav, &rx);
+        nav.navigate(Side::Left, "/docs".into(), None);
+        settle(&mut nav, &rx);
+        nav.execute(Command::NewTab);
+        nav.set_tab_tag(Side::Left, 0, tag(None, TabLock::Folder));
+        nav.set_tab_tag(Side::Left, 1, tag(None, TabLock::Folder));
+        let gone = |path: &Path| path.starts_with("/docs");
+        let effects = nav.leave(&gone, Path::new("/home"));
+        assert!(effects.tabs[0] && !effects.tabs[1]);
+        settle(&mut nav, &rx);
+        assert_eq!(nav.tab_location(Side::Left, 0), Some(Path::new("/home")));
+        // Back to where it was before, and in the same tab.
+        assert_eq!(nav.tab_location(Side::Left, 1), Some(Path::new("/")));
+        assert_eq!(nav.tab_location(Side::Right, 0), Some(Path::new("/")));
+        assert_eq!(nav.tab_tag(Side::Left, 1).lock, TabLock::Open);
+    }
+
+    #[test]
+    fn leaving_a_place_keeps_locks_to_other_folders() {
+        let (mut nav, rx) = navigator();
+        nav.navigate(Side::Left, "/".into(), None);
+        settle(&mut nav, &rx);
+        nav.navigate(Side::Left, "/docs".into(), None);
+        settle(&mut nav, &rx);
+        for _ in 0..2 {
+            nav.execute(Command::NewTab);
+        }
+        let to = |path: &str| TabLock::Home(path.into());
+        nav.set_tab_tag(Side::Left, 0, tag(None, to("/a")));
+        nav.set_tab_tag(Side::Left, 1, tag(None, to("/docs")));
+        nav.set_tab_tag(Side::Left, 2, tag(Some("mine"), to("/a")));
+        let gone = |path: &Path| path.starts_with("/docs");
+        nav.leave(&gone, Path::new("/home"));
+        settle(&mut nav, &rx);
+        let there = |index| nav.tab_location(Side::Left, index).unwrap();
+        let lock = |index| nav.tab_tag(Side::Left, index).lock.clone();
+        assert_eq!((there(0), lock(0)), (Path::new("/a"), to("/a")));
+        // This one belonged to what is gone.
+        assert_eq!((there(1), lock(1)), (Path::new("/home"), TabLock::Open));
+        assert_eq!((there(2), lock(2)), (Path::new("/a"), to("/a")));
+        assert_eq!(nav.tab_tag(Side::Left, 2).name.as_deref(), Some("mine"));
     }
 
     #[test]

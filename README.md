@@ -9,6 +9,9 @@ A keyboard-driven file manager with two panels for Windows 11 (x64), written in 
 - Copy, move and rename with a preview of conflicts before anything is written
 - ZIP, TAR and 7z archives as folders; packs ZIP, 7z, TAR, TGZ and GZ; RAR with the command-line programs `UnRAR.exe` (free, unpacks) and `Rar.exe` (trial, packs), which are not included, also for archives with a password
 - Files on Android phones, tablets and cameras, connected by USB or linked with Phone Link
+- Servers over SSH (SFTP), with the SSH client, the keys and the `~/.ssh/config` of Windows; browse, view, copy and move both ways, going on after a lost connection; copy within a server, which does it by itself, and from one server to another; rename, delete, owner, group and permissions, and editing there, also with your own editor; send commands; work as root through `sudo`
+- Servers with WebDAV over HTTPS or HTTP: browse, view, edit, copy and move both ways, rename and delete
+- Docker containers on this computer and on servers with SSH: their files in a panel, without anything installed in them
 - Pictures in the viewer and the quick view, also HEIC, WebP, AVIF and RAW, as far as Windows has the decoders
 - Multi-rename with undo, branch view, tabs, quick filter and file search
 - Compare panels, and synchronize folders one way or both ways
@@ -52,7 +55,7 @@ You need Rust and the Visual Studio Build Tools (MSVC, Windows SDK).
 .\scripts\smoke-test.ps1   # starts the packaged fn.exe and closes it
 ```
 
-The live suites in `scripts\live` start the program and drive it as a user would. They take the keyboard, the mouse and the screen for about 15 minutes, so a virtual machine is the better place for them. Everything they write stays in `local\`, which git ignores; only the suite `device` writes elsewhere, to a memory stick named `STICK` if one is connected:
+The live suites in `scripts\live` start the program and drive it as a user would. They take the keyboard, the mouse and the screen for about 15 minutes, so a virtual machine is the better place for them. Everything they write stays in `local\`, which git ignores; only three write elsewhere: `device` to a memory stick named `STICK` if one is connected, and `server` and `docker`, which run in the virtual machine only and need the Windows feature "OpenSSH Server" there:
 
 ```powershell
 .\scripts\live\make-fixtures.ps1             # once: the folders they browse

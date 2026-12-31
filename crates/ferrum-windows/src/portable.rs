@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use ferrum_core::device::{self, Devices, Sink, usable_name};
+use ferrum_core::device::{self, Contents, Devices, Sink, usable_name};
 use ferrum_core::{Attributes, Entry, EntryKind};
 use windows::Win32::Devices::PortableDevices::*;
 use windows::Win32::Foundation::{
@@ -965,7 +965,7 @@ impl Devices for Portable {
         path: &Path,
         size: u64,
         modified: Option<SystemTime>,
-        from: &mut dyn Read,
+        from: &mut dyn Contents,
     ) -> io::Result<()> {
         self.on(path, |phone| phone.write(path, size, modified, from))
     }

@@ -37,7 +37,9 @@ fn copy(path: &Path, folder: &Path, cancel: &AtomicBool) -> io::Result<PathBuf> 
     let entry = device::stat(path)?.ok_or_else(gone)?;
     fs::create_dir_all(folder)?;
     // Programs go by the extension, and show the name.
-    let target = folder.join(path.file_name().ok_or_else(gone)?);
+    // A name from a server may be one that Windows cannot have.
+    let name = path.file_name().ok_or_else(gone)?.to_string_lossy();
+    let target = folder.join(device::usable_name(&name));
     let copied = (|| {
         let mut file = File::create_new(&target)?;
         device::read(path, &mut |piece| {

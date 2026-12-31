@@ -40,7 +40,7 @@ Check 'the old settings.ini becomes fn.ini' ((Test-Path $ini) -and -not (Test-Pa
 $light = BarLight
 $bar = [W]::GetMenu($main); $ticked = 0
 foreach ($m in 0..5) { $sub = [W]::GetSubMenu($bar, $m); foreach ($i in 0..([W]::GetMenuItemCount($sub) - 1)) { if ([S]::GetMenuState($sub, $i, 0x400) -band 8) { $ticked++ } } }
-$options = [W]::GetSubMenu($bar, 5); $texts = @(0..([W]::GetMenuItemCount($options) - 1) | ForEach-Object { [W]::MenuText($options, $_) }) -join '|'
+$options = [W]::GetSubMenu($bar, 6); $texts = @(0..([W]::GetMenuItemCount($options) - 1) | ForEach-Object { [W]::MenuText($options, $_) }) -join '|'
 Check 'the menus have no check marks, and lead to the settings' ($ticked -eq 0 -and $texts -match '^Settings\|') "ticked=$ticked options='$texts'"
 Chord @(0x12) 0x56; Picture $main 'menu-light'; Chord @() 0x1B; Chord @() 0x1B
 

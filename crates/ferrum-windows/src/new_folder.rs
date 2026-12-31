@@ -5,12 +5,12 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
-    EM_GETSEL, EM_REPLACESEL, EM_SETSEL, WC_BUTTONW, WC_COMBOBOXW, WC_STATICW,
+    EM_GETSEL, EM_REPLACESEL, EM_SETSEL, WC_BUTTONW, WC_COMBOBOXW, WC_EDITW, WC_STATICW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_ADDSTRING, CBS_AUTOHSCROLL, CBS_DROPDOWN, SendMessageW, SetWindowTextW, WS_TABSTOP,
-    WS_VSCROLL,
+    CB_ADDSTRING, CBS_AUTOHSCROLL, CBS_DROPDOWN, ES_AUTOHSCROLL, SendMessageW, SetWindowTextW,
+    WS_TABSTOP, WS_VSCROLL,
 };
 use windows::core::HSTRING;
 
@@ -32,6 +32,47 @@ const FIRST: [(&str, &str); 4] = [
     ("[YMD]", "Date"),
     ("[hms]", "Time"),
 ];
+
+/// Asks for the name of a new file. `check` is as below.
+pub fn ask_file<T>(owner: HWND, check: &dyn Fn(&str) -> Result<T, String>) -> Option<T> {
+    let answer = RefCell::new(None);
+    let build = |dialog: HWND| {
+        child(
+            dialog,
+            WC_STATICW,
+            "&New file:",
+            0,
+            ID_LABEL,
+            [7, 7, 262, 9],
+        );
+        let style = WS_TABSTOP.0 | ES_AUTOHSCROLL as u32;
+        child(dialog, WC_EDITW, "", style, ID_NAME, [7, 20, 262, 14]);
+        buttons(dialog);
+        // SAFETY: goes to a live child.
+        let _ = unsafe { SetFocus(Some(item(dialog, ID_NAME))) };
+    };
+    let ready = |dialog: HWND| match check(&get_text(item(dialog, ID_NAME))) {
+        Ok(made) => {
+            answer.replace(Some(made));
+            true
+        }
+        Err(why) => {
+            dialogs::warn(dialog, ferrum_core::APP_NAME, &why);
+            // SAFETY: goes to a live child.
+            let _ = unsafe { SetFocus(Some(item(dialog, ID_NAME))) };
+            false
+        }
+    };
+    let dialog = Dialog {
+        title: "New file",
+        build: &build,
+        on: &|_, _| {},
+        ready: &ready,
+        leave: &|_| true,
+    };
+    let ok = dialogs::run(owner, (276, 64), &dialog);
+    answer.take().filter(|_| ok)
+}
 
 /// Asks for a name, offering `name` and what was `typed` before. The window
 /// stays until `check` accepts what is typed. Returns that, and what `check`
@@ -88,6 +129,7 @@ pub fn ask<T>(
         build: &build,
         on: &on,
         ready: &ready,
+        leave: &|_| true,
     };
     let ok = dialogs::run(owner, (276, 64), &dialog);
     answer.take().filter(|_| ok)
@@ -110,6 +152,11 @@ fn build(dialog: HWND, typed: &[String]) {
     let place = [250, 19, 19, 15];
     child(dialog, WC_BUTTONW, "&+", tab, ID_PLACEHOLDERS, place);
     crate::accessible::name(item(dialog, ID_PLACEHOLDERS), "Placeholders");
+    buttons(dialog);
+}
+
+fn buttons(dialog: HWND) {
+    let tab = WS_TABSTOP.0;
     let default = tab | BS_DEFPUSHBUTTON;
     let place = [153, 43, 56, 14];
     child(dialog, WC_BUTTONW, "OK", default, ID_OK, place);

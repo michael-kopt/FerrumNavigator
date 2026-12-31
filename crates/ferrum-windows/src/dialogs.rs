@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DLGTEMPLATE, DM_SETDEFID, DS_CENTER, DS_SETFONT,
     DestroyMenu, DialogBoxIndirectParamW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
     ES_NOHIDESEL, ES_READONLY, EndDialog, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect,
-    GetDlgItem, GetParent, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HMENU,
+    GetDlgItem, GetParent, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HMENU, LBN_DBLCLK,
     MB_ICONWARNING, MF_GRAYED, MF_SEPARATOR, MF_STRING, MapDialogRect, MoveWindow, SM_CXVSCROLL,
     SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WINDOW_EX_STYLE,
@@ -98,6 +98,8 @@ pub fn menu_below(owner: HWND, button: HWND, items: &[MenuItem]) -> Option<usize
 
 pub enum Event<'a> {
     Command(u16),
+    /// A double click on an item of a list.
+    Double(u16),
     Tick,
     /// A control that is drawn by the program.
     Draw(&'a DRAWITEMSTRUCT),
@@ -109,6 +111,8 @@ pub struct Dialog<'a> {
     pub on: &'a dyn Fn(HWND, Event),
     /// Asked when OK is pressed; `false` leaves the window open.
     pub ready: &'a dyn Fn(HWND) -> bool,
+    /// The same for Cancel and Esc.
+    pub leave: &'a dyn Fn(HWND) -> bool,
 }
 
 /// Runs a modal dialog of a size in dialog units. Returns whether it was
@@ -177,7 +181,13 @@ extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             if id == ID_OK && !(dialog.ready)(hwnd) {
                 return 1;
             }
-            (dialog.on)(hwnd, Event::Command(id));
+            if id == ID_CANCEL && !(dialog.leave)(hwnd) {
+                return 1;
+            }
+            match (wparam.0 >> 16) as u32 {
+                LBN_DBLCLK => (dialog.on)(hwnd, Event::Double(id)),
+                _ => (dialog.on)(hwnd, Event::Command(id)),
+            }
             if matches!(id, ID_OK | ID_CANCEL | ID_YES | ID_NO) {
                 // SAFETY: ends this modal dialog.
                 let _ = unsafe { EndDialog(hwnd, id as isize) };
@@ -342,6 +352,21 @@ pub fn ask_save(owner: HWND, title: &str, text: &str) -> Option<bool> {
     }
 }
 
+/// Offers up to three answers and gives the number of the chosen one; `None`
+/// after Esc.
+pub fn choose(owner: HWND, text: &str, answers: &[&str], weight: Weight) -> Option<usize> {
+    let ids = [ID_YES, ID_NO, ID_CANCEL];
+    let buttons: Vec<_> = answers.iter().copied().zip(ids).collect();
+    let tone = match weight {
+        Weight::Plain => Tone::Plain,
+        _ => Tone::Warning,
+    };
+    let chosen = message(owner, ferrum_core::APP_NAME, text, tone, &buttons, 0);
+    let at = ids.iter().position(|&id| chosen == id as isize)?;
+    // Esc is the last one, too, where it has a button.
+    (at < answers.len()).then_some(at)
+}
+
 /// Waits for the user to have done something.
 pub fn proceed(owner: HWND, title: &str, text: &str) -> bool {
     let buttons = [("OK", ID_OK), ("Cancel", ID_CANCEL)];
@@ -368,6 +393,7 @@ fn message(
         build: &|dialog| build_message(dialog, owner, text, tone, buttons, default),
         on: &|_, _| {},
         ready: &|_| true,
+        leave: &|_| true,
     };
     run_to_end(owner, (200, 60), &dialog)
 }
@@ -601,6 +627,7 @@ pub fn show_text(owner: HWND, title: &str, text: &str) {
         build: &build,
         on: &|_, _| {},
         ready: &|_| true,
+        leave: &|_| true,
     };
     run(owner, (420, 260), &dialog);
 }
@@ -684,6 +711,7 @@ pub fn ask_range(owner: HWND, text: &str) -> Option<String> {
         build: &build,
         on: &on,
         ready: &|_| true,
+        leave: &|_| true,
     };
     let ok = run(owner, (240, 104), &dialog);
     answer.take().filter(|_| ok)

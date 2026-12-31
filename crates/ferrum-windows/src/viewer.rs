@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ferrum_core::device::Shown;
 use ferrum_core::edit::Editor;
 use ferrum_core::edit::bytes::{Disk, Memory, Shared, Source};
 use ferrum_core::picture::{HEAD, Kind};
@@ -90,7 +91,7 @@ pub fn open(subject: Subject, others: Vec<PathBuf>, near: HWND) -> Result<(), St
 }
 
 fn cannot_view(path: &Path, error: &str) -> String {
-    format!("Cannot view {}:\n{error}", path.display())
+    format!("Cannot view {}:\n{error}", path.shown())
 }
 
 /// The font of file contents for the DPI of a window, which the caller

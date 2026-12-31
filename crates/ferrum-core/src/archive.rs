@@ -1127,6 +1127,7 @@ mod tests {
                 unpack,
                 into: None,
                 only: None,
+                new_names: false,
             };
             let planner = Planner {
                 enumerator: &self.ops(),

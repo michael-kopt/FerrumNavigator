@@ -2,10 +2,12 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use crate::device;
+
 /// Resolves a location typed into the path bar against the panel's current
 /// location. Accepts surrounding quotes, `/` as a separator, a bare drive
 /// (`d:`), root-relative paths (`\temp`, on the current drive) and paths
-/// relative to the current location. `.` and `..` are resolved by name,
+/// relative to the current location, and servers (`ssh://nas/etc`). `.` and `..` are resolved by name,
 /// never above the root. Returns `None` for empty input, or for a relative
 /// path with no current location.
 pub fn resolve_input(current: Option<&Path>, input: &str) -> Option<PathBuf> {
@@ -16,6 +18,12 @@ pub fn resolve_input(current: Option<&Path>, input: &str) -> Option<PathBuf> {
         .unwrap_or(text)
         .trim();
     if text.is_empty() {
+        return None;
+    }
+    if let Some(address) = device::typed(text) {
+        return Some(normalize(&address));
+    }
+    if text.contains("://") {
         return None;
     }
     let mut text = text.replace('/', "\\");

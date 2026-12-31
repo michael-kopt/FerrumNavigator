@@ -31,11 +31,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use crate::device;
+use crate::device::Shown;
 use crate::entry::Entry;
 use crate::fileops::name_problem;
 use crate::loader::Enumerator;
 use crate::location::resolve_input;
 use crate::mask::Mask;
+use crate::servers::{self, Odd};
 
 /// Folders nested deeper than this are refused; real trees stay far below.
 const MAX_DEPTH: usize = 512;
@@ -93,13 +95,13 @@ pub fn destination_from(
         (_, Some(NodeKind::Folder)) => Destination::Folder(path),
         (Some(_), _) => Destination::As(path),
         (None, None) => Destination::Folder(path),
-        (None, Some(_)) => return Err(format!("{} is not a folder.", path.display())),
+        (None, Some(_)) => return Err(format!("{} is not a folder.", path.shown())),
     };
     let (parent, name) = match &result {
         Destination::Folder(path) => (path.as_path(), None),
         Destination::As(path) => match (path.parent(), path.file_name()) {
             (Some(parent), Some(name)) => (parent, Some(name)),
-            _ => return Err(format!("{} is not available.", path.display())),
+            _ => return Err(format!("{} is not available.", path.shown())),
         },
     };
     if let Some(problem) = name.and_then(|n| name_problem(&n.to_string_lossy())) {
@@ -126,7 +128,7 @@ pub fn common_folder(paths: &[PathBuf]) -> Option<(PathBuf, Vec<OsString>)> {
 /// Folder or file at `path`, following links.
 fn kind_at(path: &Path) -> Result<Option<NodeKind>, String> {
     if device::is_on(path) {
-        let there = device::stat(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let there = device::stat(path).map_err(|error| format!("{}: {error}", path.shown()))?;
         return Ok(there.map(|entry| match entry.is_dir() {
             true => NodeKind::Folder,
             false => NodeKind::File,
@@ -145,7 +147,7 @@ fn kind_at(path: &Path) -> Result<Option<NodeKind>, String> {
         {
             Ok(None)
         }
-        Err(error) => Err(format!("{}: {error}", path.display())),
+        Err(error) => Err(format!("{}: {error}", path.shown())),
     }
 }
 
@@ -158,7 +160,7 @@ fn missing_folders(folder: &Path) -> Result<Vec<PathBuf>, String> {
                 missing.reverse();
                 return Ok(missing);
             }
-            Some(_) => return Err(format!("{} is not a folder.", ancestor.display())),
+            Some(_) => return Err(format!("{} is not a folder.", ancestor.shown())),
             None => {
                 if let Some(problem) = ancestor
                     .file_name()
@@ -170,7 +172,7 @@ fn missing_folders(folder: &Path) -> Result<Vec<PathBuf>, String> {
             }
         }
     }
-    Err(format!("{} is not available.", folder.display()))
+    Err(format!("{} is not available.", folder.shown()))
 }
 
 /// Whether the sources are archives to unpack, rather than to copy.
@@ -201,6 +203,8 @@ pub struct Request {
     pub into: Option<PathBuf>,
     /// Only files that this mask keeps, and the folders they are in.
     pub only: Option<Mask>,
+    /// Files from a server whose names cannot be used here get others.
+    pub new_names: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +329,12 @@ pub enum Reason {
     LinkInArchive,
     LinkIntoArchive,
     LinkToDevice,
+    LinkToServer,
+    /// Followed, it might lead around in a circle.
+    LinkToFolder,
+    BrokenLink,
+    /// A device, a pipe or a socket.
+    Special,
     /// An archive cannot be packed into itself.
     ArchiveItself,
     NotAnArchive,
@@ -346,6 +356,10 @@ impl std::fmt::Display for Reason {
             Reason::LinkInArchive => "links in archives are not unpacked",
             Reason::LinkIntoArchive => "links are not packed",
             Reason::LinkToDevice => "the device cannot have links",
+            Reason::LinkToServer => "links are not copied to servers",
+            Reason::LinkToFolder => "it is a link to a folder: open it and copy what is in it",
+            Reason::BrokenLink => "it is a link that leads nowhere",
+            Reason::Special => "it is a device or a pipe, not a file",
             Reason::ArchiveItself => "it is the archive being written",
             Reason::NotAnArchive => "it is not an archive that can be opened",
             Reason::Hidden(what) => return write!(f, "not everything in it: {what}"),
@@ -525,6 +539,8 @@ pub struct Plan {
     nodes: Vec<Node>,
     roots: Vec<usize>,
     refused: Vec<Refusal>,
+    /// Whether [`Request::new_names`] could help.
+    names_can_change: bool,
 }
 
 /// Case-folded components, for comparing paths the way Windows does.
@@ -532,6 +548,21 @@ fn folded(path: &Path) -> Vec<String> {
     path.components()
         .map(|c| fold_name(c.as_os_str()))
         .collect()
+}
+
+/// The same where two places are compared. Servers tell `a` from `A`, but for
+/// their own names.
+fn compared(path: &Path, exact: bool) -> Vec<String> {
+    match exact {
+        false => folded(path),
+        true => path
+            .components()
+            .map(|part| match part {
+                Component::Normal(name) => name.to_string_lossy().into_owned(),
+                other => fold_name(other.as_os_str()),
+            })
+            .collect(),
+    }
 }
 
 fn fold_name(name: &OsStr) -> String {
@@ -556,6 +587,14 @@ fn real_path(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn kind_of(dir: &Path, entry: &Entry) -> io::Result<NodeKind> {
+    if device::is_server(dir) {
+        // A link to a file is like that file, and no other can be made.
+        return Ok(match servers::odd(entry) {
+            Some(_) => NodeKind::Link,
+            None if entry.is_dir() => NodeKind::Folder,
+            None => NodeKind::File,
+        });
+    }
     // Not every reparse point is a link: cloud and deduplicated files have
     // one too, and read like ordinary files.
     if entry.attributes().reparse_point
@@ -623,6 +662,9 @@ struct Walk<'a> {
     /// The items are, or will be, on a device that is no drive.
     from_device: bool,
     to_device: bool,
+    from_server: bool,
+    to_server: bool,
+    new_names: bool,
     /// Items that need no merging move by a rename.
     rename: bool,
     only: Option<&'a Mask>,
@@ -631,8 +673,14 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// Whether an item can have this name at the destination.
     fn takes(&self, name: &OsStr) -> bool {
-        (self.archive.is_none() && !self.from_device || usable(name))
-            && (self.into.is_none() || name.to_str().is_some())
+        let fits = match (self.archive, self.from_device) {
+            (None, false) => true,
+            // Within one server.
+            (None, true) if self.to_server => true,
+            (None, true) if self.from_server => servers::fits_here(name),
+            _ => usable(name),
+        };
+        fits && (self.into.is_none() || name.to_str().is_some())
     }
 
     /// Whether the mask lets an item through.
@@ -642,11 +690,40 @@ impl Walk<'_> {
             .is_none_or(|mask| mask.keeps(&name.to_string_lossy(), folder))
     }
 
-    /// Why links stay behind, where they do.
-    fn no_links(&self) -> Option<Reason> {
+    /// Whether the user wants links to be left out, and this is one.
+    fn skips(&self, entry: &Entry, kind: NodeKind) -> bool {
+        self.links == Links::Skip
+            && match self.from_server {
+                true => entry.attributes().reparse_point,
+                false => kind == NodeKind::Link,
+            }
+    }
+
+    /// Why a link stays behind, where it does.
+    fn no_link(&self, entry: &Entry) -> Option<Reason> {
+        if self.from_server && self.to_server && self.rename {
+            // A rename there moves the link itself.
+            return None;
+        }
+        if self.from_server {
+            return servers::odd(entry).map(|odd| match odd {
+                Odd::LinkToFolder => Reason::LinkToFolder,
+                Odd::BrokenLink => Reason::BrokenLink,
+                Odd::Special => Reason::Special,
+            });
+        }
         let from = self.archive.map(|_| Reason::LinkInArchive);
         from.or(self.into.map(|_| Reason::LinkIntoArchive))
+            .or(self.to_server.then_some(Reason::LinkToServer))
             .or(self.to_device.then_some(Reason::LinkToDevice))
+    }
+
+    /// How names at the destination are compared. Servers tell `a` from `A`.
+    fn key(&self, name: &OsStr) -> String {
+        match self.to_server {
+            true => name.to_string_lossy().into_owned(),
+            false => fold_name(name),
+        }
     }
 }
 
@@ -669,15 +746,15 @@ impl Planner<'_> {
     pub(crate) fn missing_in(&self, archive: &Path, folder: &Path) -> Result<Vec<PathBuf>, String> {
         let parent = archive.parent().unwrap_or(archive);
         if kind_at(parent)? != Some(NodeKind::Folder) {
-            return Err(format!("The folder {} does not exist.", parent.display()));
+            return Err(format!("The folder {} does not exist.", parent.shown()));
         }
         let mut path = archive.to_path_buf();
         let mut there = match kind_at(archive)? {
             Some(NodeKind::File) => true,
-            Some(_) => return Err(format!("{} is a folder.", archive.display())),
+            Some(_) => return Err(format!("{} is a folder.", archive.shown())),
             None => false,
         };
-        let failed = |error: io::Error| format!("{}: {error}", archive.display());
+        let failed = |error: io::Error| format!("{}: {error}", archive.shown());
         if there {
             // Any question shows whether the archive can be read.
             self.enumerator
@@ -694,7 +771,7 @@ impl Planner<'_> {
                         Some(entry) if entry.is_dir() => true,
                         Some(_) => {
                             let file = path.join(name);
-                            return Err(format!("{} is not a folder.", file.display()));
+                            return Err(format!("{} is not a folder.", file.shown()));
                         }
                         None => false,
                     };
@@ -711,7 +788,18 @@ impl Planner<'_> {
     }
 
     /// Why files cannot go straight from or to a device that is no drive.
-    fn no_way_for_device(&self, request: &Request, target: &Path) -> Option<&'static str> {
+    fn no_way_for_device(&self, request: &Request, target: &Path) -> Option<String> {
+        let ends = [&*request.folder, target];
+        let mut ends = ends.into_iter().chain(request.into.as_deref());
+        let on_server = ends.any(device::is_server);
+        let why = self.no_way_to_device(request, target)?;
+        Some(match on_server {
+            true => why.replace("a device", "a server"),
+            false => why.to_owned(),
+        })
+    }
+
+    fn no_way_to_device(&self, request: &Request, target: &Path) -> Option<&'static str> {
         if request.operation == Operation::Move
             && device::is_kept(&request.folder)
             && (request.into.is_some() || !device::is_kept(target))
@@ -737,13 +825,22 @@ impl Planner<'_> {
         if !to {
             return None;
         }
-        if device::is_root(target) {
+        if device::is_root(target) && !device::is_server(target) {
             return Some(device::ONLY_STORAGES);
         }
         if request.unpack != Unpack::No || self.enumerator.archive_of(&request.folder).is_some() {
             return Some(
                 "Files in an archive cannot go straight to a device. Copy them to a folder on \
                  this computer first.",
+            );
+        }
+        if device::is_server(&request.folder) && device::is_server(target) {
+            return None;
+        }
+        if from && (device::is_server(&request.folder) || device::is_server(target)) {
+            return Some(
+                "Files cannot go straight from a phone to a server, or back. Copy them to a \
+                 folder on this computer first.",
             );
         }
         let renames =
@@ -772,13 +869,13 @@ impl Planner<'_> {
                 _ => {
                     return Err(PlanError::Destination(format!(
                         "{} cannot be the destination.",
-                        path.display()
+                        path.shown()
                     )));
                 }
             },
         };
         if let Some(why) = self.no_way_for_device(request, &target) {
-            return Err(PlanError::Destination(why.to_owned()));
+            return Err(PlanError::Destination(why));
         }
         let target_folder = target.clone();
         let missing = match &request.into {
@@ -796,8 +893,10 @@ impl Planner<'_> {
             .and_then(|first| first.parent())
             .unwrap_or(&target)
             .to_path_buf();
-        let real_folder = folded(&real_path(&request.folder));
-        let real_target = folded(&real_path(&target));
+        let to_server = device::is_server(&target);
+        let exact = to_server && device::is_server(&request.folder);
+        let real_folder = compared(&real_path(&request.folder), exact);
+        let real_target = compared(&real_path(&target), exact);
         let mut plan = Plan {
             operation: request.operation,
             folder: request.folder.clone(),
@@ -806,6 +905,7 @@ impl Planner<'_> {
             nodes: Vec::new(),
             roots: Vec::new(),
             refused: Vec::new(),
+            names_can_change: device::is_server(&request.folder) && !request.new_names,
         };
         let mut taken = HashSet::new();
         // By source folder: one below may be another volume, mounted there.
@@ -850,6 +950,20 @@ impl Planner<'_> {
         }
         let names = if contents { &inside } else { &request.names };
         let keep_paths = request.keep_paths && !contents;
+        let below = |name: &Path| match (keep_paths, name.file_name()) {
+            (false, Some(last)) => PathBuf::from(last),
+            _ => name.to_path_buf(),
+        };
+        // Names that are given up only for an item that can have them.
+        let natural: HashSet<Vec<String>> = match request.new_names {
+            true => names
+                .iter()
+                .map(Path::new)
+                .filter(|name| name.file_name().is_some_and(servers::fits_here))
+                .map(|name| folded(&below(name)))
+                .collect(),
+            false => HashSet::new(),
+        };
         for name in names {
             self.check_cancel()?;
             let source = request.folder.join(name);
@@ -867,6 +981,9 @@ impl Planner<'_> {
                 into: request.into.as_deref(),
                 from_device: device::is_on(&request.folder),
                 to_device: device::is_on(&target_folder),
+                from_server: device::is_server(&request.folder),
+                to_server: device::is_server(&target_folder),
+                new_names: request.new_names && device::is_server(&request.folder),
                 only: request.only.as_ref(),
                 rename: request.operation == Operation::Move
                     && request.into.is_none()
@@ -879,7 +996,17 @@ impl Planner<'_> {
                 parts.next().is_some()
                     && path.components().all(|c| matches!(c, Component::Normal(_)))
             };
-            let own = unpack.then(|| own_folder(name));
+            let mut own = unpack.then(|| own_folder(name));
+            if let (true, None, Some(last)) = (walk.new_names, &new_name, name.file_name()) {
+                let to = below(name);
+                if !walk.takes(last) || taken.contains(&folded(&to)) {
+                    let other = other_name(last, &mut |other| {
+                        let other = folded(&to.with_file_name(other));
+                        !natural.contains(&other) && !taken.contains(&other)
+                    });
+                    own = Some(name.with_file_name(other));
+                }
+            }
             let place = if !plain(name) {
                 Err(Reason::BadName)
             } else if keep_paths && new_name.is_none() {
@@ -907,7 +1034,7 @@ impl Planner<'_> {
             let added = place
                 .and_then(|place| self.check_root(&plan, &walk, &place, &real_folder, &real_target))
                 .and_then(|node| {
-                    if taken.insert(folded(&target_name)) {
+                    if taken.insert(compared(&target_name, to_server)) {
                         Ok(node)
                     } else {
                         Err(Reason::SameTarget)
@@ -1048,7 +1175,8 @@ impl Planner<'_> {
             return Err(Reason::BadName);
         }
 
-        let within = |folder: &[String], path: &Path| [folder, &folded(path)].concat();
+        let exact = walk.from_server && walk.to_server;
+        let within = |folder: &[String], path: &Path| [folder, &compared(path, exact)].concat();
         let source = within(real_folder, place.name);
         let target = within(real_target, &place.target);
         let same = source == target;
@@ -1071,10 +1199,10 @@ impl Planner<'_> {
         if !same && over {
             return Err(Reason::OverItsParent);
         }
-        if kind == NodeKind::Link && walk.links == Links::Skip || !walk.wants(&name, kind) {
+        if walk.skips(&entry, kind) || !walk.wants(&name, kind) {
             return Ok(None);
         }
-        if let (NodeKind::Link, Some(reason)) = (kind, walk.no_links()) {
+        if let (NodeKind::Link, Some(reason)) = (kind, walk.no_link(&entry)) {
             return Err(reason);
         }
         let mut existing = None;
@@ -1089,8 +1217,8 @@ impl Planner<'_> {
             // Also when one of them was reached by a short (8.3) name.
             if kind != NodeKind::Link
                 && there_kind != NodeKind::Link
-                && folded(&real_path(&from.join(&name)))
-                    == folded(&real_path(&into.join(&target_name)))
+                && compared(&real_path(&from.join(&name)), exact)
+                    == compared(&real_path(&into.join(&target_name)), exact)
             {
                 return Err(Reason::OntoItself);
             }
@@ -1180,7 +1308,7 @@ impl Planner<'_> {
             refuse(plan, source.to_path_buf(), Reason::TooDeep);
             return Ok(());
         }
-        let entries = match self.list(source)? {
+        let mut entries = match self.list(source)? {
             Ok(entries) => entries,
             Err(error) => {
                 plan.nodes[id].left_out = true;
@@ -1194,7 +1322,7 @@ impl Planner<'_> {
         if plan.nodes[id].merges() {
             match self.list(target)? {
                 Ok(entries) => {
-                    there.extend(entries.into_iter().map(|e| (fold_name(e.name()), e)));
+                    there.extend(entries.into_iter().map(|e| (walk.key(e.name()), e)));
                 }
                 Err(error) => {
                     // Conflicts would go unseen: leave the folder alone.
@@ -1211,20 +1339,35 @@ impl Planner<'_> {
             .filter(|_| !there.is_empty())
             .map(|archive| folded(&real_path(archive)));
         let mut taken = HashSet::new();
+        let mut natural = HashSet::new();
+        if walk.new_names {
+            // The same item has to get the same name the next time.
+            entries.sort_by(|a, b| a.name().cmp(b.name()));
+            let fitting = entries.iter().filter(|e| walk.takes(e.name()));
+            natural.extend(fitting.map(|e| fold_name(e.name())));
+        }
         for entry in entries {
             let name = entry.name();
             let path = source.join(name);
-            if !walk.takes(name) {
+            let mut target_name = name.to_owned();
+            if walk.new_names && (!walk.takes(name) || taken.contains(&walk.key(name))) {
+                target_name = other_name(name, &mut |other| {
+                    let other = fold_name(other);
+                    !natural.contains(&other) && !taken.contains(&other)
+                });
+            }
+            let target_name = &*target_name;
+            if !walk.takes(target_name) {
                 refuse(plan, path, Reason::BadName);
                 continue;
             }
             // Possible in folders with case-sensitive names.
-            if !taken.insert(fold_name(name)) {
+            if !taken.insert(walk.key(target_name)) {
                 refuse(plan, path, Reason::SameTarget);
                 continue;
             }
             let kinds = kind_in(walk.archive, source, &entry).and_then(|kind| {
-                let existing = match there.get(&fold_name(name)) {
+                let existing = match there.get(&walk.key(target_name)) {
                     Some(e) => Some((kind_in(walk.into, target, e)?, Stamp::of(e))),
                     None => None,
                 };
@@ -1237,12 +1380,11 @@ impl Planner<'_> {
                     continue;
                 }
             };
-            let left = kind == NodeKind::Link && walk.links == Links::Skip;
-            if left || !walk.wants(name, kind) {
+            if walk.skips(&entry, kind) || !walk.wants(name, kind) {
                 plan.nodes[id].incomplete = true;
                 continue;
             }
-            if let (NodeKind::Link, Some(reason)) = (kind, walk.no_links()) {
+            if let (NodeKind::Link, Some(reason)) = (kind, walk.no_link(&entry)) {
                 refuse(plan, path, reason);
                 continue;
             }
@@ -1254,10 +1396,24 @@ impl Planner<'_> {
                 continue;
             }
             let child = plan.nodes.len();
-            plan.nodes
-                .push(self.node(Some(walk), Some(id), &entry, kind, name, name, existing));
+            plan.nodes.push(self.node(
+                Some(walk),
+                Some(id),
+                &entry,
+                kind,
+                name,
+                target_name,
+                existing,
+            ));
             plan.nodes[id].children.push(child);
-            self.walk(plan, walk, child, &path, &target.join(name), depth + 1)?;
+            self.walk(
+                plan,
+                walk,
+                child,
+                &path,
+                &target.join(target_name),
+                depth + 1,
+            )?;
         }
         Ok(())
     }
@@ -1301,6 +1457,12 @@ impl Plan {
     /// Whether items were refused because others get the same name.
     pub fn has_same_names(&self) -> bool {
         self.refused.iter().any(|r| r.reason == Reason::SameTarget)
+    }
+
+    /// Whether items were refused that could have another name.
+    pub fn has_odd_names(&self) -> bool {
+        let is_odd = |r: &Refusal| matches!(r.reason, Reason::BadName | Reason::SameTarget);
+        self.names_can_change && self.refused.iter().any(is_odd)
     }
 
     pub fn operation(&self) -> Operation {
@@ -1522,22 +1684,44 @@ fn free_name(
     taken: &mut HashSet<String>,
     enumerator: &dyn Enumerator,
 ) -> io::Result<OsString> {
-    let whole = Path::new(&node.target_name);
-    let (stem, extension) = match (node.kind, whole.file_stem(), whole.extension()) {
-        (NodeKind::File, Some(stem), Some(extension)) => (stem, Some(extension)),
-        _ => (node.target_name.as_os_str(), None),
-    };
     let mut number = 2u32;
     loop {
-        let mut name = stem.to_owned();
-        name.push(format!(" ({number})"));
-        if let Some(extension) = extension {
-            name.push(".");
-            name.push(extension);
-        }
+        let name = numbered(&node.target_name, node.kind, number);
         if !taken.contains(&fold_name(&name)) && enumerator.stat(dir, &name)?.is_none() {
             taken.insert(fold_name(&name));
             return Ok(name);
+        }
+        number += 1;
+    }
+}
+
+/// `name` with a number before its extension.
+fn numbered(name: &OsStr, kind: NodeKind, number: u32) -> OsString {
+    let whole = Path::new(name);
+    let (stem, extension) = match (kind, whole.file_stem(), whole.extension()) {
+        (NodeKind::File, Some(stem), Some(extension)) => (stem, Some(extension)),
+        _ => (name, None),
+    };
+    let mut name = stem.to_owned();
+    name.push(format!(" ({number})"));
+    if let Some(extension) = extension {
+        name.push(".");
+        name.push(extension);
+    }
+    name
+}
+
+/// A name for a file from a server that cannot keep its own.
+fn other_name(name: &OsStr, is_free: &mut dyn FnMut(&OsStr) -> bool) -> OsString {
+    let plain = OsString::from(servers::name_here(name));
+    if is_free(&plain) {
+        return plain;
+    }
+    let mut number = 2;
+    loop {
+        let name = numbered(&plain, NodeKind::File, number);
+        if is_free(&name) {
+            return name;
         }
         number += 1;
     }
@@ -1583,7 +1767,7 @@ mod tests {
 
         /// Steps as text, with paths relative to the test folder.
         fn show(&self, steps: &Steps) -> Vec<String> {
-            let rel = |p: &Path| p.strip_prefix(&self.0).unwrap().display().to_string();
+            let rel = |p: &Path| p.strip_prefix(&self.0).unwrap().shown();
             steps
                 .steps
                 .iter()
@@ -1668,6 +1852,7 @@ mod tests {
             unpack: Unpack::No,
             into: None,
             only: None,
+            new_names: false,
         }
     }
 
@@ -1873,7 +2058,7 @@ mod tests {
     fn dropped_files_share_a_folder() {
         let common = |paths: &[&str]| {
             common_folder(&paths.iter().map(PathBuf::from).collect::<Vec<_>>())
-                .map(|(folder, names)| (folder.display().to_string(), names))
+                .map(|(folder, names)| (folder.shown(), names))
         };
         let names = |names: &[&str]| names.iter().map(OsString::from).collect::<Vec<_>>();
         assert_eq!(
@@ -2232,5 +2417,177 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].existing.0, NodeKind::Link);
         assert!(!conflicts[0].can_overwrite());
+    }
+
+    /// A server's folders, by path: names with their mode, and for links that
+    /// of what they lead to.
+    struct Listed(Vec<(PathBuf, &'static str, u32, u32)>);
+
+    impl Enumerator for Listed {
+        fn stat(&self, dir: &Path, name: &OsStr) -> io::Result<Option<Entry>> {
+            let mut found = None;
+            self.enumerate(dir, &mut |entry| {
+                if entry.name() == name {
+                    found = Some(entry);
+                }
+                ControlFlow::Continue(())
+            })?;
+            Ok(found)
+        }
+
+        fn enumerate(
+            &self,
+            dir: &Path,
+            sink: &mut dyn FnMut(Entry) -> ControlFlow<()>,
+        ) -> io::Result<()> {
+            if !device::is_server(dir) {
+                return StdEnumerator.enumerate(dir, sink);
+            }
+            for (_, name, mode, there) in self.0.iter().filter(|item| item.0 == dir) {
+                use crate::entry::{Attributes, EntryKind, Rights};
+                let kind = match there & 0o040_000 {
+                    0 => EntryKind::File,
+                    _ => EntryKind::Directory,
+                };
+                let attributes = Attributes {
+                    reparse_point: mode != there,
+                    ..Attributes::default()
+                };
+                let name = servers::shown_name(name.as_bytes());
+                let entry = Entry::new(name.into(), kind, 1, None, attributes);
+                let _ = sink(entry.with_rights(Rights {
+                    mode: *mode,
+                    there: *there,
+                    user: String::new(),
+                    group: String::new(),
+                }));
+            }
+            Ok(())
+        }
+    }
+
+    const FILE: u32 = 0o100_644;
+    const FOLDER: u32 = 0o040_755;
+    const LINK: u32 = 0o120_777;
+
+    fn from_server(items: &[(&str, &'static str, u32, u32)]) -> (Listed, PathBuf) {
+        let root = device::server_root("plan");
+        let items = items
+            .iter()
+            .map(|&(dir, name, mode, there)| (root.join(dir), name, mode, there));
+        (Listed(items.collect()), root.join("srv"))
+    }
+
+    fn plan_with(ops: &dyn Enumerator, request: &Request) -> Result<Plan, PlanError> {
+        let planner = Planner {
+            enumerator: ops,
+            same_volume: &|_, _| false,
+            cancel: &AtomicBool::new(false),
+        };
+        planner.plan(request)
+    }
+
+    #[test]
+    fn names_from_servers_never_meet_here() {
+        let t = Temp::new("server-names");
+        let (ops, folder) = from_server(&[
+            ("srv", "a", FOLDER, FOLDER),
+            (r"srv\a", "x:y.txt", FILE, FILE),
+            (r"srv\a", "x_y.txt", FILE, FILE),
+            (r"srv\a", "File.txt", FILE, FILE),
+            (r"srv\a", "file.txt", FILE, FILE),
+            ("srv", "b:c", FILE, FILE),
+            ("srv", "b_c", FILE, FILE),
+        ]);
+        let shown = servers::shown_name(b"b:c");
+        let to = Destination::Folder(t.at("dst"));
+        let mut request = request(Operation::Copy, folder, &["a", &shown, "b_c"], to);
+        let plan = plan_with(&ops, &request).unwrap();
+        assert_eq!(plan.refused().len(), 3);
+        assert!(plan.has_odd_names());
+        request.new_names = true;
+        let plan = plan_with(&ops, &request).unwrap();
+        assert!(plan.refused().is_empty() && !plan.has_odd_names());
+        let steps = plan.steps(&ops).unwrap();
+        let mut made: Vec<String> = steps
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::CopyFile { target, .. } => {
+                    let below = target.strip_prefix(t.at("dst")).unwrap();
+                    Some(below.shown())
+                }
+                _ => None,
+            })
+            .collect();
+        made.sort();
+        let wanted = [
+            r"a\File.txt",
+            r"a\file (2).txt",
+            r"a\x_y (2).txt",
+            r"a\x_y.txt",
+            "b_c",
+            "b_c (2)",
+        ];
+        assert_eq!(made, wanted);
+    }
+
+    #[test]
+    fn servers_copy_to_servers() {
+        let items = [
+            ("srv", "x:y", FILE, FILE),
+            ("srv", "X:y", FILE, FILE),
+            ("srv", "to folder", LINK, FOLDER),
+        ];
+        let (ops, folder) = from_server(&items);
+        let names = items.map(|item| servers::shown_name(item.1.as_bytes()));
+        let names = [&*names[0], &*names[1], &*names[2]];
+        let phone = Path::new(r"\\device:\plan\Storage\a");
+        for to in [device::server_root("plan"), device::server_root("other")] {
+            for operation in [Operation::Copy, Operation::Move] {
+                let to = Destination::Folder(to.clone());
+                let request = request(operation, folder.clone(), &names, to);
+                let plan = plan_with(&ops, &request).unwrap();
+                let reasons: Vec<_> = plan.refused().iter().map(|r| r.reason.clone()).collect();
+                assert_eq!(reasons, [Reason::LinkToFolder]);
+                let steps = plan.steps(&ops).unwrap().steps;
+                let copies = steps.iter().filter(|s| matches!(s, Step::CopyFile { .. }));
+                assert_eq!(copies.count(), 2);
+            }
+        }
+        let to = Destination::Folder(phone.to_path_buf());
+        let error = plan_with(&ops, &request(Operation::Copy, folder, &names, to));
+        let Err(PlanError::Destination(why)) = error else {
+            panic!("no refusal");
+        };
+        assert!(why.contains("from a phone"), "{why}");
+    }
+
+    #[test]
+    fn links_on_servers_are_followed_to_files_only() {
+        let t = Temp::new("server-links");
+        let items = [
+            ("srv", "to file", LINK, FILE),
+            ("srv", "to folder", LINK, FOLDER),
+            ("srv", "broken", LINK, 0),
+            ("srv", "pipe", 0o010_644, 0o010_644),
+        ];
+        let (ops, folder) = from_server(&items);
+        let to = Destination::Folder(t.at("dst"));
+        let names = items.map(|item| item.1);
+        let mut request = request(Operation::Move, folder, &names, to);
+        let plan = plan_with(&ops, &request).unwrap();
+        let reasons: Vec<_> = plan.refused().iter().map(|r| r.reason.clone()).collect();
+        assert_eq!(
+            reasons,
+            [Reason::LinkToFolder, Reason::BrokenLink, Reason::Special]
+        );
+        let steps = plan.steps(&ops).unwrap().steps;
+        assert!(
+            matches!(&steps[..], [Step::CopyFile { source, .. }] if source.ends_with("to file"))
+        );
+        request.links = Links::Skip;
+        let plan = plan_with(&ops, &request).unwrap();
+        assert!(plan.is_empty() && plan.refused().len() == 1);
     }
 }

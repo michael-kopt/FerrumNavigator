@@ -11,13 +11,20 @@ mod background;
 mod chrome;
 mod clipboard;
 #[cfg(windows)]
+mod command_window;
+mod connected;
+mod containers;
+mod containers_window;
 mod copy_ops;
 mod dark;
+#[cfg(windows)]
+mod dav;
 mod dialogs;
 mod drives;
 #[cfg(windows)]
 mod drop_target;
 #[cfg(windows)]
+mod edited;
 mod editor;
 #[cfg(windows)]
 mod fidelity;
@@ -43,13 +50,16 @@ mod new_folder;
 mod panel_view;
 #[cfg(windows)]
 mod password;
-#[cfg(windows)]
 mod picture;
 #[cfg(windows)]
 mod picture_view;
 #[cfg(windows)]
 mod portable;
 mod probe;
+#[cfg(windows)]
+mod properties;
+#[cfg(windows)]
+mod servers_window;
 #[cfg(windows)]
 mod settings_window;
 #[cfg(windows)]
@@ -59,7 +69,10 @@ mod shell_items;
 #[cfg(windows)]
 mod shell_ops;
 #[cfg(windows)]
+mod shells;
+#[cfg(windows)]
 mod skin;
+mod ssh;
 #[cfg(windows)]
 mod sync_window;
 #[cfg(windows)]
@@ -73,6 +86,10 @@ mod watch;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
+    // Then ssh.exe has started it, to ask for a password.
+    if let Some(code) = ssh::answer_ssh() {
+        return std::process::ExitCode::from(code);
+    }
     match app::run() {
         Ok(code) => std::process::ExitCode::from(code),
         Err(error) => {

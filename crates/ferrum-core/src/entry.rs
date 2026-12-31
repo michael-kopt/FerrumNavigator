@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
-use std::path::{MAIN_SEPARATOR, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -39,6 +39,38 @@ impl Attributes {
     }
 }
 
+/// Who may do what with a file on a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rights {
+    /// As in Unix, with or without the kind of file.
+    pub mode: u32,
+    /// The same for what a link leads to: 0 when that is nothing. For all
+    /// others it is `mode`.
+    pub there: u32,
+    pub user: String,
+    pub group: String,
+}
+
+impl Rights {
+    /// `rwxr-xr-x`, with `s` and `t` as `ls` has them.
+    pub fn letters(&self) -> String {
+        let mut letters = String::new();
+        for (shift, special, set) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')] {
+            let bits = self.mode >> shift;
+            let runs = bits & 1 != 0;
+            letters.push(if bits & 4 != 0 { 'r' } else { '-' });
+            letters.push(if bits & 2 != 0 { 'w' } else { '-' });
+            letters.push(match (self.mode & special != 0, runs) {
+                (true, true) => set,
+                (true, false) => set.to_ascii_uppercase(),
+                (false, true) => 'x',
+                (false, false) => '-',
+            });
+        }
+        letters
+    }
+}
+
 /// The folder of a branch view entry, relative to the view's root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folder {
@@ -51,6 +83,16 @@ impl Folder {
     pub fn new(path: PathBuf) -> Self {
         let key = path.to_string_lossy().to_lowercase();
         Self { path, key }
+    }
+}
+
+/// What [`Entry::key`] is for the item at `path` below `location`: case-folded,
+/// but not on a server, where names that differ only in case are two items.
+pub fn key_of(location: Option<&Path>, path: &Path) -> String {
+    let path = path.to_string_lossy();
+    match location.is_some_and(crate::device::is_server) {
+        true => path.into_owned(),
+        false => path.to_lowercase(),
     }
 }
 
@@ -75,6 +117,10 @@ pub struct Entry {
     ext_start: Option<usize>,
     /// Set in a branch view for files below its root.
     folder: Option<Arc<Folder>>,
+    /// Set for files on a server.
+    rights: Option<Box<Rights>>,
+    /// `a` and `A` are two items there.
+    exact: bool,
 }
 
 impl Entry {
@@ -105,6 +151,32 @@ impl Entry {
             sort_key,
             ext_start,
             folder: None,
+            rights: None,
+            exact: false,
+        }
+    }
+
+    /// For an item of a place that tells `a` from `A`, see [`key_of`].
+    pub fn exact(mut self) -> Self {
+        self.exact = true;
+        self
+    }
+
+    pub fn with_rights(mut self, rights: Rights) -> Self {
+        self.rights = Some(Box::new(rights));
+        self
+    }
+
+    pub fn rights(&self) -> Option<&Rights> {
+        self.rights.as_deref()
+    }
+
+    /// The attributes as panels show them: `-a--`, or on a server
+    /// `rw-r--r-- root root`.
+    pub fn attributes_text(&self) -> String {
+        match &self.rights {
+            Some(rights) => format!("{} {} {}", rights.letters(), rights.user, rights.group),
+            None => self.attributes.letters(),
         }
     }
 
@@ -136,8 +208,11 @@ impl Entry {
         self.folder.as_ref().map_or("", |f| &f.key)
     }
 
-    /// Case-folded [`Entry::path`]: tells entries of one panel apart.
+    /// Tells entries of one panel apart, see [`key_of`].
     pub fn key(&self) -> Cow<'_, str> {
+        if self.exact {
+            return Cow::Owned(self.path().to_string_lossy().into_owned());
+        }
         match &self.folder {
             Some(folder) => Cow::Owned(format!("{}{MAIN_SEPARATOR}{}", folder.key, self.sort_key)),
             None => Cow::Borrowed(&self.sort_key),
