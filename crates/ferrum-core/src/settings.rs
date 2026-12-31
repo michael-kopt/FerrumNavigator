@@ -17,12 +17,12 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::archive::Format;
-use crate::loader::Side;
-use crate::navigator::{TabLock, TabTag};
-use crate::plan::Overwrite;
-use crate::rename::{Preset, Typed};
-use crate::servers::{Protocol, Server};
-use crate::sort::{Sort, SortKey};
+use crate::jobs::plan::Overwrite;
+use crate::jobs::rename::{Preset, Typed};
+use crate::panel::loader::Side;
+use crate::panel::navigator::{TabLock, TabTag};
+use crate::panel::sort::{Sort, SortKey};
+use crate::remote::servers::{Protocol, Server};
 use crate::tuning::{self, Tuning, parse_color, words};
 
 const VERSION: u32 = 1;
@@ -122,7 +122,7 @@ impl Default for CopySettings {
             targets: Vec::new(),
             types: Vec::new(),
             packer: Format::Zip,
-            pack_level: crate::pack::LEVEL,
+            pack_level: crate::archive::pack::LEVEL,
         }
     }
 }
@@ -229,7 +229,7 @@ impl ExtensionColor {
 
     /// A few colors that can be learned, where icons tell the exact type.
     pub fn standard() -> Vec<Self> {
-        use crate::icon_kind::IconKind as K;
+        use crate::panel::icon_kind::IconKind as K;
         let groups: [(u32, u32, &[K], &str); 13] = [
             (0x0000E0, 0x00FFFF, &[K::Executable, K::Script], "lnk pif"),
             (

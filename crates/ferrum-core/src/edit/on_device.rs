@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use super::bytes::{Source, Stamp};
 use super::document::Content;
 use super::save::{Failure, Progress, Reading};
-use crate::device::{self, Contents};
+use crate::remote::device::{self, Contents};
 
 /// The state of a file on a device. `None` when it is not there.
 pub fn stamp(path: &Path) -> io::Result<Option<Stamp>> {

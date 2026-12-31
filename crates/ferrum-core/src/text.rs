@@ -1,7 +1,7 @@
 //! Display text shared by every frontend. Locale-specific separators are
 //! passed in by the frontend.
 
-use crate::branch::{Contents, Listing, Scan};
+use crate::panel::branch::{Contents, Listing, Scan};
 use crate::panel::{LoadState, Totals};
 
 /// Groups digits: `group_digits(1234567, ",")` is `1,234,567`.

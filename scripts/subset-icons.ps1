@@ -1,6 +1,6 @@
 # Cuts the Phosphor Fill icon font down to the glyphs fn.exe uses.
 #
-# The code points are read from crates/ferrum-windows/src/glyphs.rs, the
+# The code points are read from crates/ferrum-windows/src/ui/glyphs.rs, the
 # single source of truth. Run this after changing that table:
 #
 #   pwsh scripts/subset-icons.ps1
@@ -11,7 +11,7 @@ param([string]$Version = '2.1.2')
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path $PSScriptRoot -Parent
-$table = Join-Path $root 'crates\ferrum-windows\src\glyphs.rs'
+$table = Join-Path $root 'crates\ferrum-windows\src\ui\glyphs.rs'
 $assets = Join-Path $root 'crates\ferrum-windows\assets'
 
 $codes = [regex]::Matches((Get-Content $table -Raw), "'\\u\{([0-9a-fA-F]{4,5})\}'") |

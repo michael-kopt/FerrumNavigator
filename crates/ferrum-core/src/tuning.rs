@@ -12,7 +12,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::icon_kind::IconKind;
+use crate::panel::icon_kind::IconKind;
 
 macro_rules! numbers {
     ($($name:ident = $default:literal, $low:literal ..= $high:literal, $about:literal;)*) => {

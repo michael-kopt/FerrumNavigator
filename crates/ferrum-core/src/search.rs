@@ -25,9 +25,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::entry::Entry;
-use crate::loader::{Enumerator, Waker, online_only};
-use crate::mask::Mask;
+use crate::panel::entry::Entry;
+use crate::panel::loader::{Enumerator, Waker, online_only};
+use crate::panel::mask::Mask;
 use crate::source::{Encoding, FileSource, Needle, Source};
 
 /// Bytes read at a time when looking for text.
@@ -527,7 +527,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::loader::StdEnumerator;
+    use crate::panel::loader::StdEnumerator;
     use crate::source::Memory;
     use std::collections::BTreeSet;
     use std::fs;

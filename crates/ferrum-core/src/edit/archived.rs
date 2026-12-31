@@ -13,10 +13,10 @@ use super::bytes::{Source, Stamp};
 use super::document::Content;
 use super::save::{Failure, Progress, write};
 use crate::archive::Archives;
-use crate::job::{Answer, FileOps, JobError, Options};
-use crate::loader::Enumerator;
-use crate::pack::{self, Packing};
-use crate::plan::{self, Step, Steps, Totals};
+use crate::archive::pack::{self, Packing};
+use crate::jobs::job::{Answer, FileOps, JobError, Options};
+use crate::jobs::plan::{self, Step, Steps, Totals};
+use crate::panel::loader::Enumerator;
 
 /// What it takes to change an archive.
 #[derive(Clone)]

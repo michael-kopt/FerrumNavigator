@@ -8,61 +8,29 @@
 #![forbid(unsafe_code)]
 
 pub mod archive;
-pub mod branch;
-pub mod compare;
-pub mod dav;
-pub mod device;
 pub mod edit;
-pub mod entry;
-pub mod fileops;
-pub mod icon_kind;
-pub mod job;
-pub mod journal;
+pub mod jobs;
 pub mod keymap;
-pub mod loader;
-pub mod location;
-pub mod mask;
 pub mod metrics;
-pub mod navigator;
-pub mod pack;
-mod pack_new;
-mod packed;
 pub mod panel;
-pub mod parallel;
 pub mod picture;
-pub mod plan;
-pub mod rar;
-mod rar_key;
-pub mod rename;
-pub mod rename_job;
-pub mod s3;
+pub mod remote;
 pub mod search;
-pub mod servers;
 pub mod settings;
-mod seven;
-pub mod sftp;
-pub mod shell_files;
-pub mod sort;
 pub mod source;
 pub mod sync;
-pub mod sync_memory;
-pub mod sync_plan;
-mod tar;
 pub mod text;
-pub mod through;
 pub mod tuning;
-mod unzip;
 pub mod update;
-pub mod zip;
 
-pub use branch::{BranchOptions, Found, Listing, Scan};
-pub use entry::{Attributes, Entry, EntryKind, Rights};
-pub use icon_kind::IconKind;
-pub use loader::{DirChange, Enumerator, Side, StdEnumerator, Waker, WatchGuard, Watcher};
-pub use mask::Filter;
-pub use navigator::{Command, Effects, History, Navigator, Place, TabLock, TabTag};
+pub use panel::branch::{BranchOptions, Found, Listing, Scan};
+pub use panel::entry::{Attributes, Entry, EntryKind, Rights};
+pub use panel::icon_kind::IconKind;
+pub use panel::loader::{DirChange, Enumerator, Side, StdEnumerator, Waker, WatchGuard, Watcher};
+pub use panel::mask::Filter;
+pub use panel::navigator::{Command, Effects, History, Navigator, Place, TabLock, TabTag};
+pub use panel::sort::{Sort, SortKey};
 pub use panel::{LoadState, Panel, Row, TabState, Totals, Update, ViewChange};
-pub use sort::{Sort, SortKey};
 
 /// Product name shown in window titles and dialogs.
 pub const APP_NAME: &str = "Ferrum Navigator";
@@ -98,7 +66,7 @@ pub mod testing {
     use std::sync::{Arc, Mutex};
     use std::time::SystemTime;
 
-    use crate::device::{self, Contents, Devices, Sink};
+    use crate::remote::device::{self, Contents, Devices, Sink};
     use crate::{Entry, Enumerator, StdEnumerator};
 
     /// Where tests create files: `FERRUM_TEST_DIR` when set (the local
