@@ -323,11 +323,16 @@ pub mod testing {
             let mut bytes = Vec::new();
             from.take(broken.unwrap_or(u64::MAX))
                 .read_to_end(&mut bytes)?;
-            std::fs::write(real(path)?, &bytes)?;
-            match (bytes.len() as u64) < size {
-                true => Err(io::ErrorKind::ConnectionAborted.into()),
-                false => Ok(()),
+            let path = real(path)?;
+            let before = std::fs::metadata(&path)?.modified()?;
+            std::fs::write(&path, &bytes)?;
+            if (bytes.len() as u64) < size {
+                // As when both are in the same second for the server.
+                let file = std::fs::File::options().write(true).open(path)?;
+                file.set_modified(before)?;
+                return Err(io::ErrorKind::ConnectionAborted.into());
             }
+            Ok(())
         }
 
         fn make_folder(&self, path: &Path) -> io::Result<()> {

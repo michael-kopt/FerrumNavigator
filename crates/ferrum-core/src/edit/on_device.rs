@@ -78,7 +78,7 @@ pub fn save(
 }
 
 /// Contents that can be stopped, and tell how far they are. What replaces the
-/// only file there is does not go through this: it has to come to its end.
+/// only file there is must not be stopped: it has to come to its end.
 struct Stoppable<'a>(&'a mut dyn Contents, &'a Progress);
 
 impl io::Read for Stoppable<'_> {
@@ -172,8 +172,14 @@ pub fn save_there(
     if spare {
         let _ = device::flush(&beside);
     }
-    if let Err(error) = device::rewrite(path, size, from) {
-        let untouched = now.is_some() && stamp(path).is_ok_and(|after| after == now);
+    let taken = Progress::default();
+    if let Err(error) = device::rewrite(path, size, &mut Stoppable(from, &taken)) {
+        // A half may be as long as the old file, and as new: many servers tell
+        // whole seconds only. So the stamp alone says nothing.
+        let nothing_sent = taken.done.load(Ordering::Relaxed) == 0
+            || error.kind() == io::ErrorKind::PermissionDenied;
+        let untouched =
+            nothing_sent && now.is_some() && stamp(path).is_ok_and(|after| after == now);
         if untouched {
             drop_spare();
             return Err(Failure::Failed(error.to_string()));
