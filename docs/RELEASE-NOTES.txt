@@ -1,6 +1,6 @@
 FERRUM NAVIGATOR - RELEASE NOTES
 
-NEXT VERSION
+VERSION 1.7
 
 S3
   - Buckets of Amazon S3, and of services that work like it, open in a panel:
